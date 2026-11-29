@@ -20,8 +20,7 @@ show_usage() {
                            (default: the next free name agent-name gives)
       -n,  --name          Name of the new tmux window (default: the session's name, set by agent)
       -m,  --model         Model of the session (default: the one in Claude Code's settings)
-      -p,  --prompt        First prompt of the session: its text, or a file holding it when the value
-                           names an existing file (default: none)
+      -p,  --prompt        First prompt of the session, as text (default: none)
       -f,  --prompt-file   File holding the first prompt; fails when it is not a readable file
       -t,  --timeout       Seconds to wait for each step (default: 30)
 
@@ -120,12 +119,9 @@ if [ -n "${prompt_value}" ] && [ -n "${prompt_file}" ]; then
   exit 1
 fi
 
-# A --prompt that names an existing file is that file's content; anything else is the prompt's text
-if [ -n "${prompt_value}" ] && [ -f "${prompt_value}" ]; then
-  prompt_file="${prompt_value}"
-elif [ -n "${prompt_value}" ]; then
-  first_prompt="${prompt_value}"
-fi
+# --prompt is always text, even when it looks like a path: only --prompt-file reads a file, so a prompt passed on
+# from elsewhere (a room, another user) can never pull a local file into the session
+first_prompt="${prompt_value}"
 
 if [ -n "${prompt_file}" ]; then
   if [ ! -f "${prompt_file}" ] || [ ! -r "${prompt_file}" ]; then

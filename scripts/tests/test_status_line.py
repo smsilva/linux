@@ -105,5 +105,44 @@ class StatusLineVerdicts(unittest.TestCase):
     self.assertNotIn("forecast", line)
 
 
+def report_arguments(session_id=None):
+  """The arguments the status line starts `nereus usage report` with, from a fake nereus CLI that records them; the
+  reading has session_id when given."""
+  now = int(time.time())
+  reading = {
+    "workspace": {"current_dir": "/tmp"}, "model": {"display_name": "Opus 5.5"}, "context_window": {"total_input_tokens": 1000},
+    "rate_limits": {"seven_day": {"used_percentage": 59, "resets_at": now + 2 * DAY}},
+    **({"session_id": session_id} if session_id else {}),
+  }
+  with tempfile.TemporaryDirectory() as home:
+    bin_dir = pathlib.Path(home) / "bin"
+    bin_dir.mkdir()
+    recorded = pathlib.Path(home) / "arguments"
+    (bin_dir / "nereus").write_text(f'#!/bin/sh\n[ "$1" = usage ] && echo "$@" > "{recorded}.partial" && mv "{recorded}.partial" "{recorded}"\nexit 0\n')
+    (bin_dir / "nereus").chmod(0o755)
+    subprocess.run(
+      [SCRIPT], input=json.dumps(reading), capture_output=True, text=True,
+      env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": home, "XDG_STATE_HOME": home, "XDG_CONFIG_HOME": home},
+    )
+    for _ in range(50):  # the report starts detached
+      if recorded.exists():
+        return recorded.read_text().split()
+      time.sleep(0.1)
+  return None
+
+
+class StatusLineReport(unittest.TestCase):
+  # The session that read it (getnereus/nereus#2467): a lower share read by the same session replaces the kept one
+  def test_the_report_names_the_first_8_characters_of_the_session(self):
+    arguments = report_arguments("3f2a9c1e-4b5d-4e6f-8a9b-0c1d2e3f4a5b")
+    self.assertEqual(arguments[:3], ["usage", "report", "weekly"])
+    self.assertEqual(arguments[-2:], ["--session", "3f2a9c1e"])
+
+  def test_without_a_session_the_report_names_none(self):
+    arguments = report_arguments()
+    self.assertEqual(arguments[:3], ["usage", "report", "weekly"])
+    self.assertNotIn("--session", arguments)
+
+
 if __name__ == "__main__":
   unittest.main()

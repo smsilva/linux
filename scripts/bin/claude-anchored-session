@@ -16,6 +16,8 @@ show_usage() {
 
       -h,  --help       Show this help
       -d,  --directory  Folder the session starts in (default: current folder)
+      -a,  --agent      Agent name of the session (agent --name); fails when another session holds it
+                        (default: the next free name agent-name gives)
       -n,  --name       Name of the new tmux window (default: the session's name, set by agent)
       -m,  --model      Model of the session (default: the one in Claude Code's settings)
       -p,  --prompt     First prompt of the session (default: none)
@@ -27,6 +29,8 @@ show_usage() {
 
       ${this_script_name} --directory ~/git/getnereus/nereus --name nereus-rc
 
+      ${this_script_name} --agent ishtar --prompt "Follow your session prompt"
+
       ${this_script_name} --prompt "Continue issue #123 from its last comment"
 
 EOF
@@ -34,6 +38,7 @@ EOF
 
 directory="${PWD}"
 window_name=""
+agent_name=""
 first_prompt=""
 model=""
 timeout_seconds="30"
@@ -48,6 +53,11 @@ while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
     -d | --directory )
       shift
       directory="${1?}"
+      ;;
+
+    -a | --agent )
+      shift
+      agent_name="${1?}"
       ;;
 
     -n | --name )
@@ -89,6 +99,11 @@ if [ ! -d "${directory}" ]; then
   exit 1
 fi
 
+if [ -n "${agent_name}" ] && agent-name list 2> /dev/null | awk -v name="${agent_name}" '$1 == name && $4 == "alive" { found = 1 } END { exit !found }'; then
+  echo "The agent name ${agent_name} is held by another session (agent-name list)." >&2
+  exit 1
+fi
+
 # Wait until the pane shows a line matching the pattern, up to the timeout
 wait_for() {
   local pattern="${1?}"
@@ -109,15 +124,18 @@ if [ -n "${window_name}" ]; then
   name_option=(-n "${window_name}")
 fi
 
-# The model and the prompt travel in the window's environment, so no quoting of them can break the command
+# The agent name, the model and the prompt travel in the window's environment, so no quoting of them can break the command
 environment_option=()
+if [ -n "${agent_name}" ]; then
+  environment_option+=(-e "AGENT_REQUESTED_NAME=${agent_name}")
+fi
 if [ -n "${model}" ]; then
   environment_option+=(-e "AGENT_MODEL=${model}")
 fi
 if [ -n "${first_prompt}" ]; then
   environment_option+=(-e "AGENT_FIRST_PROMPT=${first_prompt}")
 fi
-window_command="bash -lc 'agent \${AGENT_MODEL:+--model \"\${AGENT_MODEL}\"} \${AGENT_FIRST_PROMPT:+\"\${AGENT_FIRST_PROMPT}\"}; exec bash'"
+window_command="bash -lc 'agent \${AGENT_REQUESTED_NAME:+--name \"\${AGENT_REQUESTED_NAME}\"} \${AGENT_MODEL:+--model \"\${AGENT_MODEL}\"} \${AGENT_FIRST_PROMPT:+\"\${AGENT_FIRST_PROMPT}\"}; exec bash'"
 
 read -r window pane_id < <(
   tmux new-window \

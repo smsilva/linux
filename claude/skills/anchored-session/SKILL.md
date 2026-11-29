@@ -26,7 +26,7 @@ url: https://claude.ai/code/session_<id>
 
    **Agent name:** `--agent <name>` when the owner names the agent ("um agente ancorado chamado ishtar"): the session starts under that name (`agent --name`), and the window and the Claude app show it too; the script refuses a name another live session holds (`agent-name list`). A session that takes over another's work gets that work's session prompt first: `session-prompt save --agent <name> --file <draft>`, then `--prompt "Follow your session prompt: run session-prompt show and do what it says."`.
 2. **Run** the script and read what it prints.
-3. **Report** in pt-BR: the session's name (`agent-name list`, the newest entry), the window and pane, the URL, and that the session shows up in the Claude app under that name. The new session has no prompt yet: send it one only when the owner asks (`tmux send-keys -t <pane> -l '<text>'`, then `Enter`). A session that must start with a prompt takes `--prompt "<text>"` on the script.
+3. **Report** in pt-BR: the session's name (`agent-name list`, the newest entry), the window and pane, the URL, and that the session shows up in the Claude app under that name. The new session has no prompt yet: send it one only when the owner asks (`tmux send-keys -t <pane> -l '<text>'`, then `Enter`). A session that must start with a prompt takes `--prompt "<text>"` on the script; a long prompt goes in a file, `--prompt-file <file>` (a `--prompt` whose value names an existing file reads it too).
 4. **On failure** (Claude Code did not start, Remote Control did not turn on): show the last lines of the pane (`tmux capture-pane -p -t <pane> | tail -20`) and say what failed; leave the window open for the owner to look at.
 
 ## Notes

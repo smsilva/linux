@@ -37,7 +37,10 @@ if [ $? != 0 ]; then
   if [[ -e Vagrantfile ]]; then
     vagrant status | grep -i "running" > .running
   else
-    multipass list | grep -i "running" > .running
+    which multipass &> /dev/null
+    if [ $? == 0 ]; then
+      multipass list | grep -i "running" > .running
+    fi
   fi
 
   export NODES=$(grep -E "^master|^worker" .running | awk '{ print $1 }' | sort)

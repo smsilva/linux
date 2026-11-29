@@ -250,9 +250,15 @@ if [[ "${nereus_usage}" == true ]] && [ -n "${weekly_used}" ] && [ -n "${weekly_
       else "no" end
     ' "${nereus_usage_cache}" 2>/dev/null)
   if [[ "${nereus_usage_due:-yes}" == yes ]]; then
+    # The session that read it (getnereus/nereus#2467): a lower share read by the same session is a real drop, such as
+    # a model's reset, and replaces the kept one
+    nereus_usage_session=$(echo "${json_input}" | jq --raw-output '.session_id // "" | .[0:8]')
+    nereus_usage_session_option=()
+    [ -n "${nereus_usage_session}" ] && nereus_usage_session_option=(--session "${nereus_usage_session}")
     setsid nereus usage report weekly \
       --used "${weekly_used}" \
       --resets-at "$(date --utc --date "@${weekly_resets_at}" +%FT%TZ)" \
+      "${nereus_usage_session_option[@]}" \
       > /dev/null 2>&1 < /dev/null &
   fi
 fi

@@ -70,6 +70,14 @@ class Repository(unittest.TestCase):
     self.assertEqual(states["feat/local"], ("not pushed", False))
     self.assertEqual(states["feat/merged"], ("not pushed", True))
 
+  def test_a_branch_that_only_tracks_the_trunk_is_not_pushed(self):
+    # scripts/worktree/new and `git worktree add -b <branch> origin/main` leave the new branch tracking origin/main.
+    git("branch", "--quiet", "--track", "feat/tracks-main", "origin/main", cwd=self.clone)
+    git("push", "--quiet", "--set-upstream", "origin", "feat/local", cwd=self.clone)
+    states = {branch["name"]: branch["state"] for branch in facts.facts(str(self.clone))["branches"]}
+    self.assertEqual(states["feat/tracks-main"], "not pushed (tracks origin/main)")
+    self.assertEqual(states["feat/local"], "pushed")
+
   def test_a_source_that_fails_never_stops_the_others(self):
     os.environ["PATH"], path = "/usr/bin:/bin", os.environ["PATH"]  # no gh, no pontos-save from ~/.scripts
     try:

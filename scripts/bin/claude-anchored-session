@@ -14,14 +14,16 @@ show_usage() {
 
     Options:
 
-      -h,  --help       Show this help
-      -d,  --directory  Folder the session starts in (default: current folder)
-      -a,  --agent      Agent name of the session (agent --name); fails when another session holds it
-                        (default: the next free name agent-name gives)
-      -n,  --name       Name of the new tmux window (default: the session's name, set by agent)
-      -m,  --model      Model of the session (default: the one in Claude Code's settings)
-      -p,  --prompt     First prompt of the session (default: none)
-      -t,  --timeout    Seconds to wait for each step (default: 30)
+      -h,  --help          Show this help
+      -d,  --directory     Folder the session starts in (default: current folder)
+      -a,  --agent         Agent name of the session (agent --name); fails when another session holds it
+                           (default: the next free name agent-name gives)
+      -n,  --name          Name of the new tmux window (default: the session's name, set by agent)
+      -m,  --model         Model of the session (default: the one in Claude Code's settings)
+      -p,  --prompt        First prompt of the session: its text, or a file holding it when the value
+                           names an existing file (default: none)
+      -f,  --prompt-file   File holding the first prompt; fails when it is not a readable file
+      -t,  --timeout       Seconds to wait for each step (default: 30)
 
     Examples:
 
@@ -33,6 +35,8 @@ show_usage() {
 
       ${this_script_name} --prompt "Continue issue #123 from its last comment"
 
+      ${this_script_name} --agent ishtar --prompt-file /tmp/handover.md
+
 EOF
 }
 
@@ -40,6 +44,8 @@ directory="${PWD}"
 window_name=""
 agent_name=""
 first_prompt=""
+prompt_value=""
+prompt_file=""
 model=""
 timeout_seconds="30"
 
@@ -72,7 +78,12 @@ while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
 
     -p | --prompt )
       shift
-      first_prompt="${1?}"
+      prompt_value="${1?}"
+      ;;
+
+    -f | --prompt-file )
+      shift
+      prompt_file="${1?}"
       ;;
 
     -t | --timeout )
@@ -102,6 +113,30 @@ fi
 if [ -n "${agent_name}" ] && agent-name list 2> /dev/null | awk -v name="${agent_name}" '$1 == name && $4 == "alive" { found = 1 } END { exit !found }'; then
   echo "The agent name ${agent_name} is held by another session (agent-name list)." >&2
   exit 1
+fi
+
+if [ -n "${prompt_value}" ] && [ -n "${prompt_file}" ]; then
+  echo "Give the first prompt once: --prompt or --prompt-file." >&2
+  exit 1
+fi
+
+# A --prompt that names an existing file is that file's content; anything else is the prompt's text
+if [ -n "${prompt_value}" ] && [ -f "${prompt_value}" ]; then
+  prompt_file="${prompt_value}"
+elif [ -n "${prompt_value}" ]; then
+  first_prompt="${prompt_value}"
+fi
+
+if [ -n "${prompt_file}" ]; then
+  if [ ! -f "${prompt_file}" ] || [ ! -r "${prompt_file}" ]; then
+    echo "No such readable file: ${prompt_file}" >&2
+    exit 1
+  fi
+  first_prompt="$(cat "${prompt_file}")"
+  if [ -z "${first_prompt}" ]; then
+    echo "The prompt file is empty: ${prompt_file}" >&2
+    exit 1
+  fi
 fi
 
 # Wait until the pane shows a line matching the pattern, up to the timeout

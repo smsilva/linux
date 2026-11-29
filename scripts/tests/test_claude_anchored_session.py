@@ -1,5 +1,6 @@
 """claude-anchored-session: --agent starts the session under that agent name (agent --name), and refuses a name
-another live session holds before opening any window."""
+another live session holds before opening any window; the first prompt is text, or a file's content when --prompt names
+an existing file or --prompt-file gives one."""
 
 import os
 import pathlib
@@ -56,6 +57,43 @@ class ClaudeAnchoredSession(unittest.TestCase):
     self.assertEqual(result.returncode, 1)
     self.assertIn("The agent name ishtar is held by another session", result.stderr)
     self.assertFalse(self.calls.exists())
+
+  def first_prompt(self):
+    """The AGENT_FIRST_PROMPT the window got: tmux's -e value, which may span several lines."""
+    text = self.calls.read_text()
+    start = text.index("AGENT_FIRST_PROMPT=") + len("AGENT_FIRST_PROMPT=")
+    end = text.index("\n-c\n", start)
+    return text[start:end]
+
+  def test_a_prompt_that_is_not_a_file_is_its_text(self):
+    result = self.run_script("--prompt", "Continue issue #123")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.first_prompt(), "Continue issue #123")
+
+  def test_a_prompt_that_names_a_file_is_its_content(self):
+    prompt = self.directory / "handover.md"
+    prompt.write_text("# Handover\n\nFollow your session prompt.\n")
+    result = self.run_script("--prompt", str(prompt))
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.first_prompt(), "# Handover\n\nFollow your session prompt.")
+
+  def test_prompt_file_is_its_content(self):
+    prompt = self.directory / "handover.md"
+    prompt.write_text("Follow your session prompt.\n")
+    result = self.run_script("--prompt-file", str(prompt))
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.first_prompt(), "Follow your session prompt.")
+
+  def test_prompt_file_that_does_not_exist_is_refused(self):
+    result = self.run_script("--prompt-file", str(self.directory / "missing.md"))
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("No such readable file", result.stderr)
+    self.assertFalse(self.calls.exists())
+
+  def test_prompt_and_prompt_file_together_are_refused(self):
+    result = self.run_script("--prompt", "text", "--prompt-file", "/dev/null")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("Give the first prompt once", result.stderr)
 
 
 if __name__ == "__main__":

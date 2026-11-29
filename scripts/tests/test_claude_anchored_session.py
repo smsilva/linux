@@ -1,6 +1,6 @@
 """claude-anchored-session: --agent starts the session under that agent name (agent --name), and refuses a name
-another live session holds before opening any window; the first prompt is text, or a file's content when --prompt names
-an existing file or --prompt-file gives one."""
+another live session holds before opening any window; the first prompt is --prompt's text, even when it names a file, or
+the content of the file --prompt-file gives."""
 
 import os
 import pathlib
@@ -70,12 +70,12 @@ class ClaudeAnchoredSession(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertEqual(self.first_prompt(), "Continue issue #123")
 
-  def test_a_prompt_that_names_a_file_is_its_content(self):
+  def test_a_prompt_that_names_a_file_stays_its_text(self):
     prompt = self.directory / "handover.md"
-    prompt.write_text("# Handover\n\nFollow your session prompt.\n")
+    prompt.write_text("a secret the prompt must not carry\n")
     result = self.run_script("--prompt", str(prompt))
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertEqual(self.first_prompt(), "# Handover\n\nFollow your session prompt.")
+    self.assertEqual(self.first_prompt(), str(prompt))
 
   def test_prompt_file_is_its_content(self):
     prompt = self.directory / "handover.md"

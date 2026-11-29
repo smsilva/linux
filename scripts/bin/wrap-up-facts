@@ -103,8 +103,12 @@ def branches(repo):
     name, upstream, track = (line.split("\t") + ["", ""])[:3]
     if name in TRUNKS or name.startswith("backup/"):
       continue
+    remote, _, remote_branch = upstream.partition("/")
     if not upstream:
       state = "not pushed"
+    elif remote_branch != name and not git("for-each-ref", f"refs/remotes/{remote}/{name}", cwd=repo).strip():
+      # A branch made from origin/main tracks it (`git worktree add -b <branch> origin/main`) but was never pushed.
+      state = f"not pushed (tracks {upstream})"
     elif "gone" in track:
       state = "upstream gone"
     elif "ahead" in track:

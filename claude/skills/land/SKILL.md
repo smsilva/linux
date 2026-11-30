@@ -1,6 +1,6 @@
 ---
 name: land
-description: Commits pending changes, pushes, opens the PR and rebase-merges it into main ("commit push pr complete"); `/land end-to-end` (or "até o cluster") then delivers the merge to where it runs, building, releasing and deploying in a new tmux window; `/land push` sends one push notification when it ends
+description: Commits pending changes, pushes, opens the PR and rebase-merges it into main ("commit push pr complete"); `/land end-to-end` (or `/land e2e`, "end to end", "até o cluster") then delivers the merge to where it runs, building, releasing and deploying in a new tmux window; `/land push` sends one push notification when it ends
 disable-model-invocation: true
 ---
 
@@ -12,7 +12,7 @@ Take the working tree all the way to `main` in one go. Stop and report on any fa
 
 - **`push`** (`/land push`): run this skill and then the `push` skill, in sequence, with no further question (owner, 2026-11-18). "Done" for the push is the end of this skill: the merge announced (step 7), or the step it stopped on. Send exactly one `PushNotification` as the `push` skill says, leading with the PR and its short description and the outcome (merged sha, or the failure and what the owner must do).
 
-- **`end-to-end`** (`/land end-to-end`, or the owner says "end-to-end", "até o cluster", "entregar no cluster", "chegar no cluster"; owner, 2026-11-28): after step 7, run step 8, **Deliver**: the merge is done only when the change runs where the owner uses it. Plain `/land` stays as it is: the PRs merged, nothing deployed. The owner's word here is the go for the deploy, the kept cluster included (Nereus `docs/agent/rules.md`, "Production may break"), for this change only. It combines with `push`: the notification then waits for the delivery's outcome.
+- **`end-to-end`** (`/land end-to-end`, `/land e2e` or `/land end to end`, or the owner says "end-to-end", "e2e", "até o cluster", "entregar no cluster", "chegar no cluster"; owner, 2026-11-28; `e2e` and "end to end" added 2026-11-30): after step 7, run step 8, **Deliver**: the merge is done only when the change runs where the owner uses it. Plain `/land` stays as it is: the PRs merged, nothing deployed. The owner's word here is the go for the deploy, the kept cluster included (Nereus `docs/agent/rules.md`, "Production may break"), for this change only. It combines with `push`: the notification then waits for the delivery's outcome.
 
 ## Steps
 

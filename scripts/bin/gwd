@@ -5,12 +5,15 @@ this_script_name="${this_script_path##*/}"
 show_usage() {
   cat <<EOF
 
-  Remove a worktree of the current repository, and its branch, once its commits are on the trunk
+  Remove a worktree of the current repository, and its branch, once its commits are on the trunk,
+  or once its pull request was closed without merging (--closed)
 
     Options:
 
       -h,  --help         Show this help
       -k,  --keep-branch  Keep the worktree's branch (default: false)
+      -c,  --closed       Remove even with commits not on the trunk when the branch's pull request was closed
+                          without merging (a closed one on GitHub, none open; asks gh) (default: false)
       -f,  --force        Remove even when a tmux pane runs a program inside the worktree (default: false)
       -ae, --after-exit   When a program runs inside the worktree, remove it once that program exits:
                           the removal waits, recorded, for the SessionEnd hook (default: false)
@@ -32,6 +35,9 @@ show_usage() {
 
       ${this_script_name} --dry-run
 
+      # a pull request closed as superseded: its commits never reach the trunk
+      ${this_script_name} --closed fix/superseded
+
       # a session removes its own worktree after its PR merged, once it exits
       ${this_script_name} --after-exit
 EOF
@@ -50,6 +56,10 @@ while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
 
     -f | --force )
       force=true
+      ;;
+
+    -c | --closed )
+      closed=true
       ;;
 
     -ae | --after-exit )
@@ -90,6 +100,7 @@ worktree_name="${1}"
 dry_run="${dry_run:-false}"
 keep_branch="${keep_branch:-false}"
 force="${force:-false}"
+closed="${closed:-false}"
 after_exit="${after_exit:-false}"
 hook="${hook:-false}"
 
@@ -289,10 +300,33 @@ if ! cherry="$(git cherry -v "${trunk}" "${head}")"; then
 fi
 
 missing="$(grep '^+' <<< "${cherry}")"
+commits="all on ${trunk}"
+
+# With --closed, commits not on the trunk are let go only when the branch's pull request was closed without
+# merging: at least one CLOSED on GitHub and none OPEN; a gh error, or no pull request, keeps the worktree
+if [[ -n "${missing}" && "${closed}" == "true" && "${branch}" != "(detached)" ]]; then
+  if ! pull_requests="$(gh pr list \
+    --head "${branch}" \
+    --state all \
+    --json number,state \
+    --jq '.[] | "#\(.number) \(.state)"')"; then
+    echo "gh could not list the pull requests of ${branch}"
+    exit 1
+  fi
+
+  if grep --quiet ' OPEN$' <<< "${pull_requests}" || ! grep --quiet ' CLOSED$' <<< "${pull_requests}"; then
+    echo "Pull requests of ${branch}: ${pull_requests:-none}"
+    echo "--closed needs one closed without merging and none open"
+  else
+    commits="not on ${trunk}, pull request $(grep ' CLOSED$' <<< "${pull_requests}" | paste --serial --delimiters ',') closed without merging"
+    missing=""
+  fi
+fi
 
 if [[ -n "${missing}" ]]; then
   echo "Commits of ${worktree_path} (${branch}) not on ${trunk}:"
   echo "${missing}"
+  [[ "${closed}" == "false" ]] && echo "Its pull request closed without merging? Pass --closed"
   exit 1
 fi
 
@@ -313,7 +347,7 @@ done <<< "$(panes_inside "${worktree_path}")"
 if [[ "${#busy_panes[@]}" -gt 0 && "${force}" == "false" && "${after_exit}" == "true" ]]; then
   echo "Worktree: ${worktree_path}"
   echo "Branch:   ${branch}"
-  echo "Commits:  all on ${trunk}"
+  echo "Commits:  ${commits}"
   echo "Panes:    run a program inside:"
   printf '            %s\n' "${busy_panes[@]}"
   if [[ "${dry_run}" == "true" ]]; then
@@ -337,7 +371,7 @@ fi
 
 echo "Worktree: ${worktree_path}"
 echo "Branch:   ${branch}"
-echo "Commits:  all on ${trunk}"
+echo "Commits:  ${commits}"
 
 if [[ "${#idle_panes[@]}" -gt 0 ]]; then
   echo "Panes:    ${idle_panes[*]} move to ${main_clone}"

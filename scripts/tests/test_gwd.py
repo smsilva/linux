@@ -40,6 +40,11 @@ class Gwd(unittest.TestCase):
     (fake / "tmux").write_text(
       f'#!/bin/sh\ncase "$1" in\n  list-panes) cat "{self.panes}" ;;\n  send-keys) echo "$@" >> "{self.keys}" ;;\nesac\n')
     (fake / "tmux").chmod(0o755)
+    # A fake gh: the branch's pull requests are the lines of a file ("#7 CLOSED"), as gh pr list --jq prints them.
+    self.pull_requests = root / "pull-requests"
+    self.pull_requests.write_text("")
+    (fake / "gh").write_text(f'#!/bin/sh\ncat "{self.pull_requests}"\n')
+    (fake / "gh").chmod(0o755)
     self.state = root / "state"
     self.environment = {**os.environ, "PATH": f"{fake}:{BIN}:{os.environ['PATH']}", "XDG_STATE_HOME": str(self.state),
                         "GWD_HOOK_FOREGROUND": "true", "GWD_WAIT_SECONDS": "5"}
@@ -55,6 +60,14 @@ class Gwd(unittest.TestCase):
   def hook(self, reason="prompt_input_exit", cwd=None):
     payload = {"session_id": "s1", "hook_event_name": "SessionEnd", "reason": reason, "cwd": str(cwd or self.worktree)}
     return self.gwd("--hook", stdin=json.dumps(payload))
+
+  def work_not_on_the_trunk(self, pull_requests=""):
+    """A commit only the worktree's branch has, and the branch's pull requests on the fake GitHub."""
+    git("commit", "--quiet", "--allow-empty", "--message", "fix(repo): superseded", cwd=self.worktree)
+    self.pull_requests.write_text(pull_requests)
+
+  def branch_exists(self):
+    return bool(git("branch", "--list", "feat/topic", cwd=self.clone).strip())
 
   def pending(self):
     folder = self.state / "gwd" / "pending"
@@ -149,6 +162,35 @@ class Gwd(unittest.TestCase):
   def test_the_hook_with_nothing_pending_does_nothing(self):
     result = self.hook(cwd=self.worktree)
     self.assertEqual((result.returncode, result.stdout), (0, ""))
+    self.assertTrue(self.worktree.exists())
+
+  def test_closed_removes_the_worktree_and_branch_of_a_pull_request_closed_without_merging(self):
+    self.work_not_on_the_trunk("#7 CLOSED\n")
+    result = self.gwd("--closed", "feat/topic")
+    self.assertEqual(result.returncode, 0, result.stdout)
+    self.assertIn("pull request #7 CLOSED closed without merging", result.stdout)
+    self.assertFalse(self.worktree.exists())
+    self.assertFalse(self.branch_exists())
+
+  def test_closed_refuses_a_branch_with_no_pull_request(self):
+    self.work_not_on_the_trunk("")
+    result = self.gwd("--closed", "feat/topic")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("Pull requests of feat/topic: none", result.stdout)
+    self.assertTrue(self.worktree.exists())
+
+  def test_closed_refuses_a_branch_with_a_pull_request_still_open(self):
+    self.work_not_on_the_trunk("#7 CLOSED\n#8 OPEN\n")
+    result = self.gwd("--closed", "feat/topic")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("none open", result.stdout)
+    self.assertTrue(self.worktree.exists())
+
+  def test_without_closed_work_not_on_the_trunk_is_kept_and_the_option_named(self):
+    self.work_not_on_the_trunk("#7 CLOSED\n")
+    result = self.gwd("feat/topic")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("Pass --closed", result.stdout)
     self.assertTrue(self.worktree.exists())
 
 

@@ -29,6 +29,7 @@ def main():
     "tmux pane runs a program inside it, and moves idle shells to the main clone first.\n"
     "  gwd --dry-run <worktree path, folder name or branch>\n"
     "  gwd <worktree path, folder name or branch>\n"
+    "  gwd --closed <branch>   (its pull request closed without merging, so its commits never reach the trunk)\n"
     "Run it from inside the repository (git -C does not apply; cd into the main clone first).",
     file=sys.stderr,
   )

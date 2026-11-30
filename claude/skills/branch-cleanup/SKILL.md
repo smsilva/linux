@@ -11,7 +11,7 @@ Cross-cutting docs (`HANDOFF.md`, status reports) that pile up on a `feat/*` bra
 
 ## Clean up the local clone after a merge
 
-- Remove the merged branch's worktree with `gwd`: it refuses while a tmux pane runs a program inside it and moves idle shells out. A session inside its own worktree runs `gwd --after-exit`, and the `SessionEnd` hook `gwd --hook` removes it once the session has exited. `claude-guard-worktree-remove` refuses a direct `git worktree remove`.
+- Remove the merged branch's worktree with `gwd`: it refuses while a tmux pane runs a program inside it and moves idle shells out. A session inside its own worktree runs `gwd --after-exit`, and the `SessionEnd` hook `gwd --hook` removes it once the session has exited. A pull request closed without merging (superseded) leaves commits that never reach the trunk: `gwd --closed <branch>` removes its worktree once GitHub shows it closed and none open. `claude-guard-worktree-remove` refuses a direct `git worktree remove`.
 - Delete local branches whose upstream is `[gone]` and whose content is already on `main`: check with `git cherry origin/main <branch>` or the PR state, since rebase merges rewrite SHAs.
 - Delete the `backup/*` refs created for that branch.
 - Never delete a branch or worktree with uncommitted changes or work not on any remote.

@@ -5,7 +5,7 @@ description: Use when writing a CV, bio, LinkedIn post, or talk abstract for Sil
 
 # About Silvio
 
-**Who:** Silvio Silva — Developer Master at CI&T (since 11/2019) — Belo Horizonte/MG, Brazil. Portuguese (native), English (professional).
+**Who:** Silvio Silva — Developer Master (since 11/2019) — Belo Horizonte/MG, Brazil. Portuguese (native), English (professional).
 
 **Current focus (2025–2026):** Cloud Engineering on Azure and AWS; Crossplane with KCL; Claude Code, MCP, and agent skills; Python; Backstage; Terraform Stacks.
 

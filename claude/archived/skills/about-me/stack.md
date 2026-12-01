@@ -13,7 +13,7 @@ Rationale (which role gave the experience) lives in `timeline.md`, not here.
 ## Kubernetes & platform
 
 - **Kubernetes** (expert) — production AKS, Istio Service Mesh, KEDA autoscalers, Helm, Envoy
-- **Crossplane + KCL** (learning) — current focus at CI&T
+- **Crossplane + KCL** (learning) — current focus at work
 - **Backstage**, **GitHub Enterprise**, **Bitbucket** — platform engineering surface
 
 ## Infrastructure as Code

@@ -77,9 +77,9 @@ One section per role, newest first. Each section has:
 
 Roles to include (from LinkedIn, deduplicated against PDF):
 
-1. CI&T — Developer Master (09/2022 – Present, Belo Horizonte/MG, Hybrid)
-2. CI&T — Systems Architect (04/2021 – 09/2022, Belo Horizonte/MG)
-3. CI&T — Software Engineer (11/2019 – 04/2021, Belo Horizonte)
+1. Current employer — Developer Master (09/2022 – Present, Belo Horizonte/MG, Hybrid)
+2. Current employer — Systems Architect (04/2021 – 09/2022, Belo Horizonte/MG)
+3. Current employer — Software Engineer (11/2019 – 04/2021, Belo Horizonte)
 4. Optum — Senior Software Developer / Tech Lead (05/2016 – 11/2019, Belo Horizonte/MG)
 5. MedAlliance Net — Senior Systems Analyst (02/2009 – 04/2016, Recife)
 6. CSI — Comércio Soluções Inteligentes — Technical Lead (02/2008 – 01/2009, Recife)
@@ -132,8 +132,8 @@ Note at the top: "Canonical source is `claude/CLAUDE.md` — this is a summary s
 
 The skill is considered working when:
 
-1. Asking Claude "what's my background with Crossplane?" triggers `about-me` → reads `stack.md` and `timeline.md` (CI&T Developer Master section) → answers with the Crossplane+KCL bullet from the CI&T role.
-2. Asking "write me a 3-sentence bio for a TDC talk submission" reads `SKILL.md` only, produces a bio mentioning Developer Master at CI&T + cloud/AI focus + healthcare background.
+1. Asking Claude "what's my background with Crossplane?" triggers `about-me` → reads `stack.md` and `timeline.md` (Developer Master section) → answers with the Crossplane+KCL bullet from the current role.
+2. Asking "write me a 3-sentence bio for a TDC talk submission" reads `SKILL.md` only, produces a bio mentioning Developer Master + cloud/AI focus + healthcare background.
 3. Asking "do I have a CKA?" reads `credentials.md` and reports it as expired in 2023.
 4. The skill does not auto-load when the conversation is unrelated (e.g., a bash script edit).
 

@@ -50,7 +50,7 @@ description: Use when writing a CV, bio, LinkedIn post, or talk abstract for Sil
 
 # About Silvio
 
-**Who:** Silvio Silva — Developer Master at CI&T (since 11/2019) — Belo Horizonte/MG, Brazil. Portuguese (native), English (professional).
+**Who:** Silvio Silva — Developer Master (since 11/2019) — Belo Horizonte/MG, Brazil. Portuguese (native), English (professional).
 
 **Current focus (2025–2026):** Cloud Engineering on Azure and AWS; Crossplane with KCL; Claude Code, MCP, and agent skills; Python; Backstage; Terraform Stacks.
 
@@ -100,7 +100,7 @@ Create `claude/skills/about-me/timeline.md` with this exact content:
 
 Newest first. English summary bullets are canonical; original pt-BR bullets from LinkedIn are preserved in collapsible appendices for direct quoting.
 
-## CI&T — Developer Master (09/2022 – Present, Belo Horizonte/MG, Hybrid)
+## Current employer — Developer Master (09/2022 – Present, Belo Horizonte/MG, Hybrid)
 
 - Cloud Operations team; strategic initiatives in cloud infra, automation, AI integration, and cost optimization.
 - Azure services delivered: Cosmos DB (MongoDB), PostgreSQL, Container Apps, API Management, B2C.
@@ -120,13 +120,13 @@ Newest first. English summary bullets are canonical; original pt-BR bullets from
 
 </details>
 
-## CI&T — Systems Architect (04/2021 – 09/2022, Belo Horizonte/MG)
+## Current employer — Systems Architect (04/2021 – 09/2022, Belo Horizonte/MG)
 
 - Architect role on Global B2B initiatives.
 - Terraform Stacks adoption; authored `tf-packager`.
 - Spoke at TDC (The Developer's Conference).
 
-## CI&T — Software Engineer (11/2019 – 04/2021, Belo Horizonte)
+## Current employer — Software Engineer (11/2019 – 04/2021, Belo Horizonte)
 
 - Cloud Engineer in a Cloud Engineering Squad.
 - Stack: Spring Boot, Kubernetes (AKS, Minikube, Kind), Helm, Istio Service Mesh, Envoy, Telepresence, ETCD, Docker, Vagrant, Multipass, Python, microservices, Robot Framework, Appium, Bash, JMeter, tmux, SQL Server, MongoDB (Azure Cosmos DB and Mongo Atlas), Azure DevOps, Azure Front Door, Imperva, New Relic, JIRA, Mockito, Clean Architecture.
@@ -199,7 +199,7 @@ Newest first. English summary bullets are canonical; original pt-BR bullets from
 
 ## Career arc
 
-Recife (1997–2008) → Belo Horizonte (2009–present). Healthcare domain throughout (Policlínica Santa Clara → OPS → MedAlliance → Optum → CI&T healthcare clients). Pivoted to cloud engineering at CI&T (2019), then to AI-assisted development and agentic tooling from 2025 onward.
+Recife (1997–2008) → Belo Horizonte (2009–present). Healthcare domain throughout (Policlínica Santa Clara → OPS → MedAlliance → Optum → healthcare clients of the current employer). Pivoted to cloud engineering in 2019, then to AI-assisted development and agentic tooling from 2025 onward.
 ````
 
 - [ ] **Step 2: Verify**
@@ -246,7 +246,7 @@ Rationale (which role gave the experience) lives in `timeline.md`, not here.
 ## Kubernetes & platform
 
 - **Kubernetes** (expert) — production AKS, Istio Service Mesh, KEDA autoscalers, Helm, Envoy
-- **Crossplane + KCL** (learning) — current focus at CI&T
+- **Crossplane + KCL** (learning) — current focus at work
 - **Backstage**, **GitHub Enterprise**, **Bitbucket** — platform engineering surface
 
 ## Infrastructure as Code
@@ -468,7 +468,7 @@ Expected: `about-me` listed.
 Ask:
 > "What's my background with Crossplane?"
 
-Expected: Claude invokes `about-me`, reads `SKILL.md`, then reads `stack.md` (and optionally `timeline.md` for context), reports `Crossplane + KCL (learning)` with the CI&T Developer Master context.
+Expected: Claude invokes `about-me`, reads `SKILL.md`, then reads `stack.md` (and optionally `timeline.md` for context), reports `Crossplane + KCL (learning)` with the Developer Master context.
 
 - [ ] **Step 3: Routing test — credentials question**
 
@@ -482,7 +482,7 @@ Expected: Claude reads `credentials.md`, reports the CKA as expired in 12/2023.
 Ask:
 > "Write me a 3-sentence bio for a TDC talk submission."
 
-Expected: bio mentions Developer Master at CI&T + cloud/AI focus + healthcare background, read from `SKILL.md` alone (no need to load all references).
+Expected: bio mentions Developer Master + cloud/AI focus + healthcare background, read from `SKILL.md` alone (no need to load all references).
 
 - [ ] **Step 5: Negative test — irrelevant context**
 

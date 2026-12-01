@@ -2,6 +2,8 @@
 # The open journeys of a GitHub repository and the progress of each (getnereus/nereus docs/agent/journeys.md):
 # a journey is an open issue labelled "journey" whose sub-issues are its steps; its progress is the closed
 # sub-issues over all of them, from the summary GitHub keeps on the parent issue, never from an agent's count.
+# With --jira (a project that opts into Jira, see the journey-status skill), a journey is an epic instead: its
+# progress is its done items over all of them, counted from saved Jira search results (the Atlassian MCP's JSON).
 
 this_script_path="$(realpath "${0}")"
 this_script_name="${this_script_path##*/}"
@@ -15,6 +17,9 @@ show_usage() {
 
       --repo <owner/name>   The repository (default: the current directory's)
       --label <name>        The journey label (default: journey)
+      --jira <file>         Count Jira epics instead, from a saved search result (repeat for every page);
+                            the epics and their items may come in any of the files; Cancelled items do not count,
+                            and an item whose epic is not among them is grouped under its own epic as borrowed
       --json                Print a JSON array instead of lines
       --help                Show this help
 
@@ -22,6 +27,7 @@ show_usage() {
 
       ${this_script_name}
       ${this_script_name} --repo getnereus/nereus --json
+      ${this_script_name} --jira epics.json --jira items-1.json --jira items-2.json
 
 USAGE
 }
@@ -29,16 +35,52 @@ USAGE
 repo=""
 label="journey"
 output="lines"
+jira_files=()
 
 while [[ "${#}" -gt 0 ]]; do
   case "${1}" in
     --repo) repo="${2?--repo needs a value}"; shift 2 ;;
     --label) label="${2?--label needs a value}"; shift 2 ;;
+    --jira) jira_files+=("${2?--jira needs a file}"); shift 2 ;;
     --json) output="json"; shift ;;
     --help) show_usage; exit 0 ;;
     *) echo "${this_script_name}: unknown option: ${1}" >&2; show_usage >&2; exit 2 ;;
   esac
 done
+
+if [[ "${#jira_files[@]}" -gt 0 ]]; then
+  journeys="$(jq --slurp '
+    [.[] | (.data.issues // .issues // empty)[]] | unique_by(.key) as $issues
+    | ($issues | map(select(.fields.issuetype.name == "Epic"))) as $epics
+    | ($epics | map(.key)) as $epic_keys
+    | ($issues | map(select(.fields.issuetype.name != "Epic" and .fields.issuetype.name != "Initiative")
+        | select((.fields.status.name | test("^cancel"; "i")) | not))) as $items
+    | ($items | map(select(.fields.parent.key as $parent | $epic_keys | index($parent) | not))
+        | group_by(.fields.parent.key)
+        | map({key: .[0].fields.parent.key, summary: (.[0].fields.parent.fields.summary // ""), borrowed: true})) as $others
+    | [($epics[] | {key, summary: .fields.summary, borrowed: false}), $others[]]
+    | map(.key as $key
+        | ($items | map(select(.fields.parent.key == $key))) as $children
+        | {key, title: (.summary | sub("^\\[[^]]*\\] *"; "")), borrowed,
+           completed: ($children | map(select(.fields.status.statusCategory.key == "done")) | length),
+           total: ($children | length)})
+    | map((if .total == 0 then 0 else ((.completed * 1000 / .total + 0.5) | floor) end) as $tenths
+        | . + {percent: "\($tenths / 10 | floor).\($tenths % 10)"})
+  ' "${jira_files[@]}")" || exit 1
+
+  if [[ "${output}" == "json" ]]; then
+    echo "${journeys}"
+    exit 0
+  fi
+
+  jq --raw-output '
+    if length == 0 then "no epics"
+    else .[] | (if .borrowed then " (borrowed)" else "" end) as $borrowed
+      | if .total == 0 then "no items \(.key) \(.title)\($borrowed)"
+        else "\(.completed)/\(.total) (\(.percent)%) \(.key) \(.title)\($borrowed)" end
+    end' <<<"${journeys}"
+  exit 0
+fi
 
 if [[ -z "${repo}" ]]; then
   repo="$(gh repo view --json nameWithOwner --jq .nameWithOwner)" || exit 1

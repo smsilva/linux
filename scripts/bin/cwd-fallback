@@ -54,8 +54,8 @@ done
 
 parent="${parent:-/}"
 
-# Try <parent>/<prefix> for each shorter prefix of the name split at "-": platform-api-77301 tries
-# platform-api, then platform
+# Try <parent>/<prefix> for each shorter prefix of the name split at "-": work-api-77301 tries
+# work-api, then work
 prefix="${below}"
 
 while [[ "${prefix}" == *-* ]]; do

@@ -96,7 +96,7 @@ resolve() {
   return 0
 }
 
-# A repository with its own scripts/session/prompt (Nereus, platform-api) keeps its prompts where its own hook reads
+# A repository with its own scripts/session/prompt (Nereus, work-api) keeps its prompts where its own hook reads
 # them, and this hook skips it: a prompt written here would reach no session (#230). Refuse, naming its script; never
 # run it from here, since a repository's own scripts never run from this tool
 refuse_repository_copy() {

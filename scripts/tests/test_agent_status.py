@@ -59,23 +59,23 @@ class AgentStatus(unittest.TestCase):
   def page(self):
     return (self.state / "index.html").read_text()
 
-  def claim_jira(self, agent="adapa", issue="FLWP-8"):
+  def claim_jira(self, agent="adapa", issue="PROJ-8"):
     self.run_script(
       "claim", "--agent", agent, "--issue", issue, "--title", "the first controller",
-      "--journey", "FLWP-2", "--journey-title", "the audit API Group", "--done", "8", "--total", "10",
-      "--epic", "FLWP-1", "--epic-title", "an immutable audit trail",
+      "--journey", "PROJ-2", "--journey-title", "the audit API Group", "--done", "8", "--total", "10",
+      "--epic", "PROJ-1", "--epic-title", "an immutable audit trail",
     )
 
   def test_a_jira_claim_shows_its_journey_and_progress(self):
     self.register("adapa")
     self.claim_jira()
     row = self.rows()[0]
-    self.assertEqual((row["agent"], row["state"], row["issue"]), ("adapa", "busy", "FLWP-8"))
-    self.assertEqual((row["journey"]["done"], row["journey"]["total"], row["epic"]["key"]), (8, 10, "FLWP-1"))
+    self.assertEqual((row["agent"], row["state"], row["issue"]), ("adapa", "busy", "PROJ-8"))
+    self.assertEqual((row["journey"]["done"], row["journey"]["total"], row["epic"]["key"]), (8, 10, "PROJ-1"))
     self.assertIn("8/10 · 80%", self.page())
     self.assertIn('http-equiv="refresh"', self.page())
     listing = self.run_script().stdout
-    self.assertIn("FLWP-1 an immutable audit trail › FLWP-2 the audit API Group", listing)
+    self.assertIn("PROJ-1 an immutable audit trail › PROJ-2 the audit API Group", listing)
     self.assertIn("8/10 80%", listing)
 
   def test_a_github_claim_finds_its_journey_and_epic(self):
@@ -98,13 +98,13 @@ class AgentStatus(unittest.TestCase):
     record["pid"] = 1
     (self.state / "adapa.json").write_text(json.dumps(record))
     states = {row.get("issue"): row["state"] for row in self.rows()}
-    self.assertEqual(states["FLWP-8"], "orphaned")
+    self.assertEqual(states["PROJ-8"], "orphaned")
 
   def test_render_drops_the_record_of_a_session_that_is_gone(self):
     self.register("adapa")
     self.claim_jira()
     self.register("enmerkar")
-    self.claim_jira(agent="enmerkar", issue="FLWP-9")
+    self.claim_jira(agent="enmerkar", issue="PROJ-9")
     dead = subprocess.Popen(["true"])
     dead.wait()
     record = json.loads((self.state / "adapa.json").read_text())
@@ -113,8 +113,8 @@ class AgentStatus(unittest.TestCase):
     (self.sessions / "adapa.json").unlink()
     self.run_script("render")
     self.assertFalse((self.state / "adapa.json").exists())
-    self.assertEqual([row.get("issue") for row in self.rows()], ["FLWP-9"])
-    self.assertNotIn("FLWP-8", self.page())
+    self.assertEqual([row.get("issue") for row in self.rows()], ["PROJ-9"])
+    self.assertNotIn("PROJ-8", self.page())
 
   def test_render_keeps_a_claim_with_no_known_session(self):
     self.claim_jira()
@@ -127,27 +127,27 @@ class AgentStatus(unittest.TestCase):
 
   def test_a_session_coordinating_several_issues_has_one_row_each(self):
     self.register("adapa")
-    self.claim_jira(issue="FLWP-8")
-    self.claim_jira(issue="FLWP-9")
-    self.assertEqual([row["issue"] for row in self.rows()], ["FLWP-8", "FLWP-9"])
+    self.claim_jira(issue="PROJ-8")
+    self.claim_jira(issue="PROJ-9")
+    self.assertEqual([row["issue"] for row in self.rows()], ["PROJ-8", "PROJ-9"])
 
   def test_claiming_again_updates_and_keeps_the_claim_time(self):
     self.register("adapa")
     self.claim_jira()
     first = self.rows()[0]["claimed_at"]
-    self.run_script("claim", "--agent", "adapa", "--issue", "FLWP-8", "--journey", "FLWP-2", "--done", "9", "--total", "10")
+    self.run_script("claim", "--agent", "adapa", "--issue", "PROJ-8", "--journey", "PROJ-2", "--done", "9", "--total", "10")
     rows = self.rows()
     self.assertEqual((len(rows), rows[0]["journey"]["done"], rows[0]["claimed_at"]), (1, 9, first))
 
   def test_release_drops_the_claim(self):
     self.register("adapa")
     self.claim_jira()
-    self.run_script("release", "--agent", "adapa", "--issue", "FLWP-8")
+    self.run_script("release", "--agent", "adapa", "--issue", "PROJ-8")
     self.assertEqual([row.get("issue") for row in self.rows()], [None])
 
   def test_titles_are_escaped_on_the_page(self):
     self.register("adapa")
-    self.run_script("claim", "--agent", "adapa", "--issue", "FLWP-3", "--title", "<script>alert(1)</script>", "--url", "javascript:alert(1)")
+    self.run_script("claim", "--agent", "adapa", "--issue", "PROJ-3", "--title", "<script>alert(1)</script>", "--url", "javascript:alert(1)")
     page = self.page()
     self.assertNotIn("<script>alert", page)
     self.assertNotIn("javascript:", page)
@@ -156,7 +156,7 @@ class AgentStatus(unittest.TestCase):
     self.register("adapa")
     self.run_script("off")
     self.assertIn("Agent status is off", self.page())
-    self.assertIn("off, nothing recorded", self.run_script("claim", "--agent", "adapa", "--issue", "FLWP-8").stdout)
+    self.assertIn("off, nothing recorded", self.run_script("claim", "--agent", "adapa", "--issue", "PROJ-8").stdout)
     self.assertFalse((self.state / "adapa.json").exists())
     state = subprocess.run([str(SCRIPT), "state"], capture_output=True, text=True, env=self.environment)
     self.assertEqual((state.stdout.strip(), state.returncode), ("off", 1))
@@ -175,7 +175,7 @@ class AgentStatus(unittest.TestCase):
     self.assertEqual({row["agent"]: row["folder"] for row in self.rows()}, {"adapa": "linux", "etana": "linux"})
   def repository(self, main_branch="main", worktrees=()):
     """A main clone with linked worktrees, each (folder, branch), made of bare .git files."""
-    main = self.root / "repos" / "platform-api"
+    main = self.root / "repos" / "work-api"
     (main / ".git").mkdir(parents=True)
     (main / ".git" / "HEAD").write_text(f"ref: refs/heads/{main_branch}\n")
     for folder, branch in worktrees:
@@ -189,13 +189,13 @@ class AgentStatus(unittest.TestCase):
     return main
 
   def test_a_session_with_no_claim_shows_the_issue_of_its_worktrees_branch(self):
-    main = self.repository(worktrees=[("platform-api-77301", "feat/FLWP-77301-trail-store-alert")])
-    self.register("nanni", cwd=str(self.root / "repos" / "platform-api-77301"))
+    main = self.repository(worktrees=[("work-api-77301", "feat/PROJ-77301-trail-store-alert")])
+    self.register("nanni", cwd=str(self.root / "repos" / "work-api-77301"))
     row = self.rows()[0]
-    self.assertEqual((row["issue"], row["inferred"], row["about"]), ("FLWP-77301", True, "branch feat/FLWP-77301-trail-store-alert"))
-    self.assertIn("FLWP-77301?", self.run_script().stdout)
+    self.assertEqual((row["issue"], row["inferred"], row["about"]), ("PROJ-77301", True, "branch feat/PROJ-77301-trail-store-alert"))
+    self.assertIn("PROJ-77301?", self.run_script().stdout)
     self.run_script("render")
-    self.assertIn('FLWP-77301 <small>inferred</small>', self.page())
+    self.assertIn('PROJ-77301 <small>inferred</small>', self.page())
 
   def test_a_session_in_the_main_clone_shows_the_issue_of_the_worktree_it_used_last(self):
     main = self.repository(worktrees=[("linux-old", "feat/12-old"), ("linux-236", "feat/236-the-page")])
@@ -212,14 +212,14 @@ class AgentStatus(unittest.TestCase):
     self.assertNotIn("issue", self.rows()[0])
 
   def test_a_claim_wins_over_the_branch(self):
-    self.repository(worktrees=[("platform-api-77301", "feat/FLWP-77301-trail-store-alert")])
-    self.register("adapa", cwd=str(self.root / "repos" / "platform-api-77301"))
+    self.repository(worktrees=[("work-api-77301", "feat/PROJ-77301-trail-store-alert")])
+    self.register("adapa", cwd=str(self.root / "repos" / "work-api-77301"))
     self.claim_jira()
-    self.assertEqual([(row["issue"], row.get("inferred")) for row in self.rows()], [("FLWP-8", None)])
+    self.assertEqual([(row["issue"], row.get("inferred")) for row in self.rows()], [("PROJ-8", None)])
 
   def test_about_is_the_work_shown_after_the_issue(self):
     self.register("adapa")
-    self.run_script("claim", "--agent", "adapa", "--issue", "FLWP-8", "--title", "the long title", "--about", "the hook")
+    self.run_script("claim", "--agent", "adapa", "--issue", "PROJ-8", "--title", "the long title", "--about", "the hook")
     self.assertIn('<span title="the long title">the hook</span>', self.page())
     self.assertIn("the hook", self.run_script().stdout)
 
@@ -237,8 +237,8 @@ class AgentStatus(unittest.TestCase):
     self.register("adapa")
     self.register("etana")
     self.register("nami")
-    self.run_script("claim", "--agent", "adapa", "--issue", "FLWP-1", "--journey", "FLWP-9", "--done", "2", "--total", "10")
-    self.run_script("claim", "--agent", "etana", "--issue", "FLWP-2", "--journey", "FLWP-9", "--done", "1", "--total", "10")
+    self.run_script("claim", "--agent", "adapa", "--issue", "PROJ-1", "--journey", "PROJ-9", "--done", "2", "--total", "10")
+    self.run_script("claim", "--agent", "etana", "--issue", "PROJ-2", "--journey", "PROJ-9", "--done", "1", "--total", "10")
     by_progress = json.loads(self.run_script("list", "--sort", "progress", "--json").stdout)
     self.assertEqual([row["agent"] for row in by_progress], ["etana", "adapa", "nami"])
 

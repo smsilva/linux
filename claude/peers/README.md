@@ -84,19 +84,19 @@ agent-status claim \
 
 # A Jira issue: what the agent read through the MCP
 agent-status claim \
-  --issue FLWP-123 \
+  --issue PROJ-123 \
   --title "the audit trail's first controller" \
-  --url https://example.atlassian.net/browse/FLWP-123 \
-  --journey FLWP-100 \
+  --url https://example.atlassian.net/browse/PROJ-123 \
+  --journey PROJ-100 \
   --journey-title "the audit API Group" \
   --done 8 \
   --total 10 \
-  --epic FLWP-90 \
+  --epic PROJ-90 \
   --epic-title "an immutable audit trail"
 
 # The claim ends
 agent-status release \
-  --issue FLWP-123
+  --issue PROJ-123
 ```
 
 ## Settling a conflict

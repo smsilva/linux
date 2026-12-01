@@ -159,9 +159,9 @@ class CwdFallback(unittest.TestCase):
     return subprocess.run([FALLBACK, str(removed)], capture_output=True, text=True, check=True).stdout.strip()
 
   def test_a_removed_worktree_leads_to_the_main_clone_next_to_it(self):
-    (self.root / "platform-api" / ".git").mkdir(parents=True)
-    self.assertEqual(self.fallback(self.root / "platform-api-77301"), str(self.root / "platform-api"))
-    self.assertEqual(self.fallback(self.root / "platform-api-77301" / "docs" / "adr"), str(self.root / "platform-api"))
+    (self.root / "work-api" / ".git").mkdir(parents=True)
+    self.assertEqual(self.fallback(self.root / "work-api-77301"), str(self.root / "work-api"))
+    self.assertEqual(self.fallback(self.root / "work-api-77301" / "docs" / "adr"), str(self.root / "work-api"))
 
   def test_a_linked_worktree_with_a_git_file_counts_as_a_checkout(self):
     (self.root / "linux").mkdir()

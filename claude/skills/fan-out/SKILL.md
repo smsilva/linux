@@ -13,7 +13,7 @@ Batches that share one worktree never run `git stash`, `git checkout -- <path>`,
 
 ## Parallel subagents, one issue each
 
-Owner, 2026-11-12, platform-api FLWP-75938..75942:
+Owner, 2026-11-12, work-api PROJ-75938..75942:
 
 - Give each its own scratch directory (`<scratchpad>/<issue>/`), since five sharing one scratchpad overwrote each other's commit-message file.
 - Ask each to run only the checks its change touches (its own tests, the hooks it wires, lint, docs build), leaving the full suite to CI: five full test suites at once were slow and hit Docker timeouts.

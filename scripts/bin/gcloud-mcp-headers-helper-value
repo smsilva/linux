@@ -18,14 +18,14 @@ show_usage() {
 
       ${this_script_name}
 
-      ${this_script_name} --project ciandt-flow-platform
+      ${this_script_name} --project my-gcp-project
 
     Use in .mcp.json:
 
       {
         "type": "http",
         "url": "https://chatmcp.googleapis.com/mcp/v1",
-        "headersHelper": "${this_script_name} --project ciandt-flow-platform"
+        "headersHelper": "${this_script_name} --project my-gcp-project"
       }
 
 EOF

@@ -2,7 +2,7 @@
 
 Newest first. English summary bullets are canonical; original pt-BR bullets from LinkedIn are preserved in collapsible appendices for direct quoting.
 
-## CI&T — Developer Master (09/2022 – Present, Belo Horizonte/MG, Hybrid)
+## Current employer — Developer Master (09/2022 – Present, Belo Horizonte/MG, Hybrid)
 
 - Cloud Operations team; strategic initiatives in cloud infra, automation, AI integration, and cost optimization.
 - Azure services delivered: Cosmos DB (MongoDB), PostgreSQL, Container Apps, API Management, B2C.
@@ -22,13 +22,13 @@ Newest first. English summary bullets are canonical; original pt-BR bullets from
 
 </details>
 
-## CI&T — Systems Architect (04/2021 – 09/2022, Belo Horizonte/MG)
+## Current employer — Systems Architect (04/2021 – 09/2022, Belo Horizonte/MG)
 
 - Architect role on Global B2B initiatives.
 - Terraform Stacks adoption; authored `tf-packager`.
 - Spoke at TDC (The Developer's Conference).
 
-## CI&T — Software Engineer (11/2019 – 04/2021, Belo Horizonte)
+## Current employer — Software Engineer (11/2019 – 04/2021, Belo Horizonte)
 
 - Cloud Engineer in a Cloud Engineering Squad.
 - Stack: Spring Boot, Kubernetes (AKS, Minikube, Kind), Helm, Istio Service Mesh, Envoy, Telepresence, ETCD, Docker, Vagrant, Multipass, Python, microservices, Robot Framework, Appium, Bash, JMeter, tmux, SQL Server, MongoDB (Azure Cosmos DB and Mongo Atlas), Azure DevOps, Azure Front Door, Imperva, New Relic, JIRA, Mockito, Clean Architecture.
@@ -101,4 +101,4 @@ Newest first. English summary bullets are canonical; original pt-BR bullets from
 
 ## Career arc
 
-Recife (1997–2008) → Belo Horizonte (2009–present). Healthcare domain throughout (Policlínica Santa Clara → OPS → MedAlliance → Optum → CI&T healthcare clients). Pivoted to cloud engineering at CI&T (2019), then to AI-assisted development and agentic tooling from 2025 onward.
+Recife (1997–2008) → Belo Horizonte (2009–present). Healthcare domain throughout (Policlínica Santa Clara → OPS → MedAlliance → Optum → healthcare clients of the current employer). Pivoted to cloud engineering in 2019, then to AI-assisted development and agentic tooling from 2025 onward.

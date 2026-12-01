@@ -25,11 +25,11 @@ show_usage() {
 
       ${this_script_name} \\
         --org wasp-foundry \\
-        --repo platform-api
+        --repo work-api
 
       ${this_script_name} \\
         --org wasp-foundry \\
-        --repo platform-api \\
+        --repo work-api \\
         --key ~/.ssh/id_ed25519 \\
         --destination ~/git/wasp-foundry
 

@@ -678,7 +678,7 @@ def main():
   commands = parser.add_subparsers(dest="command")
 
   claim = commands.add_parser("claim", help="record an issue this agent works on")
-  claim.add_argument("--issue", required=True, help="FLWP-123, or a GitHub number (123 or #123)")
+  claim.add_argument("--issue", required=True, help="PROJ-123, or a GitHub number (123 or #123)")
   claim.add_argument("--title", help="a short text about the issue (GitHub: its title by default)")
   claim.add_argument("--about", help="a short description of what the work is about, shown after the issue (default: its title)")
   claim.add_argument("--url", help="the issue's link (GitHub: found)")

@@ -157,6 +157,11 @@
             "type": "command",
             "command": "\"${HOME}/.scripts/claude-guard-main-clone\"",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "\"${HOME}/.scripts/claude-land-e2e-mark\" --guard",
+            "timeout": 5
           }
         ]
       },

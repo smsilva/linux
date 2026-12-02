@@ -2,6 +2,7 @@
 
 Run: python3 -m unittest discover -s claude/pontos/tests
 """
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -195,15 +196,15 @@ class Pontos(unittest.TestCase):
     for quote in ('"', "'"):
       self.assert_line_hidden(f"password={quote}{self.QUOTED_VALUE}{quote}, then")
       self.assert_line_hidden(f"{{{quote}password{quote}: {quote}{self.QUOTED_VALUE}{quote}}} end")
-    for quote in ('\\"', '\\\\\\"'):  # hidden too, and an escaped quote keeps the log blocked
-      self.assert_blocked(f"password={quote}{self.QUOTED_VALUE}{quote}, then")
-      self.assert_blocked(f"{{{quote}password{quote}: {quote}{self.QUOTED_VALUE}{quote}}} end")
+    for quote in ('\\"', '\\\\\\"'):  # hidden too, and an escaped quote hides the rest of its turn
+      self.assert_hidden_to_turn_end(f"password={quote}{self.QUOTED_VALUE}{quote}, then")
+      self.assert_hidden_to_turn_end(f"{{{quote}password{quote}: {quote}{self.QUOTED_VALUE}{quote}}} end")
 
   def test_a_quoted_value_with_a_quote_inside_is_hidden(self):
     for text in ('password = "fake \\" alpha bravo" end', "password = \"it's a fake value\" end",
                  'password = \\"fake \\\\\\" alpha bravo\\" end'):  # an odd count: the marker, the safe side
       self.assertTrue(self.pontos.check(text), text)
-      self.assertEqual(self.pontos.redact(text), (self.pontos.REDACTED_OPEN_QUOTE, 1), text)
+      self.assertEqual(self.pontos.redact(text), (self.pontos.REDACTED_TO_TURN_END, 1), text)
     self.assert_line_hidden("password = 'fake \"alpha\" bravo' end")
 
   def test_a_quoted_value_with_a_long_first_word_leaves_no_tail(self):
@@ -314,7 +315,7 @@ class Pontos(unittest.TestCase):
       self.assertTrue(self.pontos.check(text), text)
       redacted, count = self.pontos.redact(f"before\n{text}\nafter")
       self.assertEqual(count, 1, text)
-      self.assertIn(redacted, ("before\n[REDACTED]\nafter", f"before\n{self.pontos.REDACTED_OPEN_QUOTE}\nafter"), text)
+      self.assertIn(redacted, ("before\n[REDACTED]\nafter", f"before\n{self.pontos.REDACTED_TO_TURN_END}"), text)
 
   def test_a_line_with_its_quotes_in_pairs_leaves_the_log_clean(self):
     for text in ('''--data '{"password":"abcdefghijklmnop"}' | cut -c1-80; echo "FAKEWORD"''',
@@ -330,7 +331,9 @@ class Pontos(unittest.TestCase):
       self.assertEqual(redacted, "before\n[REDACTED]\nafter", text)
       self.assertEqual(self.pontos.check(redacted), [], text)
 
-  def test_a_quote_left_open_on_its_line_keeps_the_log_blocked(self):
+  NEXT_TURN = "\n### 10:01 · owner\n\nthe next turn"
+
+  def test_a_quote_left_open_on_its_line_hides_the_rest_of_its_turn(self):
     for text in ('password="abcdefghijklmnop\nFAKEWORD" end', "password='abcdefghijklmnop$qrs end\nFAKEWORD'",
                  'aws_secret_access_key = "wJal(rXUtnFEMI\nFAKEWORD"',
                  'password="alpha bravo" token="abcdefghijklmnop\nFAKEWORD"',
@@ -338,21 +341,74 @@ class Pontos(unittest.TestCase):
                  """password='abcdefghijklmnop'"'"'\nFAKEWORD' end""",  # shlex quoting
                  "password=abcdefghijklmnop\\\nFAKEWORD end",  # a backslash continuation
                  """--data '{"password":"abcdefghijklmnop"}\nFAKEWORD end""",  # a quote opened before, never closed
-                 "it's password=abcdefghijklmnop\nFAKEWORD"):  # an apostrophe blocks too: the safe side
-      redacted, count = self.pontos.redact(text)
-      self.assertEqual(count, 1, text)
-      self.assertTrue(redacted.startswith(f"{self.pontos.REDACTED_OPEN_QUOTE}\n"), text)
-      self.assertTrue(self.pontos.check(redacted), text)
-      self.assertEqual(self.pontos.redact(redacted), (redacted, 0), text)  # stays the same, stays blocked
-    # the marker blocks only as a line of its own: code or prose that quotes it does not
+                 "it's password=abcdefghijklmnop\nFAKEWORD"):  # an apostrophe counts too: the safe side
+      self.assert_hidden_to_turn_end(text)
+    # the old marker blocks only as a line of its own: code or prose that quotes it does not
+    self.assertTrue(self.pontos.check(self.pontos.REDACTED_OPEN_QUOTE))
     self.assertEqual(self.pontos.check(f'  MARKER = "{self.pontos.REDACTED_OPEN_QUOTE}"'), [])
+    self.assertEqual(self.pontos.check(self.pontos.REDACTED_TO_TURN_END), [])
 
-  def assert_blocked(self, text):
-    redacted, count = self.pontos.redact(text)
+  def assert_hidden_to_turn_end(self, text):
+    """The marked line and the rest of its turn are gone behind one marker; the next turn stays as it was."""
+    redacted, count = self.pontos.redact(f"before\n{text}{self.NEXT_TURN}")
     self.assertEqual(count, 1, text)
-    self.assertEqual(redacted.split("\n")[0], self.pontos.REDACTED_OPEN_QUOTE, text)
-    self.assertTrue(self.pontos.check(redacted), text)
-    self.assertEqual(self.pontos.redact(redacted), (redacted, 0), text)  # stays the same, stays blocked
+    self.assertTrue(redacted.startswith(f"before\n{self.pontos.REDACTED_TO_TURN_END}\n### "), (text, redacted))
+    self.assertTrue(redacted.endswith(self.NEXT_TURN), (text, redacted))
+    self.assertNotIn("FAKEWORD", redacted, text)
+    self.assertEqual(self.pontos.check(redacted), [], text)
+    self.assertEqual(self.pontos.redact(redacted), (redacted, 0), text)  # stays the same
+
+  def test_a_quote_left_open_in_the_first_turn_keeps_the_second_turn(self):
+    text = ("### 10:00 · agent\n\nbefore\npassword='abcdefghijklmnop\nFAKEWORD'\nmore of it\n"
+            "### 10:01 · owner\n\nthe second turn\n")
+    redacted, count = self.pontos.redact(text)
+    self.assertEqual((redacted, count), (f"### 10:00 · agent\n\nbefore\n{self.pontos.REDACTED_TO_TURN_END}\n"
+                                         "### 10:01 · owner\n\nthe second turn\n", 1))
+    self.assertEqual(self.pontos.check(redacted), [])
+
+  def test_every_place_inside_the_hidden_rest_of_a_turn_counts_once(self):
+    text = ("a\npassword='abcdefghijklmnop\nb\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz\n"
+            "it's token='qrstuvwxyzabcdef\nFAKEWORD'" + self.NEXT_TURN)
+    redacted, count = self.pontos.redact(text)
+    self.assertEqual((redacted, count), (f"a\n{self.pontos.REDACTED_TO_TURN_END}{self.NEXT_TURN}", 1))
+
+  def test_a_released_line_hides_only_itself(self):
+    text = "a\npassword='abcdefghijklmnop\nFAKEWORD'\nb" + self.NEXT_TURN
+    listing = []
+    self.pontos.redact(text, listing=listing)
+    self.assertEqual(len(listing), 1)
+    used = set()
+    redacted, count = self.pontos.redact(text, released=[listing[0][0]], used=used)
+    self.assertEqual((redacted, count), ("a\n[REDACTED]\nFAKEWORD'\nb" + self.NEXT_TURN, 1))
+    self.assertEqual(used, {listing[0][0]})
+
+  def test_the_listing_names_every_marked_line_of_a_turn(self):
+    # the one the rest of the turn absorbed too, so one release lets the whole turn go
+    text = "a\npassword='abcdefghijklmnop\nb\nit's token='qrstuvwxyzabcdef\nFAKEWORD'\nc" + self.NEXT_TURN
+    listing = []
+    self.pontos.redact(text, listing=listing)
+    self.assertEqual(len(listing), 2)
+    redacted, _ = self.pontos.redact(text, released=[digest for digest, _, _ in listing])
+    self.assertEqual(redacted, "a\n[REDACTED]\nb\n[REDACTED]\nFAKEWORD'\nc" + self.NEXT_TURN)
+
+  def test_an_old_marker_left_on_disk_hides_the_rest_of_its_turn(self):
+    # a file the redact of before wrote: its marker line, then the value's next lines in clear
+    text = f"### 10:00 · owner\n\nbefore\n{self.pontos.REDACTED_OPEN_QUOTE}\nFAKEWORD'\nmore{self.NEXT_TURN}"
+    self.assertTrue(self.pontos.check(text))
+    redacted, count = self.pontos.redact(text)
+    self.assertEqual((redacted, count), (f"### 10:00 · owner\n\nbefore\n{self.pontos.REDACTED_TO_TURN_END}{self.NEXT_TURN}", 1))
+    self.assertEqual(self.pontos.check(redacted), [])
+    self.assertEqual(self.pontos.without_marker(f"a\n{self.pontos.REDACTED_OPEN_QUOTE}\nb"), "a\n[REDACTED]\nb")
+
+  def test_release_proves_an_old_spool_by_its_text_and_a_new_one_by_its_digest(self):
+    body = "a\n[REDACTED]\nFAKEWORD'\nb"
+    self.assertTrue(self.pontos.proven(f"a\n{self.pontos.REDACTED_OPEN_QUOTE}\nFAKEWORD'\nb", body, None))
+    self.assertFalse(self.pontos.proven(f"a\n{self.pontos.REDACTED_OPEN_QUOTE}\nOTHER'\nb", body, None))
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    spool = f"a\n{self.pontos.REDACTED_TO_TURN_END}"
+    self.assertTrue(self.pontos.proven(spool, body, digest))
+    self.assertFalse(self.pontos.proven(spool, body + "\nmore", digest))
+    self.assertFalse(self.pontos.proven(spool, body, None))
 
   def test_a_closed_value_inside_a_quote_that_closes_on_a_later_line_leaves_the_log_clean(self):
     # the value ends on its line (its own quote closed, then a space, a delimiter or the line's end); what stays open is
@@ -382,13 +438,14 @@ class Pontos(unittest.TestCase):
     self.assertIn("\n[REDACTED]\n", redacted)
     self.assertEqual(self.pontos.check(redacted), [])
 
-  def test_a_line_inside_a_code_block_whose_quotes_do_not_pair_keeps_the_log_blocked(self):
-    redacted, count = self.pontos.redact(self.FENCED.replace("{close}", ""))  # the ''' never closes in the block
+  def test_a_line_inside_a_code_block_whose_quotes_do_not_pair_hides_the_rest_of_its_turn(self):
+    redacted, count = self.pontos.redact(self.FENCED.replace("{close}", "") + self.NEXT_TURN)  # the ''' never closes
     self.assertEqual(count, 1)
-    self.assertIn(f"\n{self.pontos.REDACTED_OPEN_QUOTE}\n", redacted)
-    self.assertTrue(self.pontos.check(redacted))
+    self.assertTrue(redacted.endswith(f"\n{self.pontos.REDACTED_TO_TURN_END}{self.NEXT_TURN}"), redacted)
+    self.assertNotIn("it's done", redacted)
+    self.assertEqual(self.pontos.check(redacted), [])
 
-  def test_a_wrapper_quote_that_never_closes_or_a_value_that_goes_on_keeps_the_log_blocked(self):
+  def test_a_wrapper_quote_that_never_closes_or_a_value_that_goes_on_hides_the_rest_of_its_turn(self):
     for text in ('''rep(\'\'\'password="fake alpha bravo charlie"\nFAKEWORD''',  # the ''' never closes in the turn
                  '''rep(\'\'\'password="fake alpha bravo charlie"\nFAKEWORD\n### next turn\n\'\'\')''',
                  '''curl --fail --user "probes:${password}" \\''',  # a continuation with nothing after it
@@ -397,22 +454,22 @@ class Pontos(unittest.TestCase):
                  """password="abcdefghijklmnop"'\nFAKEWORD' end""",  # an adjacent segment on the next line
                  '''password="alpha bravo" token=\\\nabcdefghijklmnop end''',  # a secret the continuation joins
                  '''rep(\'\'\'password="fake alpha bravo" \\"\nFAKEWORD\'\'\')'''):  # an escaped quote
-      self.assert_blocked(text)
+      self.assert_hidden_to_turn_end(text)
 
-  def test_a_value_s_own_quote_left_open_blocks_whatever_comes_before_it(self):
+  def test_a_value_s_own_quote_left_open_hides_the_rest_of_its_turn_whatever_comes_before_it(self):
     for text in ("it's password='abcdefghijklmnop\nFAKEWORD'",  # the apostrophe evens the count
                  """it's "x" password='abcdefghijklmnop\nFAKEWORD'""",
                  "it's 'ghp_abcdefghijklmnopqrstuvwx\nFAKEWORD'",  # a value that starts the match: its quote is before it
                  "it's 'Bearer abcdefghijklmnopqrstuvwxyz\nFAKEWORD'",
                  "it's 'token=abcdefghijklmnop\nFAKEWORD'"):
-      self.assert_blocked(text)
+      self.assert_hidden_to_turn_end(text)
 
-  def test_an_escaped_quote_on_a_hidden_line_blocks(self):
+  def test_an_escaped_quote_on_a_hidden_line_hides_the_rest_of_its_turn(self):
     for text in ("password='abcdefghijklmnop\\'\nFAKEWORD'",  # closed for a shell, escaped for Python or JSON
                  '{\\"password\\":\\"abcdefghijklmnop\\\\\\"\nFAKEWORD\\"}',  # the same, inside an escaped JSON
                  'token=abcdefghijklmnop \\"FAKEWORD\\"',  # any escaped quote, even with nothing visibly open
                  r'''{\"password\":\"alpha bravo\"} end'''):
-      self.assert_blocked(text)
+      self.assert_hidden_to_turn_end(text)
 
   def test_a_value_whose_quote_closes_on_its_line_stays_clean(self):
     # the anchored check adds no block to these: the opening quote is found and closed, or the key's own quote closes
@@ -504,6 +561,16 @@ class Pontos(unittest.TestCase):
     # an open session rebuilds its log each turn: the next build is redacted too, not blocked again
     self.assertEqual(self.pontos.write_spool(self.session, [("2026-10-29", "x.md", "Bearer abcdefghijklmnopqrstuvwxyz, then more")], set()), {})
 
+  def test_the_redact_command_unblocks_a_file_the_old_marker_blocked(self):
+    old = f"### 10:00 · owner\n\nbefore\n{self.pontos.REDACTED_OPEN_QUOTE}\nFAKEWORD'\nmore\n### 10:01 · agent\n\nkept"
+    self.assertTrue(self.pontos.write_spool(self.session, [("2026-10-29", "x.md", old)], set()))
+    self.pontos.REMOTE = str(self.root / "drive")
+    with mock.patch("sys.stdout", new=io.StringIO()):
+      self.assertEqual(self.pontos.command_redact(type("Args", (), {"session": self.session[:8], "dry_run": False})), 0)
+    self.assertEqual(self.pontos.load(self.root / f"state/sessions/{self.session}/state.json")["blocked"], {})
+    self.assertEqual((self.root / "drive/raw/2026-10-29/x.md").read_text(),
+                     f"### 10:00 · owner\n\nbefore\n{self.pontos.REDACTED_TO_TURN_END}\n### 10:01 · agent\n\nkept")
+
   MARKED = "it's password='abcdefghijklmnop\nFAKEWORD'\nthe line after"
 
   def rewrite_transcript(self, text):
@@ -511,7 +578,8 @@ class Pontos(unittest.TestCase):
                             "message": {"role": "user", "content": text}}])
 
   def marked_log(self, text=MARKED):
-    """A session whose log the redact left blocked by the marker."""
+    """A session whose log the redact hid from a marked line to the end of its turn: not blocked, uploaded, and
+    releasable."""
     self.rewrite_transcript(text)
     hook = {"session_id": self.session, "cwd": str(self.main), "transcript_path": str(self.path)}
     me = self.pontos.me_of(self.session, hook)
@@ -519,7 +587,9 @@ class Pontos(unittest.TestCase):
     self.pontos.write_spool(self.session, self.pontos.build_session(me), set())
     with mock.patch("sys.stdout", new=io.StringIO()):
       self.pontos.command_redact(type("Args", (), {"session": self.session[:8], "dry_run": False}))
-    self.assertTrue(self.state()["blocked"])
+    self.assertFalse(self.state()["blocked"])
+    self.assertTrue(self.state()["releasable"])
+    self.assertTrue(all(self.pontos.REDACTED_TO_TURN_END in copy and "FAKEWORD" not in copy for copy in self.on_drive()))
     return me
 
   def state(self):
@@ -583,24 +653,24 @@ class Pontos(unittest.TestCase):
 
   def test_release_live_refuses_a_session_no_running_claude_holds_and_changes_nothing(self):
     self.marked_log()
-    before = self.state()
+    before, drive = self.state(), self.on_drive()
     self.session_process({"PATH": "/usr/bin"}, command="bash")
     self.assertEqual(self.release("1\n", live=True)[0], 1)
     self.pontos.session_pid = lambda session: None
     self.assertEqual(self.release("1\n", live=True)[0], 1)
     self.assertEqual(self.state(), before)
-    self.assertEqual(self.on_drive(), [])
+    self.assertEqual(self.on_drive(), drive)
 
   def test_release_without_a_terminal_refuses_and_changes_nothing(self):
     self.marked_log()
-    before = self.state()
+    before, drive = self.state(), self.on_drive()
     done = subprocess.run([sys.executable, str(BIN / "pontos-save"), "release", "--session", self.session[:8]],
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, env={**os.environ, "PONTOS_REMOTE": str(self.root / "drive")})
     self.assertEqual(done.returncode, 1)
     self.assertIn("terminal", done.stderr)
     self.assertEqual(done.stdout, "")  # no listing either
     self.assertEqual(self.state(), before)
-    self.assertEqual(self.on_drive(), [])
+    self.assertEqual(self.on_drive(), drive)
 
   def test_release_clears_the_marker_uploads_and_a_rebuild_keeps_passing(self):
     me = self.marked_log()
@@ -608,7 +678,7 @@ class Pontos(unittest.TestCase):
     self.assertEqual(code, 0)
     self.assertEqual(self.state()["blocked"], {})
     text = self.on_drive()[0]
-    self.assertNotIn(self.pontos.REDACTED_OPEN_QUOTE, text)
+    self.assertNotIn(self.pontos.REDACTED_TO_TURN_END, text)
     self.assertIn("[REDACTED]\nFAKEWORD'\nthe line after", text)  # the next line stays as the owner looked at it
     self.assertIn("\nreleased_lines: 1", text.split("\n---\n")[0])
     self.assertEqual(self.pontos.write_spool(self.session, self.pontos.build_session(me), set()), {})
@@ -619,66 +689,74 @@ class Pontos(unittest.TestCase):
 
   def test_release_needs_the_count_typed(self):
     self.marked_log()
-    before = self.state()
+    before, drive = self.state(), self.on_drive()
     for typed in ("", "y\n", "2\n"):
       code, _ = self.release(typed)
       self.assertEqual(code, 1, typed)
       self.assertEqual(self.state(), before, typed)
-    self.assertEqual(self.on_drive(), [])
+    self.assertEqual(self.on_drive(), drive)
 
-  def test_a_new_marked_line_blocks_again_after_a_release(self):
+  def spool(self):
+    return next((self.root / f"state/sessions/{self.session}/out").rglob("*.md")).read_text()
+
+  def assert_hidden_again(self, me, tail):
+    self.assertEqual(self.pontos.write_spool(self.session, self.pontos.build_session(me), set()), {})
+    self.assertIn(self.pontos.REDACTED_TO_TURN_END, self.spool())
+    self.assertNotIn(tail, self.spool())
+
+  def test_a_new_marked_line_hides_its_turn_again_after_a_release(self):
     me = self.marked_log()
     self.release("1\n")
     self.rewrite_transcript(f"{self.MARKED}\nit's token='qrstuvwxyzabcdef\nFAKEWORD'")
-    self.assertTrue(self.pontos.write_spool(self.session, self.pontos.build_session(me), set()))
+    self.assert_hidden_again(me, "FAKEWORD")
 
-  def test_a_released_line_with_another_next_line_blocks_again(self):
+  def test_a_released_line_with_another_next_line_hides_its_turn_again(self):
     me = self.marked_log()
     self.release("1\n")
     self.rewrite_transcript("it's password='abcdefghijklmnop\nANOTHERTAIL'\nthe line after")
-    self.assertTrue(self.pontos.write_spool(self.session, self.pontos.build_session(me), set()))
+    self.assert_hidden_again(me, "ANOTHERTAIL")
 
   def test_release_refuses_a_rebuild_that_hides_less_than_the_spool(self):
     live = "live-value-of-the-token-1234567890"
     with mock.patch.dict(os.environ, {"GITHUB_TOKEN": live}):
       self.marked_log(f"{self.MARKED}\nthe value {live} here")
-    before = self.state()
+    before, drive = self.state(), self.on_drive()
     with mock.patch.dict(os.environ):
       os.environ.pop("GITHUB_TOKEN", None)  # another terminal: the rebuild would upload the live value in clear
       code, printed = self.release("1\n")
     self.assertEqual(code, 1)
     self.assertEqual(printed, "")
     self.assertEqual(self.state(), before)
-    self.assertEqual(self.on_drive(), [])
+    self.assertEqual(self.on_drive(), drive)
 
   def test_release_refuses_when_a_live_value_filled_a_whole_line(self):
     # hidden as the bare `[REDACTED]` other lines also show: only its position tells it apart
     live = "live-value-of-the-token-1234567890"
     with mock.patch.dict(os.environ, {"GITHUB_TOKEN": live}):
       self.marked_log(f"{self.MARKED}\n\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz\n\n{live}")
-    before = self.state()
+    before, drive = self.state(), self.on_drive()
     with mock.patch.dict(os.environ):
       os.environ.pop("GITHUB_TOKEN", None)
       self.assertEqual(self.release("1\n")[0], 1)
     self.assertEqual(self.state(), before)
-    self.assertEqual(self.on_drive(), [])
+    self.assertEqual(self.on_drive(), drive)
 
   def test_release_refuses_a_transcript_that_went_past_the_spool(self):
     # never checked in the session's environment, so never uploaded from here
     self.marked_log()
-    before = self.state()
+    before, drive = self.state(), self.on_drive()
     self.rewrite_transcript(f"{self.MARKED}\n\nwritten after the last build")
     self.assertEqual(self.release("1\n")[0], 1)
     self.assertEqual(self.state(), before)
-    self.assertEqual(self.on_drive(), [])
+    self.assertEqual(self.on_drive(), drive)
 
   def test_release_refuses_a_file_with_no_spool(self):
     self.marked_log()
-    before = self.state()
+    before, drive = self.state(), self.on_drive()
     next((self.root / f"state/sessions/{self.session}/out").rglob("*.md")).unlink()
     self.assertEqual(self.release("1\n")[0], 1)
     self.assertEqual(self.state(), before)
-    self.assertEqual(self.on_drive(), [])
+    self.assertEqual(self.on_drive(), drive)
 
   def test_release_keeps_what_the_session_end_wrote_in_the_header(self):
     me = self.marked_log()
@@ -698,12 +776,12 @@ class Pontos(unittest.TestCase):
     self.assertEqual(len(header), 1)
     self.assertEqual(header[0].split("\n---\n")[0].count("released_lines"), 1)
 
-  def test_a_changed_line_further_down_the_block_blocks_again(self):
+  def test_a_changed_line_further_down_the_block_hides_its_turn_again(self):
     lines = "it's password='abcdefghijklmnop\none\ntwo\nthree\nfour"
     me = self.marked_log(lines)
     self.release("1\n")
     self.rewrite_transcript(lines.replace("four", "FAKEWORD'"))
-    self.assertTrue(self.pontos.write_spool(self.session, self.pontos.build_session(me), set()))
+    self.assert_hidden_again(me, "FAKEWORD")
 
   def test_release_lists_the_whole_block_and_says_when_it_goes_past_the_window(self):
     self.marked_log("it's password='abcdefghijklmnop\none\ntwo\nthree\nfour")
@@ -743,7 +821,7 @@ class Pontos(unittest.TestCase):
     me = self.marked_log()
     self.release("1\n")
     self.rewrite_transcript("it's password='abcdefghijklmnop\nANOTHERTAIL'\nthe line after")
-    self.assertTrue(self.pontos.write_spool(self.session, self.pontos.build_session(me), set()))
+    self.assert_hidden_again(me, "ANOTHERTAIL")
     self.assertEqual([len(digests) for digests in self.state()["released"].values()], [0])
     self.assertEqual(self.release("1\n")[0], 0)
     self.assertEqual([len(digests) for digests in self.state()["released"].values()], [1])
@@ -789,7 +867,7 @@ class Pontos(unittest.TestCase):
   def test_release_keeps_a_log_that_shrank_blocked(self):
     self.marked_log()
     state = self.state()
-    state["files"] = {key: {"turns": 99} for key in state["blocked"]}
+    state["files"] = {key: {"turns": 99} for key in state["releasable"]}
     self.pontos.save(self.root / f"state/sessions/{self.session}/state.json", state)
     self.release("1\n")
     self.assertIn("the log shrank", self.state()["blocked"][next(iter(self.state()["blocked"]))][0])

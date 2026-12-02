@@ -196,6 +196,11 @@
           },
           {
             "type": "command",
+            "command": "\"${HOME}/.scripts/claude-land-e2e-mark\"",
+            "timeout": 5
+          },
+          {
+            "type": "command",
             "command": "\"${HOME}/.scripts/agent-status\" hook",
             "async": true
           }

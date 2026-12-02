@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""A Claude Code UserPromptSubmit hook: records the owner's `/land e2e` as a mark of the session, for one delivery.
+
+The `land` skill's Deliver step (`/land e2e`, `/land end-to-end`, `/land end to end`) is the owner's go for one deploy,
+the kept cluster included. A PreToolUse guard (Nereus `.claude/hooks/guard-kept-cluster`) lets an agent move the kept
+cluster only while this mark exists, so the go no longer depends on an agent remembering it (owner, 2026-12-02).
+
+Only a prompt the owner types reaches this hook: a peer's message, a subagent or a tool result never writes the mark.
+Any other prompt removes it, so the go lasts until the owner's next message.
+
+The mark is the empty file <directory>/<session_id>, the directory CLAUDE_LAND_E2E_DIR or
+${XDG_STATE_HOME:-~/.local/state}/claude/land-e2e. Always exits 0: it never blocks a prompt.
+"""
+import argparse
+import json
+import os
+import pathlib
+import re
+import sys
+
+LAND_E2E = re.compile(r"(?is)^\s*/land\b.*?(?<![\w-])(e2e|end-to-end|end to end)(?![\w-])")
+SESSION = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+def directory() -> pathlib.Path:
+  given = os.environ.get("CLAUDE_LAND_E2E_DIR")
+  if given:
+    return pathlib.Path(given)
+  state = os.environ.get("XDG_STATE_HOME") or str(pathlib.Path.home() / ".local" / "state")
+  return pathlib.Path(state) / "claude" / "land-e2e"
+
+
+def main() -> int:
+  parser = argparse.ArgumentParser(
+    description="Record the owner's /land e2e as a mark of the session (a UserPromptSubmit hook reading its JSON on stdin)."
+  )
+  parser.parse_args()
+  try:
+    data = json.load(sys.stdin)
+  except (json.JSONDecodeError, ValueError):
+    return 0
+  session = str(data.get("session_id") or "")
+  if not SESSION.fullmatch(session):
+    return 0
+  mark = directory() / session
+  if LAND_E2E.search(str(data.get("prompt") or "")):
+    mark.parent.mkdir(parents=True, exist_ok=True)
+    mark.touch()
+  else:
+    mark.unlink(missing_ok=True)
+  return 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())

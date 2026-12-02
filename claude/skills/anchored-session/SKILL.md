@@ -22,7 +22,7 @@ url: https://claude.ai/code/session_<id>
 
 ## Steps
 
-1. **Folder:** the one the owner names; otherwise the current session's working directory. `--name` only when the owner gives one: never derive it from the task (an issue number, a slug). Without it, the window takes the session's name, the one the Claude app shows, so the owner sees one name everywhere.
+1. **Folder:** the one the owner names; otherwise the repository the session's work is in (the checkout of the issue, branch or worktree in hand), never the session's home checkout when the work is elsewhere. When that is not clear, ask. `--name` only when the owner gives one: never derive it from the task (an issue number, a slug). Without it, the window takes the session's name, the one the Claude app shows, so the owner sees one name everywhere.
 
    **Agent name:** `--agent <name>` when the owner names the agent ("um agente ancorado chamado ishtar"): the session starts under that name (`agent --name`), and the window and the Claude app show it too; the script refuses a name another live session holds (`agent-name list`). A session that takes over another's work gets that work's session prompt first: `session-prompt save --agent <name> --file <draft>`, then `--prompt "Follow your session prompt: run session-prompt show and do what it says."`.
 2. **Run** the script and read what it prints.

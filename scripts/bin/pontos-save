@@ -106,10 +106,15 @@ QUOTE_BEFORE_MATCH = re.compile(r"\\*[\"']$")
 # a private key's whole block, not only its first line
 PRIVATE_KEY_BLOCK = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL)
 REDACTED = "[REDACTED]"
-# in place of a line that leaves a value's own quote open, whose quotes are not in pairs, that holds an escaped quote or
-# that ends in a backslash: its value may go on in the next lines, which the redact cannot tell, so the check refuses
-# this line and the log stays blocked for the owner
+# the redact of before wrote this in place of a marked line (below) and kept the log blocked for the owner; the check
+# still refuses it as a line of its own, and the redact hides it with the rest of its turn, so a file it left on disk
+# unblocks
 REDACTED_OPEN_QUOTE = "[REDACTED: a quote left open on this line]"
+# in place of a line that leaves a value's own quote open, whose quotes are not in pairs, that holds an escaped quote or
+# that ends in a backslash, and of the rest of its turn: its value may go on in the next lines, and no closing quote can
+# be trusted to end it, so it is hidden up to the turn's end, the boundary `next_lines` trusts too (owner, 2026-12-02,
+# smsilva/linux#292). The owner may still release the line (`pontos-save release`) to keep the rest of its turn
+REDACTED_TO_TURN_END = "[REDACTED: from a quote left open to the end of this turn]"
 # unless every value on it ends there (VALUE_DELIMITER after it) and what stays open closes within the next
 # CONTINUATION_LINES of its turn: a wrapper around the value (a Python ''' string, a shell `\` continuation), not the value
 VALUE_DELIMITER = re.compile(r"[ \t;|&)},\]]")
@@ -515,7 +520,7 @@ def check(text, own_emails=()):
   for word in denied():
     if re.search(rf"(?i)(?<!\w){re.escape(word)}(?!\w)", text):
       problems.append(f"a name of the deny-list: {word[:3]}...")
-  if OPEN_QUOTE_LINE.search(text):
+  if OPEN_QUOTE_LINE.search(text):  # a file the redact of before left: `redact` hides it with the rest of its turn
     problems.append("a value whose quote stays open on its line: it may go on in the next lines")
   return sorted(set(problems))
 
@@ -651,6 +656,14 @@ def next_lines(text, end):
   return block.split("\n") if block else []
 
 
+def turn_end(text, end):
+  """Where the turn of the line that ends at `end` ends: right before the next turn's header (its `\n` kept with it),
+  or the text's end. The residual risk: the bound trusts `\n### ` the way `next_lines` does, so a value whose own
+  continuation holds a line starting with `### ` ends the hidden span early, and that line onwards stays."""
+  stop = text.find("\n### ", end)
+  return len(text) if stop < 0 else stop
+
+
 def line_digest(text, start, end):
   """What the owner releases: a hidden line with the lines after it, so another tail is another decision."""
   return hashlib.sha256("\n".join([text[start:end], *next_lines(text, end)]).encode()).hexdigest()
@@ -670,15 +683,19 @@ def masked(text, spans=()):
 def hide_lines(text, released=(), listing=None, used=None):
   """Replaces each line with a secret's match, and every line a match runs over, whole. Where a value ends cannot be
   told from a line of shell or JSON (quotes inside it, escapes, adjacent segments), so no word around it stays: a log
-  loses a line, and a secret on Drive is worse. A line the owner released (`line_digest`) needs no marker; each one that
-  still does goes to `listing`, with its digest and shape, and each digest that matched goes to `used`. Returns the text
-  and how many places changed."""
+  loses a line, and a secret on Drive is worse. A marked line, whose value may go on, goes with the rest of its turn
+  behind REDACTED_TO_TURN_END, and every place inside that span counts with it as one; a line of the old marker is
+  marked too. A line the owner released (`line_digest`) loses only itself; each marked one that is not released goes to
+  `listing`, with its digest and shape (the ones a span absorbed too, so one release lets the whole turn go), and each
+  digest that matched goes to `used`. Returns the text and how many places changed."""
   places = []
   for pattern in SECRETS:
     for match in pattern.finditer(text):
       if not names_a_secret(match):
         places.append([text.rfind("\n", 0, match.start()) + 1, SECRET_LINE.match(text, match.end()).end(),
                        leaves_a_quote_open(match), [match.span()], ends_on_its_line(match)])
+  for match in OPEN_QUOTE_LINE.finditer(text):
+    places.append([match.start(), match.end(), True, [], False])
   merged = []
   for start, end, left_open, spans, ended in sorted(places):
     if merged and start <= merged[-1][1]:
@@ -688,7 +705,7 @@ def hide_lines(text, released=(), listing=None, used=None):
       merged[-1][4] = merged[-1][4] and ended
     else:
       merged.append([start, end, left_open, spans, ended])
-  parts, last = [], 0
+  parts, last, count = [], 0, 0
   for start, end, left_open, spans, ended in merged:
     marked = left_open or (may_go_on(text[start:end]) and not (ended and closes_further_down(text, start, end)))
     if marked and line_digest(text, start, end) in released:
@@ -698,10 +715,13 @@ def hide_lines(text, released=(), listing=None, used=None):
     if marked and listing is not None:
       shape = masked(text[start:end], [(first - start, min(last_char, end) - start) for first, last_char in spans])
       listing.append((line_digest(text, start, end), shape, [masked(line) for line in next_lines(text, end)]))
-    parts += [text[last:start], REDACTED_OPEN_QUOTE if marked else REDACTED]
-    last = end
+    if start < last:  # inside the rest of a turn already hidden
+      continue
+    parts += [text[last:start], REDACTED_TO_TURN_END if marked else REDACTED]
+    last = turn_end(text, end) if marked else end
+    count += 1
   parts.append(text[last:])
-  return "".join(parts), len(merged)
+  return "".join(parts), count
 
 
 def redact(text, own_emails=(), released=(), listing=None, used=None):
@@ -730,6 +750,26 @@ def redact(text, own_emails=(), released=(), listing=None, used=None):
   return text, count
 
 
+def releasable(text, own_emails=(), released=()):
+  """The digest of the body a release of every marked line would upload, or None with no marked line. Written where
+  the text is redacted (the session's build, `redact` in the session): the spool no longer holds the rest of a marked
+  turn, so `release` proves its rebuild against this digest, which differs when this terminal lacks a live value or the
+  transcript went past the build."""
+  listing = []
+  redact(text, own_emails, released, listing)
+  if not listing:
+    return None
+  body = log_parts(redact(text, own_emails, [*released, *(digest for digest, _, _ in listing)])[0])[1]
+  return hashlib.sha256(body.encode()).hexdigest()
+
+
+def keep_releasable(state, key, digest):
+  if digest:
+    state.setdefault("releasable", {})[key] = digest
+  else:
+    state.get("releasable", {}).pop(key, None)
+
+
 def turns(text):
   return text.count("\n### ")
 
@@ -745,6 +785,7 @@ def write_spool(session, built, own_emails):
   for day, name, text in built:
     if state.get("redact"):
       released, used = state.get("released", {}).get(f"{day}/{name}", []), set()
+      keep_releasable(state, f"{day}/{name}", releasable(text, own_emails, released))
       text, count = redact(text, own_emails, released, used=used)
       if count:  # never silent: status lists what a later build hid
         state.setdefault("redacted", {})[f"{day}/{name}"] = count
@@ -1063,6 +1104,9 @@ def command_redact(args):
         print(f"{key}: {count} place(s) to redact" + (f", still blocked: {'; '.join(problems)}" if problems else ""))
         continue
       path.write_text(text)
+      digest = releasable(before, emails)
+      if digest:  # a spool redacted before holds no marked line, and keeps what its redact proved
+        keep_releasable(state, key, digest)
       state.setdefault("redacted", {})[key] = count
       if problems:
         state["blocked"][key] = problems
@@ -1090,6 +1134,15 @@ def log_parts(text):
 
 def without_marker(body):
   return OPEN_QUOTE_LINE.sub(REDACTED, body)
+
+
+def proven(spool, body, digest):
+  """Whether the body a release would upload is what the session's environment checked: a spool the redact of before
+  wrote still holds the rest of each marked turn, so it equals the body, marker aside; a spool hidden to a turn's end
+  does not, so the body's digest must be the one its redact recorded (`releasable`)."""
+  if OPEN_QUOTE_LINE.search(spool):
+    return without_marker(spool) == without_marker(body)
+  return digest is not None and hashlib.sha256(body.encode()).hexdigest() == digest
 
 
 def session_pid(session):
@@ -1123,10 +1176,11 @@ def session_environ(pid):
 
 def command_release(args):
   """The owner's answer to a marker: lists the marked lines of one session's rebuild, masked, and on the count typed at
-  a terminal records them by digest, so they lose the marker in this and every later build; a line that was not listed
-  still blocks. The digests need the rebuild, but what goes up is the spool, built and checked in the session's
-  environment: a rebuild whose body differs from it, marker aside, is refused, since it may have text never checked
-  there or lack a live value this terminal does not hold. Nothing but the marker is released."""
+  a terminal records them by digest, so in this and every later build each hides only itself and the rest of its turn
+  goes up; a line that was not listed still hides its turn. The digests need the rebuild, but what goes up must be what
+  the session's environment checked: a rebuild whose body differs from the digest its redact recorded (`proven`) is
+  refused, since it may have text never checked there or lack a live value this terminal does not hold. Nothing but
+  the marked lines' turns is released."""
   if not sys.stdin.isatty():
     print("release needs a terminal: the owner runs it, an agent only when the owner asks in its own session", file=sys.stderr)
     return 1
@@ -1137,8 +1191,8 @@ def command_release(args):
   folder = folders[0]
   state = load(folder / "state.json")
   before = state.get("blocked", {})
-  if not before:
-    print(f"{folder.name[:8]}: nothing blocked")
+  if not before and not state.get("releasable"):
+    print(f"{folder.name[:8]}: nothing blocked or hidden to a turn's end")
     return 0
   me = me_of(folder.name)
   emails = own_emails(me)
@@ -1156,8 +1210,8 @@ def command_release(args):
       write_spool(folder.name, build_session(me), emails)
       state = load(folder / "state.json")
       before = state.get("blocked", {})
-      if not before:
-        print(f"{folder.name[:8]}: nothing blocked after a build in the session's environment")
+      if not before and not state.get("releasable"):
+        print(f"{folder.name[:8]}: nothing blocked or hidden to a turn's end after a build in the session's environment")
         upload(folder.name)
         return 0
   built = build_session(me) if me.get("transcript_path") else []
@@ -1184,7 +1238,7 @@ def command_release(args):
     digests = [*state.get("released", {}).get(key, []), *(digest for digest, _, _ in listings[key])]
     in_use[key] = set()
     bodies[key] = log_parts(redact(text, emails, digests, used=in_use[key])[0])[1]
-    if not path.is_file() or without_marker(log_parts(path.read_text())[1]) != without_marker(bodies[key]):
+    if not path.is_file() or not proven(log_parts(path.read_text())[1], bodies[key], state.get("releasable", {}).get(key)):
       print(f"{key}: the spool and a rebuild here differ, nothing released: the transcript went past the last build, or this terminal lacks a live value. Let the session build again: its next turn, or `pontos-save build` run from the session itself, never from another terminal, where a build without its live values writes them in clear, or from here with `--live`. Then run this again", file=sys.stderr)
       return 1
   for key, listing in listings.items():
@@ -1211,6 +1265,7 @@ def command_release(args):
     kept = [reason for reason in before.get(key, []) if reason.startswith(LIVE_VALUE)]
     problems = list(dict.fromkeys(check(body, emails) + shrank(body, state.get("files", {}).get(key, {})) + kept))
     state.setdefault("blocked", {}).pop(key, None)
+    keep_releasable(state, key, None)
     if problems:
       state["blocked"][key] = problems
     report.append(f"{key}: {len(released[key])} line(s) released" + (f", still blocked: {'; '.join(problems)}" if problems else ""))
@@ -1303,7 +1358,7 @@ def main():
   redacting.add_argument("--session", required=True, help="a session id or its first characters, matching one session")
   redacting.add_argument("--dry-run", action="store_true", help="count what would be redacted, change nothing")
   redacting.set_defaults(run=command_redact)
-  releasing = commands.add_parser("release", help="the owner, at a terminal: let the lines the marker keeps blocked go")
+  releasing = commands.add_parser("release", help="the owner, at a terminal: let the rest of a turn hidden from a marked line go")
   releasing.add_argument("--session", required=True, help="a session id or its first characters, matching one session")
   releasing.add_argument("--live", action="store_true", help="for a session still alive: build it first in its own environment, read from the process agent-name binds to it")
   releasing.set_defaults(run=command_release)

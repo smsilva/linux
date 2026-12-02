@@ -17,6 +17,9 @@ from unittest import mock
 
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 BIN = pathlib.Path(__file__).resolve().parents[3] / "scripts/bin"
+# turn headers the way render_log writes them: only these end a turn
+AGENT_TURN = "### 2026-12-02 10:00:00 -0300 · agent (claude-opus-5-5)"
+OWNER_TURN = "### 2026-12-02 10:01:00 -0300 · owner"
 
 
 def load(name):
@@ -331,7 +334,7 @@ class Pontos(unittest.TestCase):
       self.assertEqual(redacted, "before\n[REDACTED]\nafter", text)
       self.assertEqual(self.pontos.check(redacted), [], text)
 
-  NEXT_TURN = "\n### 10:01 · owner\n\nthe next turn"
+  NEXT_TURN = f"\n{OWNER_TURN}\n\nthe next turn"
 
   def test_a_quote_left_open_on_its_line_hides_the_rest_of_its_turn(self):
     for text in ('password="abcdefghijklmnop\nFAKEWORD" end', "password='abcdefghijklmnop$qrs end\nFAKEWORD'",
@@ -359,12 +362,25 @@ class Pontos(unittest.TestCase):
     self.assertEqual(self.pontos.redact(redacted), (redacted, 0), text)  # stays the same
 
   def test_a_quote_left_open_in_the_first_turn_keeps_the_second_turn(self):
-    text = ("### 10:00 · agent\n\nbefore\npassword='abcdefghijklmnop\nFAKEWORD'\nmore of it\n"
-            "### 10:01 · owner\n\nthe second turn\n")
+    text = (f"{AGENT_TURN}\n\nbefore\npassword='abcdefghijklmnop\nFAKEWORD'\nmore of it\n"
+            f"{OWNER_TURN}\n\nthe second turn\n")
     redacted, count = self.pontos.redact(text)
-    self.assertEqual((redacted, count), (f"### 10:00 · agent\n\nbefore\n{self.pontos.REDACTED_TO_TURN_END}\n"
-                                         "### 10:01 · owner\n\nthe second turn\n", 1))
+    self.assertEqual((redacted, count), (f"{AGENT_TURN}\n\nbefore\n{self.pontos.REDACTED_TO_TURN_END}\n"
+                                         f"{OWNER_TURN}\n\nthe second turn\n", 1))
     self.assertEqual(self.pontos.check(redacted), [])
+
+  def test_a_heading_inside_a_value_left_open_does_not_end_its_turn(self):
+    # markdown in a tool's output or a quoted log: only a header render_log writes ends a turn (smsilva/linux#296)
+    for heading in ("### heading", "### 10:00 · agent", f"{OWNER_TURN} and more"):
+      text = f"{AGENT_TURN}\n\nbefore\npassword='abcdefghijklmnop\n{heading}\nFAKEWORD'{self.NEXT_TURN}"
+      redacted, count = self.pontos.redact(text)
+      self.assertEqual((redacted, count), (f"{AGENT_TURN}\n\nbefore\n{self.pontos.REDACTED_TO_TURN_END}{self.NEXT_TURN}", 1), heading)
+      self.assertEqual(self.pontos.check(redacted), [], heading)
+
+  def test_a_turn_without_a_timestamp_ends_at_its_header(self):
+    text = "### ? · agent (unknown model)\n\nbefore\npassword='abcdefghijklmnop\nFAKEWORD'\n### ? · context compacted\n\nkept"
+    redacted, _ = self.pontos.redact(text)
+    self.assertEqual(redacted, f"### ? · agent (unknown model)\n\nbefore\n{self.pontos.REDACTED_TO_TURN_END}\n### ? · context compacted\n\nkept")
 
   def test_every_place_inside_the_hidden_rest_of_a_turn_counts_once(self):
     text = ("a\npassword='abcdefghijklmnop\nb\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz\n"
@@ -393,10 +409,10 @@ class Pontos(unittest.TestCase):
 
   def test_an_old_marker_left_on_disk_hides_the_rest_of_its_turn(self):
     # a file the redact of before wrote: its marker line, then the value's next lines in clear
-    text = f"### 10:00 · owner\n\nbefore\n{self.pontos.REDACTED_OPEN_QUOTE}\nFAKEWORD'\nmore{self.NEXT_TURN}"
+    text = f"{AGENT_TURN}\n\nbefore\n{self.pontos.REDACTED_OPEN_QUOTE}\nFAKEWORD'\nmore{self.NEXT_TURN}"
     self.assertTrue(self.pontos.check(text))
     redacted, count = self.pontos.redact(text)
-    self.assertEqual((redacted, count), (f"### 10:00 · owner\n\nbefore\n{self.pontos.REDACTED_TO_TURN_END}{self.NEXT_TURN}", 1))
+    self.assertEqual((redacted, count), (f"{AGENT_TURN}\n\nbefore\n{self.pontos.REDACTED_TO_TURN_END}{self.NEXT_TURN}", 1))
     self.assertEqual(self.pontos.check(redacted), [])
     self.assertEqual(self.pontos.without_marker(f"a\n{self.pontos.REDACTED_OPEN_QUOTE}\nb"), "a\n[REDACTED]\nb")
 
@@ -427,7 +443,7 @@ class Pontos(unittest.TestCase):
       self.assertEqual(self.pontos.check(redacted), [], text)
 
   # a Bash call's block, holding a Python script whose ''' string opened above the hidden line
-  FENCED = ("### 10:00 agent\n\n`Bash`:\n\n```bash\npython3 - <<'EOF'\nrep('''x = 1\n"
+  FENCED = (f"{AGENT_TURN}\n\n`Bash`:\n\n```bash\npython3 - <<'EOF'\nrep('''x = 1\n"
             'digest="$(curl --fail --user "probes:${password}" \\\\\n  "http://example.com/v2/" | cut)"\n'
             "{close}EOF\n```\n  → ok, 10 chars of output\n\nit's done")
 
@@ -447,7 +463,7 @@ class Pontos(unittest.TestCase):
 
   def test_a_wrapper_quote_that_never_closes_or_a_value_that_goes_on_hides_the_rest_of_its_turn(self):
     for text in ('''rep(\'\'\'password="fake alpha bravo charlie"\nFAKEWORD''',  # the ''' never closes in the turn
-                 '''rep(\'\'\'password="fake alpha bravo charlie"\nFAKEWORD\n### next turn\n\'\'\')''',
+                 '''rep(\'\'\'password="fake alpha bravo charlie"\nFAKEWORD\n''' + OWNER_TURN + '''\n\'\'\')''',
                  '''curl --fail --user "probes:${password}" \\''',  # a continuation with nothing after it
                  '''curl --fail --user "probes:${password}"\\\nFAKEWORD end''',  # the continuation glued to the value
                  '''rep(\'\'\'password="abcdefghijklmnop qrs\nFAKEWORD delta" \'\'\')''',  # the value itself spans lines
@@ -562,20 +578,21 @@ class Pontos(unittest.TestCase):
     self.assertEqual(self.pontos.write_spool(self.session, [("2026-10-29", "x.md", "Bearer abcdefghijklmnopqrstuvwxyz, then more")], set()), {})
 
   def test_the_redact_command_unblocks_a_file_the_old_marker_blocked(self):
-    old = f"### 10:00 · owner\n\nbefore\n{self.pontos.REDACTED_OPEN_QUOTE}\nFAKEWORD'\nmore\n### 10:01 · agent\n\nkept"
+    old = f"{AGENT_TURN}\n\nbefore\n{self.pontos.REDACTED_OPEN_QUOTE}\nFAKEWORD'\nmore\n{OWNER_TURN}\n\nkept"
     self.assertTrue(self.pontos.write_spool(self.session, [("2026-10-29", "x.md", old)], set()))
     self.pontos.REMOTE = str(self.root / "drive")
     with mock.patch("sys.stdout", new=io.StringIO()):
       self.assertEqual(self.pontos.command_redact(type("Args", (), {"session": self.session[:8], "dry_run": False})), 0)
     self.assertEqual(self.pontos.load(self.root / f"state/sessions/{self.session}/state.json")["blocked"], {})
     self.assertEqual((self.root / "drive/raw/2026-10-29/x.md").read_text(),
-                     f"### 10:00 · owner\n\nbefore\n{self.pontos.REDACTED_TO_TURN_END}\n### 10:01 · agent\n\nkept")
+                     f"{AGENT_TURN}\n\nbefore\n{self.pontos.REDACTED_TO_TURN_END}\n{OWNER_TURN}\n\nkept")
 
   MARKED = "it's password='abcdefghijklmnop\nFAKEWORD'\nthe line after"
 
-  def rewrite_transcript(self, text):
-    transcript(self.path, [{"type": "user", "timestamp": "2026-10-29T13:00:00Z", "version": "2.1.312", "cwd": str(self.main),
-                            "message": {"role": "user", "content": text}}])
+  def rewrite_transcript(self, *texts):
+    """One owner turn per text."""
+    transcript(self.path, [{"type": "user", "timestamp": f"2026-10-29T13:00:{second:02d}Z", "version": "2.1.312", "cwd": str(self.main),
+                            "message": {"role": "user", "content": text}} for second, text in enumerate(texts)])
 
   def marked_log(self, text=MARKED):
     """A session whose log the redact hid from a marked line to the end of its turn: not blocked, uploaded, and
@@ -769,7 +786,7 @@ class Pontos(unittest.TestCase):
     me = self.marked_log()
     self.release("1\n")
     self.pontos.write_spool(self.session, self.pontos.build_session(me), set())
-    self.rewrite_transcript(f"{self.MARKED}\n\n### the next turn\nit's token='qrstuvwxyzabcdef\nFAKEWORD'")
+    self.rewrite_transcript(self.MARKED, "it's token='qrstuvwxyzabcdef\nFAKEWORD'")
     self.pontos.write_spool(self.session, self.pontos.build_session(me), set())
     self.assertEqual(self.release("1\n")[0], 0)
     header = [copy for copy in self.on_drive() if "qrstuv" not in copy and "released_lines: 2" in copy]

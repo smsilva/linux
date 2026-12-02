@@ -115,6 +115,10 @@ REDACTED_OPEN_QUOTE = "[REDACTED: a quote left open on this line]"
 # be trusted to end it, so it is hidden up to the turn's end, the boundary `next_lines` trusts too (owner, 2026-12-02,
 # smsilva/linux#292). The owner may still release the line (`pontos-save release`) to keep the rest of its turn
 REDACTED_TO_TURN_END = "[REDACTED: from a quote left open to the end of this turn]"
+# a turn's header, exactly as render_log writes it: a line that only starts with `### ` (markdown in a tool's output, a
+# quoted log) may be part of a value left open, and never ends its turn (smsilva/linux#296)
+TURN_HEADER = re.compile(r"\n### (?:\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4}|\?) · "
+                         r"(?:owner|agent \([^\n]*\)|context compacted)$", re.MULTILINE)
 # unless every value on it ends there (VALUE_DELIMITER after it) and what stays open closes within the next
 # CONTINUATION_LINES of its turn: a wrapper around the value (a Python ''' string, a shell `\` continuation), not the value
 VALUE_DELIMITER = re.compile(r"[ \t;|&)},\]]")
@@ -630,11 +634,10 @@ def closes_further_down(text, start, end):
   hidden = text[start:end]
   if "\\'" in hidden or '\\"' in hidden:
     return False
-  turn = text.rfind("\n### ", 0, start) + 1
+  turn = turn_start(text, start)
   fences = [fence.end() for fence in FENCE.finditer(text, turn, start)]
   if len(fences) % 2:
-    stop = text.find("\n### ", end)
-    close = FENCE.search(text, end, len(text) if stop < 0 else stop)
+    close = FENCE.search(text, end, turn_end(text, end))
     if not close:
       return False
     block_start = text.find("\n", fences[-1]) + 1
@@ -651,17 +654,21 @@ def closes_further_down(text, start, end):
 def next_lines(text, end):
   """The lines after the one that ends at `end`, up to the next turn: where a value left open could go on, since no
   closing quote can be trusted to end it. A later turn, appended by the next build, does not change them."""
-  stop = text.find("\n### ", end)
-  block = text[end + 1:len(text) if stop < 0 else stop].rstrip()
+  block = text[end + 1:turn_end(text, end)].rstrip()
   return block.split("\n") if block else []
 
 
 def turn_end(text, end):
-  """Where the turn of the line that ends at `end` ends: right before the next turn's header (its `\n` kept with it),
-  or the text's end. The residual risk: the bound trusts `\n### ` the way `next_lines` does, so a value whose own
-  continuation holds a line starting with `### ` ends the hidden span early, and that line onwards stays."""
-  stop = text.find("\n### ", end)
-  return len(text) if stop < 0 else stop
+  """Where the turn of the line that ends at `end` ends: right before the next TURN_HEADER (its `\n` kept with it), or
+  the text's end. The residual risk: a value whose own continuation holds a line shaped exactly like a header."""
+  header = TURN_HEADER.search(text, end)
+  return header.start() if header else len(text)
+
+
+def turn_start(text, start):
+  """Where the turn of the line that starts at `start` starts: its TURN_HEADER's line, or the text's start."""
+  headers = list(TURN_HEADER.finditer(text, 0, start))
+  return headers[-1].start() + 1 if headers else 0
 
 
 def line_digest(text, start, end):

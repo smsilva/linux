@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""A Claude Code PreToolUse hook: refuses a wait loop or a long check in a Bash command run in the foreground.
+
+From 2026-11-19 to 2026-12-01, 168 Bash calls did not complete within their timeout and were moved to the background:
+58 wait loops (`until grep -q "^exit " log; do sleep 20; done`) and 77 long checks (`make checks`, `pytest cli`), most
+with a timeout of 500 to 600 s, which `make checks` outlasts. Each one blocked the session until its timeout. The
+harness has the right tools: `run_in_background: true` notifies on exit, and the Monitor tool waits for a condition.
+
+A call that sets `run_in_background` runs. Exit 2 blocks the tool call and shows the message to the agent; exit 0 lets
+it run.
+"""
+import json
+import re
+import sys
+
+# A heredoc's body, kept out of the search: its opening line stays, the lines up to its delimiter go.
+BODY = re.compile(r"((?<!<)<<(?!<)-?\s*['\"]?(\w+)['\"]?[^\n]*)\n.*?\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
+QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+WORD = r"""(?:'[^']*'|"(?:[^"\\]|\\.)*"|[^\s;&|'"]+)"""
+# A command handed to tmux runs in its own window and blocks nothing here.
+TMUX = re.compile(r"\btmux\s+(?:new-window|new-session|split-window|send-keys|respawn-pane)\b(?:[ \t]+" + WORD + ")*")
+WAIT_LOOP = re.compile(r"\b(?:until|while)\b.*?\bdo\b.*?\bsleep\b.*?\bdone\b", re.S)
+# A wait bounded well inside the Bash timeout: timeout 20 bash -c 'until ...; do sleep 1; done'.
+SHORT_TIMEOUT = re.compile(r"\btimeout\s+(\d+)s?\s+(?:ba)?sh\s+-c\s+['\"]$")
+LONG_MAKE = re.compile(r"\bmake\b(?:\s+-C\s+\S+|\s+\w+=\S*)*\s+(?:checks|deck-test|scene-[\w-]+)\b")
+# pytest over the CLI's whole suite: 27 of its 43 foreground runs did not complete within the timeout, while a test
+# file (6 of 1189), no path (4 of 133) or a smaller tree (api: 2 of 58) almost always did; -k picks a few tests.
+PYTEST_TREE = re.compile(r"\bpytest\b[^;&|()<>\n]*?(?<![\w/.-])(?:\./)?cli(?:/tests)?/?(?=[\s;&|()<>]|$)")
+# A lone & sends the command to the background; the & of 2>&1 or &> is a redirection.
+SEPARATOR = re.compile(r"&&|\|\||[;\n|]|(?<![<>&])&(?![>&])")
+
+
+def segment(command: str, end: int):
+  """The rest of the simple command that ends at `end`, and the separator after it."""
+  separator = SEPARATOR.search(command, end)
+  if separator is None:
+    return command[end:], ""
+  return command[end:separator.start()], separator.group()
+
+
+def long_check(command: str) -> bool:
+  for match in LONG_MAKE.finditer(command):
+    if segment(command, match.end())[1] != "&":
+      return True
+  for match in PYTEST_TREE.finditer(command):
+    rest, separator = segment(command, match.end())
+    if separator != "&" and not re.search(r"(?:^|\s)-k\b", match.group() + rest):
+      return True
+  return False
+
+
+def wait_loop(command: str) -> bool:
+  for match in WAIT_LOOP.finditer(command):
+    bound = SHORT_TIMEOUT.search(command, 0, match.start())
+    if not (bound and int(bound.group(1)) < 120):
+      return True
+  return False
+
+
+def refusal(command: str):
+  command = TMUX.sub("tmux", BODY.sub(r"\1", command))
+  if wait_loop(command):
+    return (
+      "A wait loop blocks the session until the Bash timeout moves it to the background.\n"
+      "  To wait for a condition: the Monitor tool, with the until-condition\n"
+      "  To wait for a command you started: you are notified when a run_in_background call exits; do not poll it"
+    )
+  if long_check(QUOTED.sub("''", command)):
+    return (
+      "A long check blocks the session: make checks, scenes, deck-test and pytest over cli outlast the Bash timeout.\n"
+      "  Run it with run_in_background: true, its output going to a log; you are notified when it exits, do not poll it\n"
+      "  For a quick check, run one test file or one test (pytest path/test_x.py::test_y)"
+    )
+  return None
+
+
+def main():
+  try:
+    data = json.load(sys.stdin)
+  except json.JSONDecodeError:
+    return 0
+  if data.get("tool_name") != "Bash":
+    return 0
+  tool_input = data.get("tool_input") or {}
+  if tool_input.get("run_in_background"):
+    return 0
+  message = refusal(tool_input.get("command", ""))
+  if message is None:
+    return 0
+  print(message, file=sys.stderr)
+  return 2
+
+
+if __name__ == "__main__":
+  sys.exit(main())

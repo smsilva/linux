@@ -177,6 +177,11 @@
             "type": "command",
             "command": "\"${HOME}/.scripts/claude-guard-stdin\"",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "\"${HOME}/.scripts/claude-guard-foreground\"",
+            "timeout": 10
           }
         ]
       }

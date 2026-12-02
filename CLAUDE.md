@@ -15,6 +15,7 @@ Personal Linux (Ubuntu 24.04) configuration and automation toolkit: bash configu
 
 - Bash scripts: use the `/bash-scripts` skill
 - Commit messages: use the `conventional-commits` skill; format is enforced by the git `commit-msg` hook
+- No CI: "merge on green" means the local test runs (`python3 -m unittest claude/pontos/tests/test_pontos.py`, `python3 -m unittest discover -s scripts/tests -p 'test_*.py'`) passed, each logged to a file named after the agent
 
 ## Bash configuration chain
 

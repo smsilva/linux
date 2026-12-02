@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""A Claude Code PreToolUse hook: refuses a `cat` with no input in a Bash command that also holds a heredoc.
+
+Claude Code's Bash tool binds stdin to /dev/null only when the command has no heredoc; with a heredoc anywhere in it,
+every segment's stdin is a socket that never reaches EOF, so a `cat > file` with no input waits forever. From 2026-11-19
+to 2026-12-01 that pattern ran 10 times and hung 9, every time while writing a pull request's description to
+`/tmp/<branch>-pr.txt` (claude-code issues 64594 and 67234 ask to close stdin upstream).
+
+Exit 2 blocks the tool call and shows the message to the agent; exit 0 lets it run.
+"""
+import json
+import re
+import sys
+
+HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*['\"]?\w")
+# A heredoc's body, kept out of the search: its opening line stays, the lines up to its delimiter go.
+BODY = re.compile(r"((?<!<)<<(?!<)-?\s*['\"]?(\w+)['\"]?[^\n]*)\n.*?\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
+# A `cat` at the start of a command (not after a pipe), with only options and output redirections, then the command ends.
+BARE = re.compile(
+  r"(?:^|[\n;({]|&&|\|\|)\s*cat(?:\s+-[A-Za-z]+)*(?:\s*\d?>>?\s*[^\s;&|()<>]+)*\s*(?=$|[\n;&|)}])"
+)
+
+
+def blocks(command: str) -> bool:
+  return bool(HEREDOC.search(command)) and bool(BARE.search(BODY.sub(r"\1", command)))
+
+
+def main():
+  try:
+    data = json.load(sys.stdin)
+  except json.JSONDecodeError:
+    return 0
+  if data.get("tool_name") != "Bash":
+    return 0
+  if not blocks((data.get("tool_input") or {}).get("command", "")):
+    return 0
+  print(
+    "A cat with no input waits forever in this command: a heredoc anywhere in a Bash command keeps stdin open.\n"
+    "  To create a folder: mkdir -p <folder>\n"
+    "  To write a file: the Write tool (it creates the folders), or cat > <file> <<'EOF' with the heredoc on that cat",
+    file=sys.stderr,
+  )
+  return 2
+
+
+if __name__ == "__main__":
+  sys.exit(main())

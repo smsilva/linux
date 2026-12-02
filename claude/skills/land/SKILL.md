@@ -23,7 +23,7 @@ Take the working tree all the way to `main` in one go. Stop and report on any fa
 3. **Push** — `git push --force-with-lease --set-upstream origin <branch>`.
 
 4. **PR** — detect the host via `git remote get-url origin`.
-   - Write the description to `/tmp/<branch>-pr.txt` (markdown, repo-relative paths, `## Summary` + `## Test plan`; tick only the checks you actually ran).
+   - Write the description to `/tmp/<branch>-pr.txt` with the Write tool, never `cat >` in a shell command (markdown, repo-relative paths, `## Summary` + `## Test plan`; tick only the checks you actually ran).
    - Reuse an open PR for the branch if one exists (`gh pr list --head <branch>`); otherwise `gh pr create --base main --head <branch> --title "<conventional title>" --body-file /tmp/<branch>-pr.txt`.
    - Bitbucket, or `gh pr create` failed: show the compare/new-PR URL and stop — merge is manual there.
    - When the branch's worktree holds a superpowers SDD workspace (`.superpowers/sdd/<plan>/progress.md`, git-ignored), copy it to the session's scratchpad before the merge and put every `Ruling:` line in the PR description under "Rulings the agent made" (owner, 2026-11-28): the worktree is removed after the merge, and in the Nereus machines run (#2400) the ledger and review files lived only there, so the deferred review minors were lost until rebuilt by hand into getnereus/nereus#2412.

@@ -2,7 +2,7 @@ user_scripts_directory="${HOME}/.scripts"
 krew_bin_directory="${KREW_ROOT:-${HOME}/.krew}/bin"
 npm_packages_bin_directory="${HOME}/.npm-packages/bin"
 lmstudio_bin_directory="${HOME}/.lmstudio/bin"
-flow_cli_bin_directory="${HOME}/.nvm/versions/node/v24.14.0/bin"
+nvm_node_bin_directory="${HOME}/.nvm/versions/node/v24.14.0/bin"
 
 export CLAUDE_CONTEXT_TOKENS_REFERENCE=300000  # the context a session may reach before a save and /clear
 export CLAUDE_CONTEXT_THRESHOLD_WARNING=60
@@ -40,7 +40,7 @@ PATH=$(add_to_path "${HOME}/bin")
 PATH=$(add_to_path "${HOME}/.local/bin")
 PATH=$(add_to_path "${PYENV_ROOT}/bin")
 PATH=$(add_to_path "${lmstudio_bin_directory}")
-PATH=$(add_to_path "${flow_cli_bin_directory}")
+PATH=$(add_to_path "${nvm_node_bin_directory}")
 
 if which pyenv &> /dev/null; then
   eval "$(pyenv init -)"

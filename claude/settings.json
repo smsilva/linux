@@ -242,9 +242,7 @@
   "enabledPlugins": {
     "chrome-devtools-mcp@claude-plugins-official": false,
     "claude-md-management@claude-plugins-official": false,
-    "docs@flow-cloud-hub": false,
     "nats-channel@synadia-plugins": false,
-    "planning@flow-cloud-hub": true,
     "security-guidance@claude-plugins-official": true,
     "skill-creator@claude-plugins-official": false,
     "superpowers@claude-plugins-official": true,

@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""A Claude Code PreToolUse hook: refuses a heavy command (a test suite, a linter over the tree, a build, a cluster
+run) started outside heavy-run.
+
+On 2026-12-03 five sessions ran their test suites at once on one 8-core laptop: the load average reached 62 during a
+call. The sessions then agreed, by message, to wrap every heavy run in one flock, which held only while each agent
+remembered it. heavy-run decides how many may run at once from the machine's readings (claude/heavy-run/README.md);
+this hook is what makes a session use it.
+
+The heavy commands are in claude/heavy-run/commands, one regular expression per line, searched in each simple command
+of the Bash call (quoted text, heredoc bodies and leading VAR=value words left out). A match is refused unless
+heavy-run comes before it in that same simple command. What it cannot see: a heavy command inside a script, a Makefile
+target or a quoted `sh -c`.
+
+Exit 2 blocks the tool call and shows the message to the agent; exit 0 lets it run. A list that cannot be read lets
+every command run.
+"""
+import json
+import os
+import pathlib
+import re
+import sys
+
+COMMANDS = pathlib.Path(os.environ.get("HEAVY_RUN_COMMANDS_FILE") or pathlib.Path(__file__).resolve().parents[2] / "claude" / "heavy-run" / "commands")
+
+# As in claude-guard-foreground: a heredoc's body and quoted text are kept out of the search, and a simple command
+# ends at a separator.
+BODY = re.compile(r"((?<!<)<<(?!<)-?\s*['\"]?(\w+)['\"]?[^\n]*)\n.*?\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
+QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+SEPARATOR = re.compile(r"&&|\|\||[;\n|(){}]|(?<![<>&])&(?![>&])")
+# What may come before a command word: a shell keyword or a VAR=value word.
+LEADING = re.compile(r"^(?:(?:if|then|elif|else|do|while|until|time|!|\w+=\S*)\s+)+")
+HEAVY_RUN = re.compile(r"(?:^|[\s/])heavy-run(?![\w.-])")
+
+
+def patterns():
+  """The expressions of the list; a line that is not a regular expression is left out."""
+  found = []
+  try:
+    lines = COMMANDS.read_text().splitlines()
+  except OSError:
+    return found
+  for line in lines:
+    line = line.strip()
+    if not line or line.startswith("#"):
+      continue
+    try:
+      found.append(re.compile(line))
+    except re.error:
+      continue
+  return found
+
+
+def heavy(command: str, expressions):
+  """The first heavy command started outside heavy-run, as it was matched, or None."""
+  command = QUOTED.sub("''", BODY.sub(r"\1", command))
+  for simple in SEPARATOR.split(command):
+    simple = LEADING.sub("", simple.strip())
+    for expression in expressions:
+      match = expression.search(simple)
+      if match and not HEAVY_RUN.search(simple, 0, match.start()):
+        return " ".join(match.group().split())
+  return None
+
+
+def main():
+  try:
+    data = json.load(sys.stdin)
+  except json.JSONDecodeError:
+    return 0
+  if data.get("tool_name") != "Bash":
+    return 0
+  found = heavy((data.get("tool_input") or {}).get("command", ""), patterns())
+  if found is None:
+    return 0
+  print(
+    f"A heavy command starts through heavy-run, which takes one of the machine's slots or waits and says why: {found}\n"
+    "  Put heavy-run before it: heavy-run make test (a long one still goes with run_in_background: true)\n"
+    "  heavy-run --status shows the slots, who holds them and the readings behind the number\n"
+    f"  The heavy commands are listed in {COMMANDS}; a command that only names one (a search, an install) runs with the name quoted",
+    file=sys.stderr,
+  )
+  return 2
+
+
+if __name__ == "__main__":
+  sys.exit(main())

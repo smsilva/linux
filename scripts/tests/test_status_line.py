@@ -144,5 +144,48 @@ class StatusLineReport(unittest.TestCase):
     self.assertNotIn("--session", arguments)
 
 
+def five_hour_saved(limits):
+  """The five-hour.json a refresh saves with the limits choice set to limits (None when it saves none), and the line."""
+  now = int(time.time())
+  reading = {
+    "workspace": {"current_dir": "/tmp"}, "model": {"display_name": "Opus 5.5"}, "context_window": {"total_input_tokens": 1000},
+    "rate_limits": {
+      "five_hour": {"used_percentage": 27.5, "resets_at": now + 2 * HOUR},
+      "seven_day": {"used_percentage": 59, "resets_at": now + 2 * DAY},
+    },
+  }
+  with tempfile.TemporaryDirectory() as home:
+    config = pathlib.Path(home) / "claude-status-line" / "limits"
+    config.parent.mkdir(parents=True)
+    config.write_text(f"{limits}\n")
+    result = subprocess.run(
+      [SCRIPT], input=json.dumps(reading), capture_output=True, text=True,
+      env={"PATH": "/usr/bin:/bin", "HOME": home, "XDG_STATE_HOME": home, "XDG_CONFIG_HOME": home},
+    )
+    saved = pathlib.Path(home) / "claude-status-line" / "five-hour.json"
+    return (json.loads(saved.read_text()) if saved.exists() else None), ANSI.sub("", result.stdout)
+
+
+class StatusLineFiveHourSave(unittest.TestCase):
+  # claude-usage-5h reads the 5-hour window from this file, whatever segments the status line shows (#308)
+  def test_the_5_hour_reading_is_saved_with_no_segment_shown(self):
+    saved, line = five_hour_saved("none")
+    self.assertEqual(saved["used_percentage"], 27.5)
+    self.assertNotIn("28%", line)
+
+  def test_the_5_hour_reading_is_saved_with_only_the_weekly_segment_shown(self):
+    saved, line = five_hour_saved("weekly")
+    self.assertEqual(saved["used_percentage"], 27.5)
+    self.assertNotIn("28%", line)
+    self.assertIn("59%", line)
+
+  def test_the_5_hour_reading_saved_with_its_segment_shown_keeps_its_verdict(self):
+    saved, line = five_hour_saved("both")
+    self.assertEqual(saved["used_percentage"], 27.5)
+    self.assertIsNotNone(saved["projection_percentage"])
+    self.assertEqual(saved["verdict"], "ok")
+    self.assertIn("28%", line)
+
+
 if __name__ == "__main__":
   unittest.main()

@@ -101,6 +101,11 @@
           },
           {
             "type": "command",
+            "command": "\"${HOME}/.scripts/claude-settings-sync\" hook",
+            "timeout": 10
+          },
+          {
+            "type": "command",
             "command": "\"${HOME}/.scripts/agent-status\" hook",
             "async": true
           }

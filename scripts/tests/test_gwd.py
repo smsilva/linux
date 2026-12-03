@@ -137,6 +137,7 @@ class Gwd(unittest.TestCase):
     self.assertIn("removing", (self.state / "gwd" / "log").read_text())
 
   def test_the_hook_leaves_the_worktree_while_a_program_still_runs_there(self):
+    self.environment["GWD_WAIT_SECONDS"] = "1"  # it waits the whole budget out: the shortest one keeps what it asserts
     self.a_program_runs_inside()
     self.gwd("--after-exit", str(self.worktree))
     self.hook()

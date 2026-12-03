@@ -1,0 +1,90 @@
+#!/bin/bash
+this_script_path="$(realpath "${0}")"
+this_script_name="${this_script_path##*/}"
+
+maximum_age_seconds=600
+
+show_usage() {
+  cat <<EOT
+
+  Says what the Claude Code 5-hour usage window forecasts at its reset, from
+  the reading the status line saves in
+  \${XDG_STATE_HOME:-~/.local/state}/claude-status-line/five-hour.json.
+
+  Prints one line, such as: 5h: 42% used, forecast 61% at 14:30 (ok)
+
+    Exit codes:
+
+      0  the forecast is at most 100% (or too early to tell)
+      1  the forecast is above 100%: hold back subagents
+      2  no reading, older than 10 minutes, or its reset already passed
+
+    Options:
+
+      -h,  --help  Show this help
+      -j,  --json  Print the saved file
+
+    Examples:
+
+      ${this_script_name}
+
+      ${this_script_name} --json
+EOT
+}
+
+while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
+  case "${1}" in
+    -h | --help )
+      show_usage
+      exit 1
+      ;;
+
+    -j | --json )
+      json=true
+      ;;
+
+    * )
+      echo "Invalid option: ${1}"
+      show_usage
+      exit 1
+      ;;
+
+  esac
+  shift
+done
+
+json="${json:-false}"
+cache_file="${XDG_STATE_HOME:-${HOME}/.local/state}/claude-status-line/five-hour.json"
+
+if ! reading=$(jq --compact-output . "${cache_file}" 2>/dev/null); then
+  echo "5h: no reading (the status line has not saved one)"
+  exit 2
+fi
+
+now=$(date +%s)
+saved_at=$(jq --raw-output '.saved_at // 0' <<< "${reading}")
+resets_at=$(jq --raw-output '.resets_at // 0' <<< "${reading}")
+
+if (( now - saved_at > maximum_age_seconds || resets_at <= now )); then
+  echo "5h: stale reading"
+  exit 2
+fi
+
+if [[ "${json}" == true ]]; then
+  echo "${reading}"
+fi
+
+used=$(jq --raw-output '.used_percentage | ceil' <<< "${reading}")
+projection=$(jq --raw-output '.projection_percentage // empty' <<< "${reading}")
+verdict=$(jq --raw-output '.verdict // empty' <<< "${reading}")
+reset_time=$(date --date "@${resets_at}" +%H:%M)
+
+if [ -z "${projection}" ]; then
+  [[ "${json}" == true ]] || echo "5h: ${used}% used, no forecast yet, resets at ${reset_time}"
+  exit 0
+fi
+
+[[ "${json}" == true ]] || echo "5h: ${used}% used, forecast ${projection}% at ${reset_time} (${verdict})"
+
+(( projection > 100 )) && exit 1
+exit 0

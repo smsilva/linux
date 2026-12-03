@@ -166,6 +166,32 @@ window_verdict() {
   fi
 }
 
+# Save the 5-hour reading for claude-usage-5h, so agents can read its forecast without the status bar; never fails the render
+save_five_hour() {
+  local used="${1?}" resets_at="${2?}" projection="${3:-}" icon="${4:-}" verdict="" directory
+  directory="${XDG_STATE_HOME:-${HOME}/.local/state}/claude-status-line"
+
+  if [ -n "${projection}" ]; then
+    case "${icon}" in
+      "▼") verdict=slow ;;
+      *)   verdict=ok ;;
+    esac
+  fi
+  {
+    mkdir --parents "${directory}" \
+    && jq --null-input \
+      --argjson used "${used}" \
+      --argjson resets_at "${resets_at}" \
+      --arg projection "${projection}" \
+      --arg verdict "${verdict}" \
+      --argjson saved_at "$(date +%s)" \
+      '{used_percentage: $used, resets_at: $resets_at, projection_percentage: (if $projection == "" then null else ($projection | tonumber) end), verdict: (if $verdict == "" then null else $verdict end), saved_at: $saved_at}' \
+      > "${directory}/five-hour.json.$$" \
+    && mv "${directory}/five-hour.json.$$" "${directory}/five-hour.json"
+  } 2>/dev/null || rm --force "${directory}/five-hour.json.$$" 2>/dev/null
+  return 0
+}
+
 # Prints a window as "time left, usage, reset, verdict and projection", as in 2h18m 42% ↻ 14:30 • 61%
 limit_str() {
   local label="${1}" window="${2}" reset_format="${3}"
@@ -190,6 +216,8 @@ limit_str() {
       [[ "${window}" == seven_day ]] && verdict_display+="$(nereus_send_mark)"
     fi
   fi
+
+  [[ "${window}" == five_hour ]] && [ -n "${resets_at}" ] && save_five_hour "${used_exact}" "${resets_at}" "${projection}" "${verdict_icon}"
 
   printf "\033[38;5;247m%s \033[38;5;255m%s%%\033[38;5;247m%s%b" "${label}" "${used}" "${reset_display}" "${verdict_display}"
 }

@@ -5,6 +5,9 @@ this_script_directory="${this_script_path%/*}"
 
 PATH="${this_script_directory}:${PATH}"
 
+# The output is English: day names and number formats must not follow the machine's locale
+export LC_ALL=C.UTF-8
+
 cache_file="${XDG_STATE_HOME:-${HOME}/.local/state}/claude-status-line/weekly.json"
 history_directory="${XDG_STATE_HOME:-${HOME}/.local/state}/claude-status-line/weekly-history"
 

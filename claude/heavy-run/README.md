@@ -1,0 +1,145 @@
+# Heavy run
+
+On 2026-12-03 five Claude Code sessions ran their test suites at the same time on one 8-core laptop: the load average reached 62 during a call and the machine was too slow to use. The sessions then agreed, by message, to wrap every heavy run in one `flock`, which brought the load down and held only while each agent remembered it (smsilva/linux#306). `heavy-run` (`scripts/bin/heavy-run`) is the deterministic version: heavy work (a test suite, a linter over the tree, a build, a cluster run) takes one of the machine's slots, and the number of slots follows the machine's load and Claude's 5-hour usage window by the table below. The rule the agents follow is [`claude/rules/heavy-run.md`](../rules/heavy-run.md); `claude-guard-heavy-run` refuses a heavy command started outside it.
+
+## Usage
+
+```bash
+# Run a heavy command in a slot; it waits while there is none, and its exit code is the command's
+heavy-run make test
+
+# Give up after 10 minutes with no slot: exit 75, and the command did not run
+heavy-run --max-wait 600 -- make lint test
+
+# The slots now, who holds them, and each reading with the rule it triggered
+heavy-run --status
+
+# What the table says for readings you give instead of measuring
+heavy-run --status --reading load=62 --reading call=yes
+```
+
+A run that gets a slot at once prints nothing of its own. A run that waits says why on stderr, in one line, and again only when the reason changes:
+
+```text
+heavy-run: waiting: 1 of 1 slot held by enkidu (sleep 6, 4s); 1 slot because call yes (a call in progress: at most 1)
+heavy-run: running in slot 1 after 2s
+```
+
+With a slot free, a run that asks within 90 seconds of the last grant waits for the rest of them ([the settle time](#the-settle-time)):
+
+```text
+heavy-run: waiting: 1 of 2 slots held by enkidu (sleep 100, 3s); no new slot because last grant 2s ago (under 90s ago, with a slot held: no new slot)
+heavy-run: running in slot 2 after 1m27s
+```
+
+`heavy-run --status`, in those 90 seconds:
+
+```text
+Slots: 2 now, 1 held
+  slot 1: enkidu, pid 59270, 2s, sleep 9 (/home/me/git/linux-306-heavy-run)
+Readings:
+  cores             8       base 2
+  window forecast   75.0%   50% to 100%: base stays 2  <- decides
+  load per core     0.40    under 0.5: no limit
+  memory available  56.7%   25% or more: no limit
+  cpu pressure      4.2%    under 40%: no limit
+  memory pressure   0.0%    under 10%: no limit
+  io pressure       1.9%    under 40%: no limit
+  call              no      no call: no limit
+  last grant        2s ago  under 90s ago, with a slot held: no new slot  <- decides
+```
+
+`<- decides` marks the readings that give the number of slots, and the last grant when it is what makes a run wait.
+
+## The table
+
+The number of slots is a pure function of the readings (`decide` in the script): the same readings always give the same number, the tests give it readings and check the number, and no model takes part. The window moves the base by one, each machine reading says the most slots it allows, and the number is the lowest of them. The last row is not a number: it holds a new grant back after the last one ([the settle time](#the-settle-time)). `heavy-run --table` prints this table from the constants the functions use, and a test fails when the two differ:
+
+| Reading | How it is read | Value | Slots |
+| --- | --- | --- | --- |
+| cores | the machine's CPUs | known | base: 1 per 4 cores, at least 1 |
+|  |  | unknown | base 1 |
+| window forecast | the usage Claude's 5-hour window reaches at its reset, as `claude-usage-5h` reads it | above 100% (ahead of pace) | base - 1, at least 1 |
+|  |  | under 50% (room to spare) | base + 1 |
+|  |  | 50% to 100% | base |
+|  |  | unknown (no reading, older than 10 minutes, the window's first 30 minutes) | base |
+| load per core | the 1-minute load average of `/proc/loadavg` over the cores | 1.0 or more | at most 1 |
+|  |  | 0.5 or more | at most 2 |
+|  |  | under 0.5 | no limit |
+|  |  | unknown | at most 1 |
+| memory available | `MemAvailable` over `MemTotal` in `/proc/meminfo` | under 10% | pause |
+|  |  | under 25% | at most 1 |
+|  |  | 25% or more | no limit |
+|  |  | unknown | at most 1 |
+| cpu pressure | `some avg10` of `/proc/pressure/cpu` | 40% or more | at most 1 |
+|  |  | under 40% | no limit |
+|  |  | unknown | at most 1 |
+| memory pressure | `some avg10` of `/proc/pressure/memory` | 30% or more | pause |
+|  |  | 10% or more | at most 1 |
+|  |  | under 10% | no limit |
+|  |  | unknown | at most 1 |
+| io pressure | `some avg10` of `/proc/pressure/io` | 40% or more | at most 1 |
+|  |  | under 40% | no limit |
+|  |  | unknown | at most 1 |
+| call | an audio capture stream running in PipeWire (`pw-dump`): the microphone in use | yes | at most 1 |
+|  |  | no | no limit |
+|  |  | unknown | at most 1 |
+| last grant | the time a slot was last granted, kept in the state folder (`last-grant`) | under 90 seconds ago, with a slot held | no new slot |
+|  |  | 90 seconds ago or more, or no slot held | no limit |
+|  |  | unknown with a slot held (no time on record, or a slot held by a plain `flock`) | no new slot |
+
+- **An unknown reading never raises the number.** A machine reading that cannot be read allows one slot; an unknown window leaves the base as it is, as the rule on `claude-usage-5h` already tells sessions to go on without a fresh reading (`claude/rules/workflow.md`).
+- **The lowest level is a pause, and only memory reaches it.** A machine short of processor time slows down evenly, and one run at a time was enough on 2026-12-03, so the load, the cpu and io pressure, a call and the window never go under one slot: a session's work still moves. A machine short of memory does not slow down evenly: one more suite sends it into swap or to the kernel's OOM killer, which costs every session more than the wait. Under 10% of memory available, or with 30% of memory pressure, no new run starts until the reading recovers; the runs already started go on. A paused run says so, and `--max-wait` bounds the wait.
+- **The number is read when a run asks for a slot,** every 5 seconds while it waits (`--poll`) and when a settle time ends. A lower number never stops a run that already holds a slot.
+
+## The readings
+
+- **Load per core** is the figure of the incident (62 on 8 cores, 7.8 per core). It remembers the last minute, so a suite that goes quiet for a few seconds does not open the door.
+- **Pressure stall information** is the reading picked beyond CPU and memory: the kernel's own measure of the share of the last 10 seconds in which some task waited for the processor, for memory or for the disk. It is what "the machine is slow" means, it moves within seconds where the load average takes a minute, and it tells a machine waiting on the disk from one waiting on the processor, which the load average adds together.
+- **A call** is the second reading picked, since a call was what the load broke: any running audio capture stream counts, which is what Zoom or a meeting in the browser holds. A dictation holds one too while it records, at the cost of a short wait. Streams are counted, never named: a stream's name is whatever its program chose.
+- **The window forecast** is the one `claude-status-line` saves on each render to `five-hour.json` (the usage so far over the share of the window gone), read through `claude-usage-5h`, which owns what a fresh reading is. Above 100% the window would run out before its reset; under 50%, twice the pace would still fit. It is saved only while the status line shows the 5-hour segment (`claude-status-line-limits`).
+- **Not read:** the power source and the temperature. Neither took part in the incident, and a processor slowed down by heat already shows as load and pressure.
+
+The thresholds come from the machine on 2026-12-03 (8 cores, 32 GB). With one suite running under the agreed lock, over 3 minutes: load 21.6 to 28.9 (2.7 to 3.6 per core), cpu pressure 46% to 62%, io pressure 12% to 26%. With no run under the lock, over 20 seconds: load 3.3 to 4.0 (0.41 to 0.50 per core), cpu pressure 2% to 5%, io pressure 1% to 2%. Memory pressure stayed at 0% and the memory available between 59% and 64% in both. So one suite alone passes "1.0 per core" and "40% of cpu pressure": while it runs the next one waits, and two lighter commands may run together. They are constants at the top of the script.
+
+## The settle time
+
+After a slot is granted, no other slot is granted for 90 seconds while a slot is held. The readings lag behind a run that has just started: `some avg10` is an average over the last 10 seconds, the load average one over the last minute, and a suite starts with its lightest step. Without the settle time, runs that start within the same few seconds all read a calm machine and all get a slot, and suites started together are what the incident of 2026-12-03 was.
+
+- **A run on an idle machine never waits for it.** With no slot held nothing is settling: the first run starts at once, and so does the next one after it ends.
+- **90 seconds comes from one suite, measured on 2026-12-03:** `make lint test deck-test docs-build shellcheck`, alone under the agreed lock, read every second from 42 s after its command started. `some avg10` of cpu pressure read 18% at 42 s and passed 40% at 62 s; the load per core passed 1.0 at 49 s. The reading itself is quick: at a later step of the same run the processor's stall time went from under 10% to about 65% of each second, and `avg10` passed 40% 11 s later. The rest of the 62 s is the suite, whose linter runs first: by the rise of `avg10`, its heavy step began about 40 s in. 90 seconds leaves 28 s past those 62, for a suite that takes longer to reach its heavy step. One start was measured, and not what the machine read before it.
+- **It is deterministic.** The time of the last grant is in `last-grant` in the state folder (epoch seconds), written and read under the gate, and what it says is a pure function (`settle` in the script) of the slots held, the seconds since that grant and the settle time. `--settle <seconds>` gives another settle time, for tests (0 is none), and a test places the clock by writing `last-grant` in its own state folder.
+- **Unknown never raises here either.** With a slot held and no time on record (the file is missing, or is not a time), no new slot is granted until the slots are free. A lock taken with a plain `flock` on a linked slot file records no time, so while it holds its slot no other slot is granted.
+- **It counts from the last grant, whether or not that run is still going.** While a slot is held, a short run that already ended still holds the next one back for the rest of its 90 seconds.
+- **It does not cover a command that turns heavy later** than 90 seconds after its start (a build behind a long download, a suite behind a long first step). From then on the readings hold the next run, as they do for the whole of a run.
+
+## The slots
+
+A slot is an exclusive `flock` on `${XDG_STATE_HOME:-~/.local/state}/heavy-run/slot-<n>.lock`, the kernel's lock that `flock(1)` takes: the kernel drops it when the holder dies, so a killed run never leaves a slot taken. `gate.lock`, next to them, lets one process at a time count the held slots and take one, so two runs never take the last slot together, and `last-grant` keeps the time a slot was last granted.
+
+- **The holder** writes its process id, its session's name (`AGENT_NAME`), its command and its folder in its slot file, which is what `--status` and a waiting run show.
+- **The command** runs as a child that does not inherit the lock, so a process it leaves behind never keeps the slot; `SIGINT`, `SIGTERM` and `SIGHUP` are passed on to it, one that arrives while it starts included.
+- **Inside a heavy run,** another `heavy-run` runs at once (`HEAVY_RUN_SLOT` is set for the command): a Makefile that calls it does not wait for its own parent.
+- **A lock taken with `flock`:** a slot file may be a symbolic link to an older lock file. A plain `flock <that file> <command>` then holds that slot, and a run in that slot holds the old lock, so sessions move from the old lock to `heavy-run` one at a time: `ln --symbolic <old lock> ~/.local/state/heavy-run/slot-1.lock`, removed once no session uses the old lock. While a plain `flock` holds that slot, `heavy-run` grants no other one (the settle time).
+- **What it does not do:** keep a queue (the waiting run that reads first takes a freed slot).
+
+Exit codes: the command's own; 75 when `--max-wait` passed with no slot and 73 when the state folder cannot be written, and in both the command did not run.
+
+## The guard
+
+`claude-guard-heavy-run` (`scripts/bin/claude-guard-heavy-run`, a `PreToolUse` hook on `Bash` in `claude/settings.json`) refuses a heavy command started outside `heavy-run` and names what it matched. The heavy commands are in one place, [`commands`](commands): one regular expression per line, searched in each simple command of the call, with quoted text and heredoc bodies left out. To add one, add its line, and the commands it must refuse and must let run to `scripts/tests/test_heavy_run_guard.py`.
+
+- One test file is not heavy: `pytest` is refused only with no test file named.
+- A command that only names a heavy one (`git log --grep`, a search) runs with the name quoted.
+- It cannot see a heavy command inside a script, a Makefile target or a quoted `sh -c`; those call `heavy-run` themselves.
+- It runs where `~/.claude/settings.json` is the repository's `claude/settings.json` (the link `install.sh` makes) or carries the same entry. Claude Code normally picks up an edit to a settings file's hooks in the sessions already running, so the guard can start refusing in them as soon as the entry is there.
+
+## What it reuses
+
+The lock is `flock(2)` and the readings are the kernel's (`/proc/loadavg`, `/proc/meminfo`, `/proc/pressure`), PipeWire's `pw-dump` and `claude-usage-5h`: what `heavy-run` adds is the table and the wait. GNU parallel's `sem` and task-spooler (`tsp`) give a fixed number of slots and are not installed on this machine; `parallel --load` and `--memfree` hold a start on two of the readings, with no table to test. `systemd-run --user --scope` with `CPUWeight` changes how much of the processor a run gets, not how many run: it fits inside `heavy-run` as a later step.
+
+## Machine effects
+
+- `~/.local/state/heavy-run/` holds `gate.lock`, `last-grant` and one `slot-<n>.lock` per slot ever taken, created by the first run; `--status` and `--table` write nothing. To undo, with no run in progress: `rm --recursive ~/.local/state/heavy-run`.
+- The hook is one entry of `claude/settings.json`, in force once `~/.claude/settings.json` has it; to undo, remove it.
+- No timer, no service and no package.

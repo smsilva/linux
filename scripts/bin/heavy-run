@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""heavy-run: a heavy command (a test suite, a linter, a build, a cluster run) takes one of the machine's slots.
+
+  heavy-run <command...>   run the command once it holds a slot; until then wait, saying why on stderr in one line
+  heavy-run --status       the slots now, who holds them, and each reading with the rule it triggered
+  heavy-run --table        the decision table, as claude/heavy-run/README.md shows it
+
+How many slots there are is a pure function of the readings (decide): the cores, the forecast of Claude's 5-hour usage
+window, the load average, the memory available, the kernel's pressure stall information and a call in progress. The
+same readings always give the same number, and no model takes part. After a grant, no other slot is granted for the
+settle time while a slot is held (settle, pure as well), since the readings take that long to show a run that has just
+started. The reasons are in claude/heavy-run/README.md.
+
+A slot is an exclusive flock on ${XDG_STATE_HOME:-~/.local/state}/heavy-run/slot-<n>.lock: the kernel drops it when
+the holder dies, so a killed run never leaves a slot taken. The time of the last grant is in last-grant, next to them.
+
+Exit codes: the command's own; 75 when --max-wait passed with no slot, 73 when the state folder cannot be written (the
+command did not run in either case).
+
+Examples:
+
+  heavy-run make test
+  heavy-run --max-wait 600 -- make lint test
+  heavy-run --status
+  heavy-run --status --reading load=62 --reading call=yes
+"""
+
+import argparse
+import collections
+import contextlib
+import fcntl
+import json
+import math
+import os
+import pathlib
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+DIRECTORY = pathlib.Path(__file__).resolve().parent
+STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state") / "heavy-run"
+LAST_GRANT = STATE / "last-grant"  # the time a slot was last granted, in epoch seconds
+INSIDE = "HEAVY_RUN_SLOT"  # set for the command: a heavy-run started inside it is covered by its slot
+GAVE_UP = 75               # EX_TEMPFAIL
+NO_STATE = 73              # EX_CANTCREAT
+
+# --- The table: `heavy-run --table` prints it from these, and a test compares that with the doc ---
+
+CORES_PER_SLOT = 4  # the base: one slot per 4 cores, at least 1
+WINDOW_AHEAD = 100  # a forecast above it is ahead of pace: the window would run out before its reset
+WINDOW_SPARE = 50   # a forecast under it has room to spare: twice the pace would still fit
+PAUSE = 0
+UNKNOWN_ALLOWS = 1  # a machine reading that cannot be read never raises: it allows one
+
+# A machine reading: its name, its label, its unit, how it is read, whether its high side is the bad one, and its rows
+# from the worst, each a threshold and the most slots that may be held past it.
+LIMITS = (
+  ("load", "load per core", "", "the 1-minute load average of `/proc/loadavg` over the cores", True, ((1.0, 1), (0.5, 2))),
+  ("memory-available", "memory available", "%", "`MemAvailable` over `MemTotal` in `/proc/meminfo`", False, ((10, PAUSE), (25, 1))),
+  ("cpu-pressure", "cpu pressure", "%", "`some avg10` of `/proc/pressure/cpu`", True, ((40, 1),)),
+  ("memory-pressure", "memory pressure", "%", "`some avg10` of `/proc/pressure/memory`", True, ((30, PAUSE), (10, 1))),
+  ("io-pressure", "io pressure", "%", "`some avg10` of `/proc/pressure/io`", True, ((40, 1),)),
+)
+CALL_ALLOWS = 1
+# After a grant, no other slot is granted for this long while a slot is held: the 62 seconds `some avg10` of cpu
+# pressure took to pass its 40% after a suite started, and 28 more (README.md, "The settle time").
+SETTLE_SECONDS = 90
+
+Verdict = collections.namedtuple("Verdict", "name label value rule limit")  # limit: the most slots, None for no limit
+Decision = collections.namedtuple("Decision", "slots verdicts deciding")
+Settle = collections.namedtuple("Settle", "verdict wait")  # wait: the seconds a new run still waits (inf: unknown)
+
+
+def allows(limit):
+  return "pause" if limit == PAUSE else f"at most {limit}"
+
+
+def limit_verdict(name, label, unit, high_is_bad, rows, value):
+  if value is None:
+    return Verdict(name, label, "unknown", f"unknown: {allows(UNKNOWN_ALLOWS)}", UNKNOWN_ALLOWS)
+  text = f"{value:.1f}%" if unit else f"{value:.2f}"
+  for threshold, limit in rows:
+    if high_is_bad and value >= threshold:
+      return Verdict(name, label, text, f"{threshold}{unit} or more: {allows(limit)}", limit)
+    if not high_is_bad and value < threshold:
+      return Verdict(name, label, text, f"under {threshold}{unit}: {allows(limit)}", limit)
+  mildest = rows[-1][0]
+  return Verdict(name, label, text, f"under {mildest}{unit}: no limit" if high_is_bad else f"{mildest}{unit} or more: no limit", None)
+
+
+def decide(readings):
+  """The slots these readings give, and what each reading says.
+
+  Pure: it reads no clock, file or process, so the same readings always give the same number. A reading that is None
+  is unknown. The window moves the base by one; each machine reading allows a most; the slots are the lowest of them.
+  """
+  cores = readings.get("cores")
+  base = max(1, cores // CORES_PER_SLOT) if cores else 1
+  verdicts = [Verdict("cores", "cores", str(cores) if cores else "unknown", f"base {base}", None)]
+
+  forecast = readings.get("window-forecast")
+  if forecast is None:
+    target, value, rule = base, "unknown", f"unknown: base stays {base}"
+  elif forecast > WINDOW_AHEAD:
+    target, value, rule = max(1, base - 1), f"{forecast:.1f}%", f"above {WINDOW_AHEAD}%, ahead of pace: base {base} - 1, at least 1"
+  elif forecast < WINDOW_SPARE:
+    target, value, rule = base + 1, f"{forecast:.1f}%", f"under {WINDOW_SPARE}%, room to spare: base {base} + 1"
+  else:
+    target, value, rule = base, f"{forecast:.1f}%", f"{WINDOW_SPARE}% to {WINDOW_AHEAD}%: base stays {base}"
+  window = Verdict("window-forecast", "window forecast", value, rule, None)
+  verdicts.append(window)
+
+  for name, label, unit, _, high_is_bad, rows in LIMITS:
+    value = readings.get(name)
+    if name == "load" and value is not None:
+      value = value / cores if cores else None
+    verdicts.append(limit_verdict(name, label, unit, high_is_bad, rows, value))
+
+  call = readings.get("call")
+  if call is None:
+    verdicts.append(Verdict("call", "call", "unknown", f"unknown: {allows(UNKNOWN_ALLOWS)}", UNKNOWN_ALLOWS))
+  elif call:
+    verdicts.append(Verdict("call", "call", "yes", f"a call in progress: {allows(CALL_ALLOWS)}", CALL_ALLOWS))
+  else:
+    verdicts.append(Verdict("call", "call", "no", "no call: no limit", None))
+
+  slots = min([target] + [verdict.limit for verdict in verdicts if verdict.limit is not None])
+  deciding = ([window] if slots == target else []) + [verdict for verdict in verdicts if verdict.limit == slots]
+  return Decision(slots, verdicts, deciding)
+
+
+def settle(held, since, seconds):
+  """What the last grant says to a run that asks for a slot, and how long that run still waits for it.
+
+  Pure, as decide is: `held` is the number of slots held, `since` the seconds since the last grant (None is unknown)
+  and `seconds` the settle time. After a grant, no other slot is granted for the settle time: the load average and the
+  pressure lag behind a run that has just started, so runs started together would all read a calm machine. With no
+  slot held nothing is settling, so a run on an idle machine never waits for it. An unknown last grant never raises:
+  with a slot held it grants no new slot. A settle time of 0 is none.
+  """
+  value = "unknown" if since is None else f"{duration(since)} ago"
+  if not held:
+    return Settle(Verdict("last-grant", "last grant", value, "no slot held: no limit", None), 0)
+  if seconds > 0 and since is None:
+    return Settle(Verdict("last-grant", "last grant", value, "unknown, with a slot held: no new slot", None), math.inf)
+  if seconds > 0 and since < seconds:
+    return Settle(Verdict("last-grant", "last grant", value, f"under {seconds:g}s ago, with a slot held: no new slot", None), seconds - since)
+  return Settle(Verdict("last-grant", "last grant", value, f"{seconds:g}s ago or more: no limit", None), 0)
+
+
+def table():
+  """The decision table in markdown, from the same constants decide and settle use."""
+  rows = [
+    ("cores", "the machine's CPUs", "known", f"base: 1 per {CORES_PER_SLOT} cores, at least 1"),
+    ("", "", "unknown", "base 1"),
+    ("window forecast", "the usage Claude's 5-hour window reaches at its reset, as `claude-usage-5h` reads it", f"above {WINDOW_AHEAD}% (ahead of pace)", "base - 1, at least 1"),
+    ("", "", f"under {WINDOW_SPARE}% (room to spare)", "base + 1"),
+    ("", "", f"{WINDOW_SPARE}% to {WINDOW_AHEAD}%", "base"),
+    ("", "", "unknown (no reading, older than 10 minutes, the window's first 30 minutes)", "base"),
+  ]
+  for _, label, unit, source, high_is_bad, limits in LIMITS:
+    for index, (threshold, limit) in enumerate(limits):
+      value = f"{threshold}{unit} or more" if high_is_bad else f"under {threshold}{unit}"
+      rows.append((label if index == 0 else "", source if index == 0 else "", value, allows(limit)))
+    mildest = limits[-1][0]
+    rows.append(("", "", f"under {mildest}{unit}" if high_is_bad else f"{mildest}{unit} or more", "no limit"))
+    rows.append(("", "", "unknown", allows(UNKNOWN_ALLOWS)))
+  rows += [
+    ("call", "an audio capture stream running in PipeWire (`pw-dump`): the microphone in use", "yes", allows(CALL_ALLOWS)),
+    ("", "", "no", "no limit"),
+    ("", "", "unknown", allows(UNKNOWN_ALLOWS)),
+    ("last grant", "the time a slot was last granted, kept in the state folder (`last-grant`)", f"under {SETTLE_SECONDS} seconds ago, with a slot held", "no new slot"),
+    ("", "", f"{SETTLE_SECONDS} seconds ago or more, or no slot held", "no limit"),
+    ("", "", "unknown with a slot held (no time on record, or a slot held by a plain `flock`)", "no new slot"),
+  ]
+  lines = ["| Reading | How it is read | Value | Slots |", "| --- | --- | --- | --- |"]
+  lines += ["| " + " | ".join(row) + " |" for row in rows]
+  return "\n".join(lines)
+
+
+# --- The readings, measured when not given; None is unknown ---
+
+def read_text(path):
+  try:
+    return pathlib.Path(path).read_text()
+  except OSError:
+    return ""
+
+
+def measure_load():
+  try:
+    return float(read_text("/proc/loadavg").split()[0])
+  except (IndexError, ValueError):
+    return None
+
+
+def measure_memory_available():
+  fields = {}
+  for line in read_text("/proc/meminfo").splitlines():
+    key, _, rest = line.partition(":")
+    fields[key] = rest.split()[:1]
+  try:
+    return int(fields["MemAvailable"][0]) * 100 / int(fields["MemTotal"][0])
+  except (KeyError, IndexError, ValueError, ZeroDivisionError):
+    return None
+
+
+def measure_pressure(resource):
+  """The share of the last 10 seconds in which some task waited for the resource (pressure stall information)."""
+  for line in read_text(f"/proc/pressure/{resource}").splitlines():
+    if line.startswith("some "):
+      for field in line.split():
+        if field.startswith("avg10="):
+          try:
+            return float(field[len("avg10="):])
+          except ValueError:
+            return None
+  return None
+
+
+def measure_call():
+  """Whether an audio capture stream is running: what a call holds (Zoom, a meeting in the browser), and a dictation
+  for as long as it records. Only counted, never named: a stream's name is whatever its program chose."""
+  if not shutil.which("pw-dump"):
+    return None
+  try:
+    result = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5)
+    objects = json.loads(result.stdout) if result.returncode == 0 else None
+  except (OSError, subprocess.TimeoutExpired, ValueError):
+    return None
+  if not isinstance(objects, list):
+    return None
+  for entry in objects:
+    info = entry.get("info") if isinstance(entry, dict) else None
+    if not isinstance(info, dict) or entry.get("type") != "PipeWire:Interface:Node":
+      continue
+    if (info.get("props") or {}).get("media.class") == "Stream/Input/Audio" and info.get("state") == "running":
+      return True
+  return False
+
+
+def measure_window_forecast():
+  """The forecast claude-status-line saved, through claude-usage-5h, which owns what a fresh reading is."""
+  try:
+    result = subprocess.run([str(DIRECTORY / "claude-usage-5h"), "--json"], capture_output=True, text=True, timeout=10)
+    if result.returncode not in (0, 1):  # 2: no reading, older than 10 minutes, or its reset already passed
+      return None
+    projection = json.loads(result.stdout).get("projection_percentage")
+  except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+    return None
+  if isinstance(projection, bool) or not isinstance(projection, (int, float)):
+    return None  # the window's first 30 minutes have no forecast
+  return float(projection)
+
+
+MEASURES = {
+  "cores": os.cpu_count,
+  "window-forecast": measure_window_forecast,
+  "load": measure_load,
+  "memory-available": measure_memory_available,
+  "cpu-pressure": lambda: measure_pressure("cpu"),
+  "memory-pressure": lambda: measure_pressure("memory"),
+  "io-pressure": lambda: measure_pressure("io"),
+  "call": measure_call,
+}
+
+
+def readings(given):
+  return {name: given[name] if name in given else measure() for name, measure in MEASURES.items()}
+
+
+def reading(text):
+  """A --reading value: <name>=<number>, call=<yes|no>, or <name>=unknown."""
+  name, separator, value = text.partition("=")
+  if not separator or name not in MEASURES:
+    raise argparse.ArgumentTypeError(f"{text}: expected <name>=<value>, the name one of {', '.join(MEASURES)}")
+  if value == "unknown":
+    return name, None
+  if name == "call":
+    if value not in ("yes", "no"):
+      raise argparse.ArgumentTypeError(f"{text}: call is yes, no or unknown")
+    return name, value == "yes"
+  try:
+    number = int(value) if name == "cores" else float(value)
+  except ValueError:
+    number = -1
+  if not math.isfinite(number) or number < (1 if name == "cores" else 0):
+    raise argparse.ArgumentTypeError(f"{text}: expected a number (cores from 1) or unknown")
+  return name, number
+
+
+# --- The slots ---
+
+def open_lock(path):
+  return os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o644), "r+")
+
+
+def try_lock(path):
+  """The open file with an exclusive lock on it, or None while another process holds it."""
+  handle = open_lock(path)
+  try:
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  except BlockingIOError:
+    handle.close()
+    return None
+  return handle
+
+
+@contextlib.contextmanager
+def gate():
+  """One process at a time counts the held slots and takes one, so two never take the last slot together."""
+  STATE.mkdir(parents=True, exist_ok=True)
+  with open_lock(STATE / "gate.lock") as handle:
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    yield
+
+
+def slot_file(number):
+  return STATE / f"slot-{number}.lock"
+
+
+def read_record(path):
+  """What the holder wrote in its slot file; None when the lock was taken without heavy-run (a plain flock on the
+  file), which leaves no record or one whose process is gone."""
+  try:
+    record = json.loads(path.read_text())
+  except (OSError, ValueError):
+    return None
+  if not isinstance(record, dict) or not os.path.exists(f"/proc/{record.get('pid')}"):
+    return None
+  return record
+
+
+def held_slots():
+  """Under the gate: each held slot's number and its holder's record."""
+  held = {}
+  for path in STATE.glob("slot-*.lock"):
+    number = path.name[len("slot-"):-len(".lock")]
+    if not number.isdigit():
+      continue
+    handle = try_lock(path)
+    if handle:
+      handle.close()
+    else:
+      held[int(number)] = read_record(path)
+  return held
+
+
+def since_last_grant(held):
+  """Under the gate: the seconds since a slot was last granted. None, which is unknown, when that time is not on record
+  or not a time, and while a lock taken outside heavy-run holds a slot: a plain flock records no time."""
+  if any(record is None for record in held.values()):
+    return None
+  try:
+    granted = float(LAST_GRANT.read_text())
+  except (OSError, ValueError):
+    return None
+  return max(0.0, time.time() - granted) if math.isfinite(granted) else None
+
+
+def take_slot(slots, record, settle_seconds):
+  """Under the gate: the held slots, what the last grant says, and the number and the lock of the slot taken, when
+  fewer than `slots` are held and the last grant has settled."""
+  held = held_slots()
+  settling = settle(len(held), since_last_grant(held), settle_seconds)
+  number = 0
+  while len(held) < slots and not settling.wait:
+    number += 1
+    if number in held:
+      continue
+    handle = try_lock(slot_file(number))
+    if handle is None:  # taken since the count, by a process that does not use the gate
+      held[number] = None
+      settling = settle(len(held), since_last_grant(held), settle_seconds)
+      continue
+    now = round(time.time(), 3)  # one time for the holder's record and for the last grant, so the two read the same
+    handle.truncate(0)
+    handle.write(json.dumps({**record, "since": now}))
+    handle.flush()
+    LAST_GRANT.write_text(f"{now}\n")
+    return held, settling, number, handle
+  return held, settling, None, None
+
+
+def release(handle):
+  try:
+    handle.truncate(0)
+  except OSError:
+    pass
+  handle.close()
+
+
+# --- What it prints ---
+
+def shown(text, limit=80):
+  """Text another session wrote (a command, a folder), in one line of printable characters."""
+  cleaned = "".join(character if character.isprintable() else "?" for character in str(text))
+  return cleaned if len(cleaned) <= limit else cleaned[:limit - 3] + "..."
+
+
+def duration(seconds):
+  seconds = int(seconds)
+  if seconds >= 3600:
+    return f"{seconds // 3600}h{seconds % 3600 // 60}m"
+  if seconds >= 60:
+    return f"{seconds // 60}m{seconds % 60}s"
+  return f"{seconds}s"
+
+
+def since(record):
+  try:
+    return duration(max(0, time.time() - float(record.get("since"))))
+  except (TypeError, ValueError):
+    return "?"
+
+
+def who(record):
+  return shown(record["holder"], 40) if record.get("holder") else f"pid {record.get('pid')}"
+
+
+def plural(count):
+  return f"{count} slot{'' if count == 1 else 's'}"
+
+
+def why(decision, held, settling):
+  """Why a run waits, in one line: no slot at all, every slot held, or a free slot and a grant still settling."""
+  reasons = ", ".join(f"{verdict.label} {verdict.value} ({verdict.rule})" for verdict in decision.deciding)
+  if decision.slots == PAUSE:
+    return f"paused: {reasons}"
+  holders = ", ".join(
+    f"{who(record)} ({shown(record.get('command'))}, {since(record)})" if record else "a lock taken outside heavy-run"
+    for _, record in sorted(held.items())
+  )
+  waiting = f"waiting: {len(held)} of {plural(decision.slots)} held by {holders}"
+  if len(held) < decision.slots:
+    last = settling.verdict
+    return f"{waiting}; no new slot because {last.label} {last.value} ({last.rule})"
+  return f"{waiting}; {plural(decision.slots)} because {reasons}"
+
+
+def say(text):
+  print(f"heavy-run: {text}", file=sys.stderr, flush=True)
+
+
+def status(given, settle_seconds):
+  decision = decide(readings(given))
+  held, last_grant = {}, None
+  if STATE.is_dir():
+    with gate():
+      held = held_slots()
+      last_grant = since_last_grant(held)
+  settling = settle(len(held), last_grant, settle_seconds)
+  verdicts = decision.verdicts + [settling.verdict]
+  # The last grant decides when it is what makes a run wait: a slot is free and the grant has not settled
+  deciding = decision.deciding + ([settling.verdict] if settling.wait and len(held) < decision.slots else [])
+  print(f"Slots: {decision.slots} now{' (paused)' if decision.slots == PAUSE else ''}, {len(held)} held")
+  for number, record in sorted(held.items()):
+    if record:
+      name = f"{who(record)}, pid {record.get('pid')}" if record.get("holder") else who(record)
+      print(f"  slot {number}: {name}, {since(record)}, {shown(record.get('command'))} ({shown(record.get('cwd'))})")
+    else:
+      print(f"  slot {number}: held outside heavy-run (a plain flock on its file)")
+  print("Readings:")
+  label_width = max(len(verdict.label) for verdict in verdicts)
+  value_width = max(len(verdict.value) for verdict in verdicts)
+  for verdict in verdicts:
+    mark = "  <- decides" if verdict in deciding else ""
+    print(f"  {verdict.label:<{label_width}}  {verdict.value:<{value_width}}  {verdict.rule}{mark}")
+  return 0
+
+
+# --- The run ---
+
+def wait_for_slot(given, record, max_wait, poll, settle_seconds):
+  """The number and the lock of the slot taken, or None when max_wait passed with none."""
+  started = time.monotonic()
+  said = None
+  while True:
+    decision = decide(readings(given))
+    with gate():
+      held, settling, number, handle = take_slot(decision.slots, record, settle_seconds)
+    waited = time.monotonic() - started
+    if handle:
+      if said is not None:
+        say(f"running in slot {number} after {duration(waited)}")
+      return number, handle
+    settles = len(held) < decision.slots  # a slot is free: the last grant is what makes this run wait
+    reason = (decision.slots, tuple(verdict.name for verdict in decision.deciding), tuple(sorted(held)), settles)
+    if reason != said:  # once, and again only when the slots, the readings that decide, the holders or the cause change
+      say(why(decision, held, settling))
+      said = reason
+    if max_wait is not None and waited >= max_wait:
+      say(f"gave up after {duration(waited)} with no slot; the command did not run")
+      return None
+    pause = max(0.05, min(poll, settling.wait)) if settles else poll  # a settling grant is asked again when it ends
+    time.sleep(pause if max_wait is None else max(0.0, min(pause, max_wait - waited)))
+
+
+def run(command, environment=None):
+  """Runs the command as a child, which does not inherit the lock: a process it leaves behind never keeps the slot.
+  SIGINT, SIGTERM and SIGHUP are passed on to it, one that arrives while it starts included: handled only once the
+  child is there, such a signal would end heavy-run and leave the command running with no slot."""
+  child = None
+  early = []
+
+  def pass_on(received, frame):
+    if child is None:
+      early.append(received)
+    else:
+      child.send_signal(received)
+
+  for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(signum, pass_on)
+  try:
+    child = subprocess.Popen(command, env=environment)
+  except OSError as error:
+    say(f"{command[0]}: {error.strerror}")
+    return 127 if isinstance(error, FileNotFoundError) else 126
+  for received in early:
+    child.send_signal(received)
+  code = child.wait()
+  return 128 - code if code < 0 else code
+
+
+def main():
+  parser = argparse.ArgumentParser(prog="heavy-run", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+  parser.add_argument("--status", action="store_true", help="print the slots now, who holds them, and each reading with the rule it triggered")
+  parser.add_argument("--table", action="store_true", help="print the decision table in markdown")
+  parser.add_argument("--max-wait", type=float, metavar="<seconds>", help="give up after waiting this long and exit 75 without running (default: wait for as long as it takes; 0: run now or not at all)")
+  parser.add_argument("--poll", type=float, default=5.0, metavar="<seconds>", help="how often a waiting run reads the machine again (default: 5)")
+  parser.add_argument("--settle", type=float, default=SETTLE_SECONDS, metavar="<seconds>", help=f"the settle time after a grant, for tests (default: {SETTLE_SECONDS}; 0: none)")
+  parser.add_argument(
+    "--reading", type=reading, action="append", default=[], metavar="<name>=<value>",
+    help=f"give a reading instead of measuring it, for tests and to see what the table says (repeatable): {', '.join(MEASURES)}; "
+         "a number as measured (load is the load average, the others percentages), call=yes|no, or unknown",
+  )
+  parser.add_argument("command", nargs=argparse.REMAINDER, metavar="<command>", help="the heavy command and its arguments")
+  arguments = parser.parse_args()
+  given = dict(arguments.reading)
+
+  if arguments.table:
+    print(table())
+    return 0
+  if arguments.status:
+    return status(given, arguments.settle)
+
+  command = arguments.command[1:] if arguments.command[:1] == ["--"] else arguments.command
+  if not command:
+    parser.error("a command to run, --status or --table")
+  if os.environ.get(INSIDE):
+    return run(command)
+
+  record = {"pid": os.getpid(), "holder": os.environ.get("AGENT_NAME") or None, "command": shlex.join(command), "cwd": os.getcwd()}
+  slot = wait_for_slot(given, record, arguments.max_wait, max(0.05, arguments.poll), arguments.settle)
+  if slot is None:
+    return GAVE_UP
+  number, handle = slot
+  try:
+    return run(command, {**os.environ, INSIDE: str(number)})
+  finally:
+    release(handle)
+
+
+if __name__ == "__main__":
+  try:
+    sys.exit(main())
+  except KeyboardInterrupt:
+    sys.exit(130)
+  except OSError as error:
+    if error.filename and str(error.filename).startswith(str(STATE)):
+      say(f"cannot use {STATE}: {error.strerror}; the command did not run")
+      sys.exit(NO_STATE)
+    raise

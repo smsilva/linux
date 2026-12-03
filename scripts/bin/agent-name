@@ -77,28 +77,67 @@ show_usage() {
 EOF
 }
 
+# The lookups below use bash builtins only: acquire reads every name file once per ancestor of the pid, and a fork per
+# field made one acquire cost seconds (#316).
+
+read_fields() {
+  # Sets fields_session_id, fields_pid, fields_started and fields_acquired_at from a name file (the first line of each).
+  local file="${1?}"
+  local line
+  fields_session_id=""
+  fields_pid=""
+  fields_started=""
+  fields_acquired_at=""
+  local seen=" "
+  [[ -r "${file}" ]] || return 0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    case "${line}" in
+      session_id=* | pid=* | started=* | acquired_at=* )
+        [[ "${seen}" == *" ${line%%=*} "* ]] && continue
+        seen+="${line%%=*} "
+        printf -v "fields_${line%%=*}" '%s' "${line#*=}"
+        ;;
+    esac
+  done 2>/dev/null < "${file}"
+}
+
 field() {
   local file="${1?}"
   local key="${2?}"
-  sed --quiet "s/^${key}=//p" "${file}" 2>/dev/null | head --lines 1
+  local variable="fields_${key}"
+  read_fields "${file}"
+  [[ -n "${!variable}" ]] && printf '%s\n' "${!variable}"
+  return 0
+}
+
+read_stat() {
+  # Sets stat_fields to the fields of /proc/<pid>/stat after the command name: stat_fields[1] is the parent's pid,
+  # stat_fields[19] (field 22) the time the process started. Fails when the process is gone.
+  local pid="${1?}"
+  local stat
+  stat_fields=()
+  { read -r stat < "/proc/${pid}/stat"; } 2>/dev/null || return 1
+  read -r -a stat_fields <<< "${stat##*) }"
 }
 
 start_time() {
-  # Field 22 of /proc/<pid>/stat: when the process started, so a reused pid is not taken for the old holder.
+  # When the process started, so a reused pid is not taken for the old holder.
   local pid="${1?}"
-  [[ -r "/proc/${pid}/stat" ]] || return 0
-  sed 's/^.*) //' "/proc/${pid}/stat" | cut --delimiter ' ' --fields 20
+  read_stat "${pid}" || return 0
+  echo "${stat_fields[19]}"
 }
 
 alive() {
   local file="${1?}"
   local pid
   local started
-  pid="$(field "${file}" pid)"
+  read_fields "${file}"
+  pid="${fields_pid}"
+  started="${fields_started}"
   [[ "${pid}" =~ ^[0-9]+$ ]] || return 1
   [[ -d "/proc/${pid}" ]] || kill -0 "${pid}" 2>/dev/null || return 1
-  started="$(field "${file}" started)"
-  [[ -z "${started}" || "${started}" == "$(start_time "${pid}")" ]]
+  [[ -z "${started}" ]] && return 0
+  read_stat "${pid}" && [[ "${started}" == "${stat_fields[19]}" ]]
 }
 
 ancestors() {
@@ -106,14 +145,17 @@ ancestors() {
   local pid="${1?}"
   while [[ "${pid}" =~ ^[0-9]+$ && "${pid}" -gt 1 ]]; do
     echo "${pid}"
-    pid="$(ps -o ppid= -p "${pid}" 2>/dev/null | tr --delete ' ')"
+    read_stat "${pid}" || break
+    pid="${stat_fields[1]}"
   done
 }
 
-name_files() {
+collect_name_files() {
+  # Sets name_file_list without a subshell.
   local file
+  name_file_list=()
   for file in "${state_directory}"/*; do
-    [[ -f "${file}" && "${file##*/}" != .* ]] && echo "${file}"
+    [[ -f "${file}" && "${file##*/}" != .* ]] && name_file_list+=("${file}")
   done
 }
 
@@ -294,8 +336,10 @@ acquire() {
   local name
 
   # The session already holds one (a resume, a second SessionStart).
-  for file in $(name_files); do
-    if [[ "$(field "${file}" session_id)" == "${session_id}" ]]; then
+  collect_name_files
+  for file in "${name_file_list[@]}"; do
+    read_fields "${file}"
+    if [[ "${fields_session_id}" == "${session_id}" ]]; then
       write "${file##*/}" "${session_id}" "${pid}"
       return
     fi
@@ -305,9 +349,10 @@ acquire() {
   # launcher's reservation passes down: a `claude -p` run inside a session gets its own name, so its SessionEnd
   # never frees its parent's.
   for holder in $(ancestors "${pid}"); do
-    for file in $(name_files); do
-      if [[ "$(field "${file}" pid)" == "${holder}" ]] \
-        && { [[ "${holder}" == "${pid}" ]] || [[ "$(field "${file}" session_id)" == "${LAUNCHER_PREFIX}"* ]]; } \
+    for file in "${name_file_list[@]}"; do
+      read_fields "${file}"
+      if [[ "${fields_pid}" == "${holder}" ]] \
+        && { [[ "${holder}" == "${pid}" ]] || [[ "${fields_session_id}" == "${LAUNCHER_PREFIX}"* ]]; } \
         && alive "${file}"; then
         write "${file##*/}" "${session_id}" "${pid}"
         return
@@ -343,8 +388,10 @@ acquire() {
 release() {
   local session_id="${1?}"
   local file
-  for file in $(name_files); do
-    if [[ "$(field "${file}" session_id)" == "${session_id}" ]]; then
+  collect_name_files
+  for file in "${name_file_list[@]}"; do
+    read_fields "${file}"
+    if [[ "${fields_session_id}" == "${session_id}" ]]; then
       rm --force "${file}"
     fi
   done
@@ -353,8 +400,10 @@ release() {
 whoami_of() {
   local session_id="${1?}"
   local file
-  for file in $(name_files); do
-    if [[ "$(field "${file}" session_id)" == "${session_id}" ]]; then
+  collect_name_files
+  for file in "${name_file_list[@]}"; do
+    read_fields "${file}"
+    if [[ "${fields_session_id}" == "${session_id}" ]]; then
       echo "${file##*/}"
       return 0
     fi
@@ -366,23 +415,28 @@ list() {
   local file
   local state
   printf '%-12s %-38s %-8s %-6s %s\n' NAME SESSION PID STATE ACQUIRED
-  for file in $(name_files); do
+  collect_name_files
+  for file in "${name_file_list[@]}"; do
     state="alive"
     alive "${file}" || state="stale"
+    read_fields "${file}"
     printf '%-12s %-38s %-8s %-6s %s\n' \
       "${file##*/}" \
-      "$(field "${file}" session_id)" \
-      "$(field "${file}" pid)" \
+      "${fields_session_id}" \
+      "${fields_pid}" \
       "${state}" \
-      "$(field "${file}" acquired_at)"
+      "${fields_acquired_at}"
   done
 }
 
 claude_pid() {
   # The Claude Code process that runs this hook: the first ancestor named claude, else the parent.
   local pid
+  local command_name
   for pid in $(ancestors "${PPID}"); do
-    if [[ "$(ps -o comm= -p "${pid}" 2>/dev/null)" == "claude" ]]; then
+    command_name=""
+    { read -r command_name < "/proc/${pid}/comm"; } 2>/dev/null
+    if [[ "${command_name}" == "claude" ]]; then
       echo "${pid}"
       return
     fi

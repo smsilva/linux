@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""claude-settings-sync: bring into ~/.claude/settings.json what the repository's claude/settings.json has and it lacks.
+
+~/.claude/settings.json is a plain file of this machine, not a link: Claude Code replaces a link with a file when it
+saves a setting, and tools installed on the machine write their own env into it, which a link would carry into this
+public repository. The repository's file stays the versioned source of the hooks, permissions and the rest;
+this script adds what it has to the live file, never removing or changing what only the live file holds.
+
+Commands:
+
+  check  list the entries of the repository's file missing from the live file, then the ones whose value differs;
+         exit 1 when one is missing.
+  sync   add the missing entries to the live file, after a backup next to it (settings.json.bak-<time>);
+         --overwrite also takes the repository's value where they differ.
+  hook   (Claude Code SessionStart hook) one line, to the owner and the session, when an entry is missing.
+
+Options:
+
+  -h, --help       Show this help
+  --source <file>  the repository's file (default: claude/settings.json of this script's repository)
+  --target <file>  the live file (default: ~/.claude/settings.json)
+  --overwrite      (sync) also replace the values that differ
+
+Merge: an object key missing from the live file is added whole; a list gets the items it lacks; under "hooks", a hook
+is matched by its command inside the groups of the same event and matcher, so a hook added to an existing group of the
+repository lands in that group of the live file, not as a second copy of the group. A value present in both and
+different is left alone unless --overwrite.
+
+Examples:
+
+  claude-settings-sync check
+  claude-settings-sync sync
+  claude-settings-sync sync --overwrite
+"""
+
+import argparse
+import copy
+import json
+import os
+import pathlib
+import shutil
+import sys
+import tempfile
+import time
+
+REPOSITORY = pathlib.Path(__file__).resolve().parents[2]
+DEFAULT_SOURCE = REPOSITORY / "claude" / "settings.json"
+DEFAULT_TARGET = pathlib.Path.home() / ".claude" / "settings.json"
+
+
+def hook_key(hook):
+  return (hook.get("type"), hook.get("command") or hook.get("prompt") or hook.get("url"))
+
+
+def find_hook(groups, matcher, key):
+  for group in groups:
+    if group.get("matcher") != matcher:
+      continue
+    for index, hook in enumerate(group.get("hooks", [])):
+      if hook_key(hook) == key:
+        return group, index
+  return None, None
+
+
+def merge_hooks(source, target, path, missing, different, overwrite):
+  """source and target: {event: [groups]}. Changes target in place."""
+  for event, groups in source.items():
+    target_groups = target.setdefault(event, [])
+    for group in groups:
+      matcher = group.get("matcher")
+      for hook in group.get("hooks", []):
+        key = hook_key(hook)
+        label = f"{path}.{event}[{matcher or '*'}] {key[1]}"
+        found_group, index = find_hook(target_groups, matcher, key)
+        if found_group is None:
+          missing.append(label)
+          home = next((candidate for candidate in target_groups if candidate.get("matcher") == matcher), None)
+          if home is None:
+            home = {key: value for key, value in group.items() if key != "hooks"}
+            home["hooks"] = []
+            target_groups.append(home)
+          home["hooks"].append(copy.deepcopy(hook))
+        elif found_group["hooks"][index] != hook:
+          different.append(label)
+          if overwrite:
+            found_group["hooks"][index] = copy.deepcopy(hook)
+
+
+def merge(source, target, path, missing, different, overwrite):
+  """Adds to target what source has and it lacks; returns the merged value."""
+  if isinstance(source, dict) and isinstance(target, dict):
+    for key, value in source.items():
+      child = f"{path}.{key}" if path else key
+      if key not in target:
+        missing.append(child)
+        target[key] = copy.deepcopy(value)
+      elif child == "hooks" and isinstance(value, dict) and isinstance(target[key], dict):
+        merge_hooks(value, target[key], child, missing, different, overwrite)
+      else:
+        target[key] = merge(value, target[key], child, missing, different, overwrite)
+    return target
+  if isinstance(source, list) and isinstance(target, list):
+    for item in source:
+      if item not in target:
+        missing.append(f"{path}[] {json.dumps(item)}")
+        target.append(copy.deepcopy(item))
+    return target
+  if source != target:
+    different.append(path)
+    if overwrite:
+      return copy.deepcopy(source)
+  return target
+
+
+def load(path):
+  with open(path) as file:
+    return json.load(file)
+
+
+def compare(source_path, target_path, overwrite=False):
+  merged = load(target_path) if target_path.exists() else {}
+  missing, different = [], []
+  merged = merge(load(source_path), merged, "", missing, different, overwrite)
+  return merged, missing, different
+
+
+def write(target_path, merged):
+  """Backs the live file up next to it, then replaces its content, keeping it readable by the owner only."""
+  real = target_path.resolve()
+  real.parent.mkdir(parents=True, exist_ok=True)
+  backup = None
+  if real.exists():
+    backup = real.with_name(f"{real.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+    shutil.copy2(real, backup)
+    os.chmod(backup, 0o600)
+  descriptor, temporary = tempfile.mkstemp(dir=real.parent, prefix=f".{real.name}.")
+  with os.fdopen(descriptor, "w") as file:
+    json.dump(merged, file, indent=2)
+    file.write("\n")
+  os.chmod(temporary, 0o600)
+  os.replace(temporary, real)
+  return backup
+
+
+def command_check(arguments):
+  _, missing, different = compare(arguments.source, arguments.target)
+  for entry in missing:
+    print(f"missing  {entry}")
+  for entry in different:
+    print(f"differs  {entry}")
+  if not missing and not different:
+    print(f"{arguments.target} has every entry of {arguments.source}")
+  return 1 if missing else 0
+
+
+def command_sync(arguments):
+  merged, missing, different = compare(arguments.source, arguments.target, arguments.overwrite)
+  changed = missing + (different if arguments.overwrite else [])
+  if not changed:
+    print(f"nothing to add to {arguments.target}")
+    if different:
+      print(f"{len(different)} value(s) differ, left as they are (--overwrite takes the repository's): claude-settings-sync check")
+    return 0
+  backup = write(arguments.target, merged)
+  for entry in missing:
+    print(f"added    {entry}")
+  for entry in different:
+    print(f"{'replaced' if arguments.overwrite else 'differs '} {entry}")
+  if backup:
+    print(f"backup: {backup}")
+  return 0
+
+
+def command_hook(arguments):
+  if not sys.stdin.isatty():
+    sys.stdin.read()  # the hook's input, not needed
+  try:
+    _, missing, _ = compare(arguments.source, arguments.target)
+  except (OSError, ValueError) as error:
+    message = f"claude-settings-sync: could not compare {arguments.target} with {arguments.source}: {error}"
+  else:
+    if not missing:
+      return 0
+    message = f"{len(missing)} entr{'y' if len(missing) == 1 else 'ies'} of claude/settings.json missing from {arguments.target} (hooks among them do not run): claude-settings-sync sync"
+  print(json.dumps({"systemMessage": message, "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": message}}))
+  return 0
+
+
+def main():
+  parser = argparse.ArgumentParser(prog="claude-settings-sync", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, add_help=True)
+  parser.add_argument("command", choices=["check", "sync", "hook"])
+  parser.add_argument("--source", type=pathlib.Path, default=pathlib.Path(os.environ.get("CLAUDE_SETTINGS_SYNC_SOURCE", DEFAULT_SOURCE)))
+  parser.add_argument("--target", type=pathlib.Path, default=pathlib.Path(os.environ.get("CLAUDE_SETTINGS_SYNC_TARGET", DEFAULT_TARGET)))
+  parser.add_argument("--overwrite", action="store_true")
+  arguments = parser.parse_args()
+  return {"check": command_check, "sync": command_sync, "hook": command_hook}[arguments.command](arguments)
+
+
+if __name__ == "__main__":
+  sys.exit(main())

@@ -6,7 +6,7 @@ Personal Linux (Ubuntu 24.04) configuration and automation toolkit: bash configu
 
 ## Non-obvious layout
 
-- `claude/` is symlinked to `~/.claude/` (skills, rules, agents, `settings.json`, `CLAUDE.md`)
+- `claude/` is symlinked to `~/.claude/` (skills, rules, agents, `CLAUDE.md`); `~/.claude/settings.json` is a plain file of this machine that `claude-settings-sync` brings `claude/settings.json`'s entries into (`claude/settings-sync/README.md`)
 - Third-party skills in `claude/skills/` are symlinks → `~/.git/{owner}/{repo}/`; registry at `claude/skills/third-party.md`; reinstall them on a new machine with `/skill-from-github-repository-update bootstrap`
 - `claude/archived/skills/` holds skills out of use, outside what Claude Code scans; how to bring one back in its `README.md`
 - `apps/<app>/config/` holds a sanitized snapshot of the app's config: no passwords, keys or install IDs, since the repo is public (`apps/README.md`)

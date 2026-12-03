@@ -71,6 +71,6 @@ When a session ends (`SessionEnd`, `/clear` included) with no title or summary f
 
 ## A new machine
 
-1. `./install.sh` links `scripts/bin` as `~/.scripts` and `claude/settings.json` as `~/.claude/settings.json`, so the hooks run.
+1. `./install.sh` links `scripts/bin` as `~/.scripts` and brings the entries of `claude/settings.json` into `~/.claude/settings.json` (`claude-settings-sync sync`), so the hooks run.
 2. `rclone config` a Google Drive remote named `gdrive`, with the owner's own client_id (rclone's shared one is retired during 2026).
 3. Create `~/.config/pontos/deny-list` with the names that must never reach Drive, one per line.

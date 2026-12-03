@@ -35,11 +35,13 @@ if [[ ! -e "${claude_global_md_file}" ]]; then
   ln --symbolic "${PWD}/claude/CLAUDE.md" "${claude_global_md_file}" &> /dev/null
 fi
 
-[[ -f "${claude_settings_file}" ]] && rm "${claude_settings_file}"
-
-if [[ ! -e "${claude_settings_file}" ]]; then
-  ln --symbolic "${PWD}/claude/settings.json" "${claude_settings_file}" &> /dev/null
+# A plain file of this machine, never a link (claude/settings-sync/README.md): it keeps what only this machine holds
+# (the machine's own env) and gets the repository's entries it lacks
+if [[ -L "${claude_settings_file}" ]]; then
+  cp --remove-destination "$(realpath "${claude_settings_file}")" "${claude_settings_file}"
 fi
+
+"${scripts_location}/bin/claude-settings-sync" sync
 
 [[ -f "${claude_statusline_file}" ]] && rm "${claude_statusline_file}"
 

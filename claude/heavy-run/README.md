@@ -132,7 +132,7 @@ Exit codes: the command's own; 75 when `--max-wait` passed with no slot and 73 w
 - One test file is not heavy: `pytest` is refused only with no test file named.
 - A command that only names a heavy one (`git log --grep`, a search) runs with the name quoted.
 - It cannot see a heavy command inside a script, a Makefile target or a quoted `sh -c`; those call `heavy-run` themselves.
-- It runs where `~/.claude/settings.json` is the repository's `claude/settings.json` (the link `install.sh` makes) or carries the same entry. Claude Code normally picks up an edit to a settings file's hooks in the sessions already running, so the guard can start refusing in them as soon as the entry is there.
+- It runs where `~/.claude/settings.json` carries the entry of the repository's `claude/settings.json` (`claude-settings-sync sync`, [`claude/settings-sync/README.md`](../settings-sync/README.md)). Claude Code normally picks up an edit to a settings file's hooks in the sessions already running, so the guard can start refusing in them as soon as the entry is there.
 
 ## What it reuses
 

@@ -5,6 +5,7 @@
 - Don't restate the question
 - State facts directly, without hedging
 - Explain only non-obvious logic
+- Times and estimates (when a run ends, when a merge lands): in the owner's local timezone (America/Sao_Paulo, as `date` prints it), never UTC unless the owner asks for it
 - ADR by number (chat, issues, comments, PR descriptions): add one sentence on what it decides, e.g. "ADR 0039 (capabilities computed from the provider Deployments' labels)"
 - GitHub/Jira issue or PR by number, on every mention (chat, spoken summaries, issues, comments, PR descriptions): add its short description, e.g. "#254 (Environment in a CloudAccount)": the owner follows by voice and from the phone, and a bare number says nothing; a title seen only in a tool result does not count as shown
 - Show an artifact's absolute path and open it:

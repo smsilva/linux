@@ -23,8 +23,22 @@ def names_in(path):
 
 
 NEREIDS = names_in(ROOT / "lists" / "nereids")
-MESOPOTAMIA = names_in(ROOT / "lists" / "mesopotamia")
 NAMES = "alfa bravo charlie delta echo foxtrot golf hotel india juliett kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey x-ray yankee zulu".split()
+
+
+def versioned_config():
+  """The keys of claude/agent-names/config, read here and not through agent-name, so the test checks the script."""
+  config = {}
+  for line in (ROOT / "config").read_text().splitlines():
+    line = "".join(line.split("#", 1)[0].split())
+    if "=" in line:
+      key, value = line.split("=", 1)
+      config[key] = value
+  return config
+
+
+def unique_names_of(lists):
+  return list(dict.fromkeys(name for name_list in lists.split(",") for name in names_in(ROOT / "lists" / name_list)))
 
 
 class AgentName(unittest.TestCase):
@@ -140,10 +154,12 @@ class AgentName(unittest.TestCase):
       self.run_script("release", "--session-id", session_id, env=env)
     return names
 
-  def test_the_versioned_configuration_is_the_mesopotamia_list_at_random(self):
+  def test_without_a_local_configuration_the_versioned_one_is_in_force(self):
     self.config.unlink()
-    self.assertEqual(self.run_script("config").stdout.split(), ["lists=mesopotamia", "scope=all", "order=random", f"names={len(MESOPOTAMIA)}"])
-    self.assertIn(self.acquire("s1"), MESOPOTAMIA)
+    versioned = versioned_config()
+    expected = [f"{key}={versioned[key]}" for key in ("lists", "scope", "order")]
+    self.assertEqual(self.run_script("config").stdout.split(), [*expected, f"names={len(unique_names_of(versioned['lists']))}"])
+    self.assertIn(self.acquire("s1"), unique_names_of(versioned["lists"]))
 
   def test_listed_follows_the_file_of_each_list(self):
     self.configure("nereids,nato", "list", "listed")

@@ -217,8 +217,6 @@ limit_str() {
     fi
   fi
 
-  [[ "${window}" == five_hour ]] && [ -n "${resets_at}" ] && save_five_hour "${used_exact}" "${resets_at}" "${projection}" "${verdict_icon}"
-
   printf "\033[38;5;247m%s \033[38;5;255m%s%%\033[38;5;247m%s%b" "${label}" "${used}" "${reset_display}" "${verdict_display}"
 }
 
@@ -228,6 +226,17 @@ nereus_send_mark() {
     printf " \033[38;5;203m!"
   fi
 }
+
+# Save the 5-hour reading for claude-usage-5h, whatever segments are shown (the status line is the only place that receives it)
+five_hour_used=$(echo "${json_input}" | jq --raw-output '.rate_limits.five_hour.used_percentage // empty')
+five_hour_resets_at=$(echo "${json_input}" | jq --raw-output '.rate_limits.five_hour.resets_at // empty')
+
+if [ -n "${five_hour_used}" ] && [ -n "${five_hour_resets_at}" ]; then
+  five_hour_projection=$(projection_percent five_hour "${five_hour_used}" "${five_hour_resets_at}")
+  five_hour_verdict_icon=""
+  [ -n "${five_hour_projection}" ] && read -r five_hour_verdict_icon _ <<< "$(window_verdict five_hour "${five_hour_projection}" "${five_hour_resets_at}")"
+  save_five_hour "${five_hour_used}" "${five_hour_resets_at}" "${five_hour_projection}" "${five_hour_verdict_icon}"
+fi
 
 # Save the weekly usage for claude-usage-plan, whatever segments are shown (the status line is the only place that receives it)
 weekly_used=$(echo "${json_input}" | jq --raw-output '.rate_limits.seven_day.used_percentage // empty')

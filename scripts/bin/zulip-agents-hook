@@ -6,6 +6,7 @@ Reads the hook's JSON on stdin and posts one message:
   SubagentStop            stream <agent>, topic <subagent description>: summary + output file
   Stop                    stream <agent>, topic main: summary + output file
   Notification            stream <agent>, topic needs-owner, mentioning the owner
+  SessionStart            stream <agent>, topic main: where it started (not on compact)
   SessionEnd              no message: resolves the session's main and needs-owner
   PostToolUse SendMessage stream peers-room, topic <repository>: the peer message
   PostToolUse post_room   (Triton) the same
@@ -29,6 +30,7 @@ import re
 import ssl
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -126,13 +128,18 @@ def open_topic(stream, topic):
   return folder / hashlib.sha256(f"{stream}/{topic}".encode()).hexdigest()[:16]
 
 
-def agent_name(session_id):
-  try:
-    name = subprocess.run(["agent-name", "whoami", "--session-id", session_id],
-                          capture_output=True, text=True, timeout=3).stdout.strip()
-  except (OSError, subprocess.SubprocessError):
-    name = ""
-  return name or f"session-{session_id[:8]}"
+def agent_name(session_id, wait=0):
+  # At SessionStart the agent-name hook runs alongside this one: wait for the name.
+  deadline = time.monotonic() + wait
+  while True:
+    try:
+      name = subprocess.run(["agent-name", "whoami", "--session-id", session_id],
+                            capture_output=True, text=True, timeout=3).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+      name = ""
+    if name or time.monotonic() >= deadline:
+      return name or f"session-{session_id[:8]}"
+    time.sleep(0.5)
 
 
 def last_text(transcript):
@@ -197,7 +204,14 @@ def build(data):
   """Returns (post, resolve): post is (stream, topic, content) or None, resolve a list of
   (stream, topic) that ended."""
   event = data.get("hook_event_name")
-  agent = agent_name(data.get("session_id", ""))
+  agent = agent_name(data.get("session_id", ""), wait=10 if event == "SessionStart" else 0)
+  if event == "SessionStart":
+    # The agent shows in Zulip as it starts, not at the end of its first turn.
+    if data.get("source") == "compact":
+      return None, []
+    cwd = data.get("cwd", "")
+    where = cwd.replace(str(pathlib.Path.home()), "~", 1)
+    return (agent, "main", f"_{data.get('source', 'startup')} in {repository(cwd)}, `{where}`_"), []
   if event == "SubagentStop":
     # A subagent's topic gets one message, its result: it is born resolved.
     text = data.get("last_assistant_message") or last_text(data.get("agent_transcript_path", ""))

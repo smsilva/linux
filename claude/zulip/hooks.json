@@ -55,6 +55,17 @@
           }
         ]
       }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${HOME}/.scripts/zulip-agents-hook\"",
+            "async": true
+          }
+        ]
+      }
     ]
   }
 }

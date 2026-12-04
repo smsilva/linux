@@ -1,0 +1,172 @@
+#!/bin/bash
+this_script_path="$(realpath "${0}")"
+this_script_name="${this_script_path##*/}"
+this_script_directory="${this_script_path%/*}"
+
+PATH="${this_script_directory}:${PATH}"
+
+config_directory="${ZULIP_AGENTS_CONFIG_DIR:-${HOME}/.config/zulip-agents}"
+compose_file="${this_script_directory}/../../claude/zulip/compose.yaml"
+project_name="zulip-agents"
+port="${ZULIP_PORT:-9443}"
+
+show_usage() {
+  cat <<EOF
+
+  Runs the local Zulip of the agents PoC (claude/zulip/README.md)
+
+    Commands:
+
+      up       Generates the secrets on first run and starts the containers
+      init     Creates the organization, the owner's user and agents-bot,
+               and writes ${config_directory}/env for zulip-agents-hook
+      status   Shows the containers and whether the server answers
+      down     Stops the containers (the data stays in the volumes)
+      purge    Stops the containers and deletes the volumes
+
+    Options:
+
+      -h,  --help         Show this help
+      -e,  --email        Owner's e-mail for init (default: owner@example.com)
+      -n,  --name         Owner's full name for init (default: Owner)
+
+    Examples:
+
+      ${this_script_name} up
+
+      ${this_script_name} init --email me@example.com --name "Me"
+
+      ${this_script_name} status
+EOF
+}
+
+while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
+  case "${1}" in
+    -h | --help )
+      show_usage
+      exit 1
+      ;;
+
+    -e | --email )
+      shift
+      email="${1}"
+      ;;
+
+    -n | --name )
+      shift
+      name="${1}"
+      ;;
+
+    * )
+      echo "Invalid option: ${1}"
+      show_usage
+      exit 1
+      ;;
+
+  esac
+  shift
+done
+
+if [[ "${1}" == '--' ]]; then shift; fi
+
+command="${1}"
+email="${email:-owner@example.com}"
+name="${name:-Owner}"
+
+compose() {
+  ZULIP_PORT="${port}" docker compose \
+    --project-name "${project_name}" \
+    --env-file "${config_directory}/compose.env" \
+    --file "${compose_file}" \
+    "$@"
+}
+
+secrets_generate() {
+  local file="${config_directory}/compose.env"
+  [[ -f "${file}" ]] && return
+  mkdir --parents "${config_directory}"
+  chmod 700 "${config_directory}"
+  (
+    umask 077
+    for key in POSTGRES_PASSWORD MEMCACHED_PASSWORD RABBITMQ_PASSWORD REDIS_PASSWORD SECRET_KEY; do
+      echo "ZULIP__${key}=$(openssl rand -hex 24)"
+    done
+    echo "ZULIP__EMAIL_PASSWORD=unused"
+  ) > "${file}"
+  echo "Secrets written to ${file}"
+}
+
+wait_ready() {
+  echo "Waiting for https://zulip.localhost:${port} (the first boot takes a few minutes)"
+  until curl --silent --insecure --output /dev/null --fail "https://zulip.localhost:${port}/api/v1/server_settings"; do
+    sleep 5
+  done
+  echo "Ready"
+}
+
+init() {
+  local file="${config_directory}/env"
+  local certificate="${config_directory}/cert.pem"
+  wait_ready
+  compose cp --follow-link zulip:/etc/ssl/certs/zulip.combined-chain.crt "${certificate}" > /dev/null
+  compose exec --no-TTY --user zulip \
+    --env ZULIP_OWNER_EMAIL --env ZULIP_OWNER_NAME \
+    zulip \
+    /home/zulip/deployments/current/manage.py shell < "${this_script_directory}/../../claude/zulip/init.py" \
+    | sed -n 's/^ZULIP_/ZULIP_/p' > "${file}.new"
+  if ! grep --quiet '^ZULIP_API_KEY=' "${file}.new"; then
+    echo "init failed: no API key returned" >&2
+    rm --force "${file}.new"
+    exit 1
+  fi
+  (
+    umask 077
+    {
+      echo "ZULIP_SITE=https://zulip.localhost:${port}"
+      echo "ZULIP_CA_FILE=${certificate}"
+      cat "${file}.new"
+      # init prints the password only when it creates the user: keep the old one.
+      grep --no-filename '^ZULIP_OWNER_PASSWORD=' "${file}" 2> /dev/null | grep --quiet . \
+        && ! grep --quiet '^ZULIP_OWNER_PASSWORD=' "${file}.new" \
+        && grep '^ZULIP_OWNER_PASSWORD=' "${file}"
+    } > "${file}.tmp"
+    mv "${file}.tmp" "${file}"
+  )
+  rm --force "${file}.new"
+  echo "Config written to ${file} (ZULIP_API_KEY hidden)"
+  grep --invert-match --extended-regexp "API_KEY|PASSWORD" "${file}"
+}
+
+case "${command}" in
+  up )
+    secrets_generate
+    compose up --detach
+    wait_ready
+    ;;
+
+  init )
+    ZULIP_OWNER_EMAIL="${email}" ZULIP_OWNER_NAME="${name}" init
+    ;;
+
+  status )
+    compose ps --format 'table {{.Service}}\t{{.Status}}'
+    curl --silent --insecure --fail "https://zulip.localhost:${port}/api/v1/server_settings" \
+      | python3 -c 'import json,sys; s=json.load(sys.stdin); print("server", s["zulip_version"], "answers")' \
+      || echo "server not answering on https://zulip.localhost:${port}"
+    ;;
+
+  down )
+    compose down
+    ;;
+
+  purge )
+    compose down --volumes
+    rm --force "${config_directory}/env" "${config_directory}/cert.pem"
+    ;;
+
+  * )
+    show_usage
+    exit 1
+    ;;
+
+esac

@@ -10,6 +10,7 @@ A PoC (2026-12-04): Zulip as the window where the owner reads what the local age
 | `Stop` (the main turn ends, with no subagent still running) | `<agent>` | `main` | only when the text has a 🔴 or 🟠 item, then posted whole |
 | `Notification` (a permission, a question, the agent's own push; not `idle_prompt`, which posts nothing) | `<agent>` | `needs-owner` | yes, mentions the owner |
 | `PostToolUse` on `SendMessage` or Triton's `post_room` | `peers-room` | the repository | only an `[ask]` |
+| `SessionStart` (not on `compact`) | `<agent>` | `main`: where it started | no |
 | `SessionEnd` | no message | resolves `main` and `needs-owner` | no |
 
 A message carries a summary (the first 3 lines, at most 400 characters) and the path of a file with the whole text, under `~/.local/state/zulip-agents/out/<agent>/`. Streams are created on first use, with the owner subscribed.

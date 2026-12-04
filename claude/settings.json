@@ -113,6 +113,11 @@
             "type": "command",
             "command": "\"${HOME}/.scripts/agent-status\" hook",
             "async": true
+          },
+          {
+            "type": "command",
+            "command": "\"${HOME}/.scripts/zulip-agents-hook\"",
+            "async": true
           }
         ]
       }

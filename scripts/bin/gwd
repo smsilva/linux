@@ -8,6 +8,11 @@ show_usage() {
   Remove a worktree of the current repository, and its branch, once its commits are on the trunk,
   or once its pull request was closed without merging (--closed)
 
+  A commit is on the trunk under its own SHA, or under another one with the same change (a cherry-pick,
+  a rebase merge): git cherry finds its patch there ("-"), or applying it to the trunk changes nothing
+  ("=", a cherry-pick whose surrounding lines changed). These are listed under "Matched:"; any other
+  commit ("+") keeps the worktree, and so does an empty commit.
+
     Options:
 
       -h,  --help         Show this help
@@ -299,8 +304,44 @@ if ! cherry="$(git cherry -v "${trunk}" "${head}")"; then
   exit 1
 fi
 
-missing="$(grep '^+' <<< "${cherry}")"
+if ! trunk_tree="$(git rev-parse --verify "${trunk}^{tree}")"; then
+  echo "Could not read the tree of ${trunk}"
+  exit 1
+fi
+
+# A "-" is a commit whose patch is on the trunk under another SHA (a cherry-pick, a rebase merge).
+# A cherry-pick onto a trunk that changed the lines around it gets another patch-id, so git cherry marks it "+":
+# such a commit is on the trunk too when applying it there (a three-way git merge-tree) leaves the trunk's tree as
+# it is; an empty commit carries no change to compare and stays missing
+matched=""
+missing=""
+
+while read -r mark commit subject; do
+  [[ -z "${mark}" ]] && continue
+  if [[ "${mark}" == "-" ]]; then
+    matched+="- ${commit} ${subject}"$'\n'
+  elif git rev-parse --verify --quiet "${commit}^" > /dev/null \
+    && ! git diff --quiet "${commit}^" "${commit}" \
+    && tree="$(git merge-tree --write-tree --merge-base "${commit}^" "${trunk}" "${commit}" 2> /dev/null)" \
+    && [[ "${tree}" == "${trunk_tree}" ]]; then
+    matched+="= ${commit} ${subject}"$'\n'
+  else
+    missing+="+ ${commit} ${subject}"$'\n'
+  fi
+done <<< "${cherry}"
+
+matched="${matched%$'\n'}"
+missing="${missing%$'\n'}"
 commits="all on ${trunk}"
+
+# The commits on the trunk under other SHAs, "-" by patch-id, "=" by applying them to the trunk
+show_matched() {
+  [[ -z "${matched}" ]] && return 0
+  echo "Matched:  commits matched by content, under other SHAs on ${trunk}:"
+  while read -r entry; do
+    echo "            ${entry}"
+  done <<< "${matched}"
+}
 
 # With --closed, commits not on the trunk are let go only when the branch's pull request was closed without
 # merging: at least one CLOSED on GitHub and none OPEN; a gh error, or no pull request, keeps the worktree
@@ -326,6 +367,7 @@ fi
 if [[ -n "${missing}" ]]; then
   echo "Commits of ${worktree_path} (${branch}) not on ${trunk}:"
   echo "${missing}"
+  show_matched
   [[ "${closed}" == "false" ]] && echo "Its pull request closed without merging? Pass --closed"
   exit 1
 fi
@@ -348,6 +390,7 @@ if [[ "${#busy_panes[@]}" -gt 0 && "${force}" == "false" && "${after_exit}" == "
   echo "Worktree: ${worktree_path}"
   echo "Branch:   ${branch}"
   echo "Commits:  ${commits}"
+  show_matched
   echo "Panes:    run a program inside:"
   printf '            %s\n' "${busy_panes[@]}"
   if [[ "${dry_run}" == "true" ]]; then
@@ -372,6 +415,7 @@ fi
 echo "Worktree: ${worktree_path}"
 echo "Branch:   ${branch}"
 echo "Commits:  ${commits}"
+show_matched
 
 if [[ "${#idle_panes[@]}" -gt 0 ]]; then
   echo "Panes:    ${idle_panes[*]} move to ${main_clone}"

@@ -160,6 +160,11 @@
             "type": "command",
             "command": "\"${HOME}/.scripts/gwd\" --hook",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "\"${HOME}/.scripts/zulip-agents-hook\"",
+            "async": true
           }
         ]
       }

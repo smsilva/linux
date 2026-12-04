@@ -6,15 +6,19 @@ Reads the hook's JSON on stdin and posts one message:
   SubagentStop            stream <agent>, topic <subagent description>: summary + output file
   Stop                    stream <agent>, topic main: summary + output file
   Notification            stream <agent>, topic needs-owner, mentioning the owner
+  SessionEnd              no message: resolves the session's main and needs-owner
   PostToolUse SendMessage stream peers-room, topic <repository>: the peer message
   PostToolUse post_room   (Triton) the same
 
 Only Notification and [ask] peer messages mention the owner; the rest are silent.
+What ended is resolved (the topic gets Zulip's "✔ " prefix): a subagent's topic as
+it is posted, needs-owner at the session's next Stop, main and needs-owner at SessionEnd.
 Never fails the session: errors go to the log and the exit code is 0.
 """
 import argparse
 import base64
 import datetime
+import hashlib
 import json
 import os
 import pathlib
@@ -29,6 +33,8 @@ CONFIG = pathlib.Path(os.environ.get("ZULIP_AGENTS_CONFIG", "~/.config/zulip-age
 STATE = pathlib.Path(os.environ.get("ZULIP_AGENTS_STATE", "~/.local/state/zulip-agents")).expanduser()
 PEERS_STREAM = "peers-room"
 NEEDS_OWNER_TOPIC = "needs-owner"
+RESOLVED = "\u2714 "  # Zulip's marker of a resolved topic
+TOPIC_CHARS = 60
 SUMMARY_LINES = 3
 SUMMARY_CHARS = 400
 
@@ -80,7 +86,38 @@ class Zulip:
 
   def post(self, stream, topic, content):
     self.ensure_stream(stream)
-    return self.call("POST", "messages", {"type": "stream", "to": stream, "topic": topic[:60], "content": content})
+    result = self.call("POST", "messages", {"type": "stream", "to": stream, "topic": topic, "content": content})
+    if result.get("id") and not topic.startswith(RESOLVED):
+      open_topic(stream, topic).write_text(str(result["id"]))
+    return result
+
+  def resolve(self, stream, topic):
+    # Moves the whole topic to "✔ <topic>", quietly; merges into an earlier resolved one.
+    path = open_topic(stream, topic)
+    try:
+      message_id = path.read_text().strip()
+      path.unlink()
+    except FileNotFoundError:
+      return None
+    result = self.call("PATCH", f"messages/{message_id}", {
+      "topic": resolved(topic),
+      "propagate_mode": "change_all",
+      "send_notification_to_old_thread": "false",
+      "send_notification_to_new_thread": "false",
+    })
+    return result
+
+
+def resolved(topic):
+  return RESOLVED + topic[:TOPIC_CHARS - len(RESOLVED)]
+
+
+def open_topic(stream, topic):
+  # One file per open topic, holding one of its message ids: async hooks of many
+  # sessions run at once, so no shared file.
+  folder = STATE / "open"
+  folder.mkdir(parents=True, exist_ok=True)
+  return folder / hashlib.sha256(f"{stream}/{topic}".encode()).hexdigest()[:16]
 
 
 def agent_name(session_id):
@@ -151,24 +188,30 @@ def repository(cwd):
 
 
 def build(data):
-  """Returns (stream, topic, content) or None for an event this hook leaves alone."""
+  """Returns (post, resolve): post is (stream, topic, content) or None, resolve a list of
+  (stream, topic) that ended."""
   event = data.get("hook_event_name")
   agent = agent_name(data.get("session_id", ""))
   if event == "SubagentStop":
+    # A subagent's topic gets one message, its result: it is born resolved.
     text = data.get("last_assistant_message") or last_text(data.get("agent_transcript_path", ""))
     topic = subagent_description(data)
     path = save_output(agent, topic, text)
-    return agent, topic, f"{summary(text)}\n\n`{path}`"
+    return (agent, resolved(topic), f"{summary(text)}\n\n`{path}`"), []
   if event == "Stop":
+    # The session went on after asking: the owner answered.
+    ended = [(agent, NEEDS_OWNER_TOPIC)]
     running = [task for task in data.get("background_tasks") or [] if task.get("status") == "running"]
     if running:
       # An intermediate turn: the session wakes again when its subagents end.
-      return None
+      return None, ended
     text = data.get("last_assistant_message") or last_text(data.get("transcript_path", ""))
     path = save_output(agent, "main", text)
-    return agent, "main", f"{summary(text)}\n\n`{path}`"
+    return (agent, "main", f"{summary(text)}\n\n`{path}`"), ended
+  if event == "SessionEnd":
+    return None, [(agent, NEEDS_OWNER_TOPIC), (agent, "main")]
   if event == "Notification":
-    return agent, NEEDS_OWNER_TOPIC, f"@**|{OWNER_ID}** {data.get('message', 'waiting for you')}"
+    return (agent, NEEDS_OWNER_TOPIC, f"@**|{OWNER_ID}** {data.get('message', 'waiting for you')}"), []
   if event == "PostToolUse":
     tool, given = data.get("tool_name", ""), data.get("tool_input") or {}
     if tool == "SendMessage":
@@ -180,8 +223,8 @@ def build(data):
     kind = (re.match(r"\s*\[(\w+)\]", text) or [None, "message"])[1].lower()
     mention = f"@**|{OWNER_ID}** " if kind == "ask" else ""
     room = given.get("room") or repository(data.get("cwd", ""))
-    return PEERS_STREAM, room, f"{mention}**{agent} → {to}**\n{text}"
-  return None
+    return (PEERS_STREAM, room[:TOPIC_CHARS], f"{mention}**{agent} → {to}**\n{text}"), []
+  return None, []
 
 
 OWNER_ID = 0
@@ -198,14 +241,21 @@ def main():
       return 0
     config = load_config()
     OWNER_ID = int(config["ZULIP_OWNER_ID"])
-    message = build(data)
-    if message is None:
-      return 0
+    message, ended = build(data)
     if args.dry_run:
-      print(json.dumps(dict(zip(("stream", "topic", "content"), message)), indent=2, ensure_ascii=False))
+      print(json.dumps({"post": dict(zip(("stream", "topic", "content"), message or ())),
+                        "resolve": [f"{stream}/{topic}" for stream, topic in ended]}, indent=2, ensure_ascii=False))
       return 0
-    result = Zulip(config).post(*message)
-    log(f"{data.get('hook_event_name')} {message[0]}/{message[1]} {result.get('result')} id={result.get('id')}")
+    event = data.get("hook_event_name")
+    if message or ended:
+      zulip = Zulip(config)
+    for stream, topic in ended:
+      result = zulip.resolve(stream, topic)
+      if result is not None:
+        log(f"{event} resolved {stream}/{topic} {result.get('result')}")
+    if message:
+      result = zulip.post(message[0], message[1][:TOPIC_CHARS], message[2])
+      log(f"{event} {message[0]}/{message[1]} {result.get('result')} id={result.get('id')}")
   except Exception as error:  # a hook never breaks the session
     log(f"error {type(error).__name__}: {error}")
   return 0

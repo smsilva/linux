@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SubagentStop": [
+      {"hooks": [{"type": "command", "command": "\"${HOME}/.scripts/zulip-agents-hook\"", "async": true}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "\"${HOME}/.scripts/zulip-agents-hook\"", "async": true}]}
+    ],
+    "Notification": [
+      {"hooks": [{"type": "command", "command": "\"${HOME}/.scripts/zulip-agents-hook\"", "async": true}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "SendMessage|mcp__.*post_room", "hooks": [{"type": "command", "command": "\"${HOME}/.scripts/zulip-agents-hook\"", "async": true}]}
+    ]
+  }
+}

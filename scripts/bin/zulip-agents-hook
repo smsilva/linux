@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Claude Code hook that posts an agent's events to Zulip (claude/zulip/README.md).
+
+Reads the hook's JSON on stdin and posts one message:
+
+  SubagentStop            stream <agent>, topic <subagent description>: summary + output file
+  Stop                    stream <agent>, topic main: summary + output file
+  Notification            stream <agent>, topic needs-owner, mentioning the owner
+  PostToolUse SendMessage stream peers-room, topic <repository>: the peer message
+  PostToolUse post_room   (Triton) the same
+
+Only Notification and [ask] peer messages mention the owner; the rest are silent.
+Never fails the session: errors go to the log and the exit code is 0.
+"""
+import argparse
+import base64
+import datetime
+import json
+import os
+import pathlib
+import re
+import ssl
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+
+CONFIG = pathlib.Path(os.environ.get("ZULIP_AGENTS_CONFIG", "~/.config/zulip-agents/env")).expanduser()
+STATE = pathlib.Path(os.environ.get("ZULIP_AGENTS_STATE", "~/.local/state/zulip-agents")).expanduser()
+PEERS_STREAM = "peers-room"
+NEEDS_OWNER_TOPIC = "needs-owner"
+SUMMARY_LINES = 3
+SUMMARY_CHARS = 400
+
+
+def log(text):
+  STATE.mkdir(parents=True, exist_ok=True)
+  stamp = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+  with open(STATE / "hook.log", "a") as handle:
+    handle.write(f"{stamp} {text}\n")
+
+
+def load_config():
+  config = {}
+  for line in CONFIG.read_text().splitlines():
+    if "=" in line and not line.lstrip().startswith("#"):
+      key, value = line.split("=", 1)
+      config[key.strip()] = value.strip().strip('"')
+  return config
+
+
+class Zulip:
+  def __init__(self, config):
+    self.site = config["ZULIP_SITE"].rstrip("/")
+    token = f"{config['ZULIP_EMAIL']}:{config['ZULIP_API_KEY']}".encode()
+    self.auth = "Basic " + base64.b64encode(token).decode()
+    self.owner_id = int(config["ZULIP_OWNER_ID"])
+    # The server's self-signed certificate, pinned as the only trusted CA.
+    self.context = ssl.create_default_context(cafile=config.get("ZULIP_CA_FILE") or None)
+
+  def call(self, method, path, fields):
+    data = urllib.parse.urlencode(fields).encode()
+    request = urllib.request.Request(f"{self.site}/api/v1/{path}", data=data, method=method)
+    request.add_header("Authorization", self.auth)
+    with urllib.request.urlopen(request, timeout=5, context=self.context) as response:
+      return json.load(response)
+
+  def ensure_stream(self, stream):
+    # Created on first use, with the owner subscribed so it shows in their sidebar.
+    known = STATE / "streams"
+    names = set(known.read_text().split("\n")) if known.is_file() else set()
+    if stream in names:
+      return
+    self.call("POST", "users/me/subscriptions", {
+      "subscriptions": json.dumps([{"name": stream, "description": f"Claude Code agent {stream}"}]),
+      "principals": json.dumps([self.owner_id]),
+    })
+    with open(known, "a") as handle:
+      handle.write(stream + "\n")
+
+  def post(self, stream, topic, content):
+    self.ensure_stream(stream)
+    return self.call("POST", "messages", {"type": "stream", "to": stream, "topic": topic[:60], "content": content})
+
+
+def agent_name(session_id):
+  try:
+    name = subprocess.run(["agent-name", "whoami", "--session-id", session_id],
+                          capture_output=True, text=True, timeout=3).stdout.strip()
+  except (OSError, subprocess.SubprocessError):
+    name = ""
+  return name or f"session-{session_id[:8]}"
+
+
+def last_text(transcript):
+  # Fallback when the payload carries no last_assistant_message.
+  text = ""
+  try:
+    for line in pathlib.Path(transcript).read_text().splitlines():
+      entry = json.loads(line)
+      message = entry.get("message") or {}
+      if entry.get("type") == "assistant" and isinstance(message.get("content"), list):
+        # A subagent hands its result back through the SubagentHandback tool, not as text.
+        parts = [part.get("text", "") for part in message["content"] if part.get("type") == "text"]
+        parts += [str((part.get("input") or {}).get("message", "")) for part in message["content"]
+                  if part.get("type") == "tool_use" and part.get("name") == "SubagentHandback"]
+        if any(parts):
+          text = "\n".join(part for part in parts if part)
+  except (OSError, ValueError):
+    pass
+  return text
+
+
+def summary(text):
+  lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+  short = "\n".join(lines[:SUMMARY_LINES])
+  if len(short) > SUMMARY_CHARS:
+    short = short[:SUMMARY_CHARS].rstrip() + " …"
+  elif len(lines) > SUMMARY_LINES:
+    short += "\n…"
+  return short or "(no text)"
+
+
+def save_output(agent, name, text):
+  folder = STATE / "out" / agent
+  folder.mkdir(parents=True, exist_ok=True)
+  stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+  path = folder / f"{stamp}-{re.sub(r'[^A-Za-z0-9._-]+', '-', name)[:50]}.md"
+  path.write_text(text)
+  return path
+
+
+def subagent_description(data):
+  transcript = data.get("agent_transcript_path")
+  if transcript:
+    meta = pathlib.Path(transcript).with_suffix(".meta.json")
+    if meta.is_file():
+      description = json.loads(meta.read_text()).get("description")
+      if description:
+        return description
+  return data.get("agent_type") or f"subagent-{str(data.get('agent_id', ''))[:8]}"
+
+
+def repository(cwd):
+  try:
+    common = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            capture_output=True, text=True, timeout=3).stdout.strip()
+  except (OSError, subprocess.SubprocessError):
+    common = ""
+  return pathlib.Path(common).parent.name if common else pathlib.Path(cwd or ".").name
+
+
+def build(data):
+  """Returns (stream, topic, content) or None for an event this hook leaves alone."""
+  event = data.get("hook_event_name")
+  agent = agent_name(data.get("session_id", ""))
+  if event == "SubagentStop":
+    text = data.get("last_assistant_message") or last_text(data.get("agent_transcript_path", ""))
+    topic = subagent_description(data)
+    path = save_output(agent, topic, text)
+    return agent, topic, f"{summary(text)}\n\n`{path}`"
+  if event == "Stop":
+    running = [task for task in data.get("background_tasks") or [] if task.get("status") == "running"]
+    if running:
+      # An intermediate turn: the session wakes again when its subagents end.
+      return None
+    text = data.get("last_assistant_message") or last_text(data.get("transcript_path", ""))
+    path = save_output(agent, "main", text)
+    return agent, "main", f"{summary(text)}\n\n`{path}`"
+  if event == "Notification":
+    return agent, NEEDS_OWNER_TOPIC, f"@**|{OWNER_ID}** {data.get('message', 'waiting for you')}"
+  if event == "PostToolUse":
+    tool, given = data.get("tool_name", ""), data.get("tool_input") or {}
+    if tool == "SendMessage":
+      text, to = str(given.get("message", "")), given.get("to", "?")
+    elif tool.endswith("post_room"):
+      text, to = f"[{given.get('kind', 'note')}] {given.get('text', '')}", given.get("to") or "room"
+    else:
+      return None
+    kind = (re.match(r"\s*\[(\w+)\]", text) or [None, "message"])[1].lower()
+    mention = f"@**|{OWNER_ID}** " if kind == "ask" else ""
+    room = given.get("room") or repository(data.get("cwd", ""))
+    return PEERS_STREAM, room, f"{mention}**{agent} → {to}**\n{text}"
+  return None
+
+
+OWNER_ID = 0
+
+
+def main():
+  global OWNER_ID
+  parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+  parser.add_argument("--dry-run", action="store_true", help="print the message instead of posting it")
+  args = parser.parse_args()
+  try:
+    data = json.load(sys.stdin)
+    if not CONFIG.is_file():
+      return 0
+    config = load_config()
+    OWNER_ID = int(config["ZULIP_OWNER_ID"])
+    message = build(data)
+    if message is None:
+      return 0
+    if args.dry_run:
+      print(json.dumps(dict(zip(("stream", "topic", "content"), message)), indent=2, ensure_ascii=False))
+      return 0
+    result = Zulip(config).post(*message)
+    log(f"{data.get('hook_event_name')} {message[0]}/{message[1]} {result.get('result')} id={result.get('id')}")
+  except Exception as error:  # a hook never breaks the session
+    log(f"error {type(error).__name__}: {error}")
+  return 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())

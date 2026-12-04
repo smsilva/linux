@@ -194,6 +194,58 @@ class Gwd(unittest.TestCase):
     self.assertIn("Pass --closed", result.stdout)
     self.assertTrue(self.worktree.exists())
 
+  def commit_lines(self, folder, lines, message):
+    """Write the lines to a shared file and commit them, in the clone (the trunk) or the worktree (the branch)."""
+    (folder / "notes.txt").write_text("".join(f"{line}\n" for line in lines))
+    git("add", "notes.txt", cwd=folder)
+    git("commit", "--quiet", "--message", message, cwd=folder)
+
+  def a_shared_file_on_both(self):
+    """Ten lines on the trunk, and the worktree's branch rebased on them."""
+    self.commit_lines(self.clone, [str(n) for n in range(1, 11)], "chore(repo): notes")
+    git("push", "--quiet", "origin", "main", cwd=self.clone)
+    git("rebase", "--quiet", "origin/main", cwd=self.worktree)
+
+  def cherry_pick_to_the_trunk(self, commit):
+    git("cherry-pick", "-x", commit, cwd=self.clone)
+    git("push", "--quiet", "origin", "main", cwd=self.clone)
+
+  def test_a_commit_cherry_picked_to_the_trunk_counts_as_on_the_trunk(self):
+    self.a_shared_file_on_both()
+    self.commit_lines(self.worktree, ["1", "2", "3", "4", "five", "6", "7", "8", "9", "10"], "feat(repo): five")
+    self.cherry_pick_to_the_trunk("feat/topic")
+    result = self.gwd("feat/topic")
+    self.assertEqual(result.returncode, 0, result.stdout)
+    self.assertIn("matched by content", result.stdout)
+    self.assertIn("            - ", result.stdout)
+    self.assertIn("feat(repo): five", result.stdout)
+    self.assertFalse(self.worktree.exists())
+    self.assertFalse(self.branch_exists())
+
+  def test_a_cherry_pick_whose_context_changed_on_the_trunk_counts_as_on_the_trunk(self):
+    """A trunk that changed a line near the change gives the cherry-pick another patch-id: git cherry marks it +."""
+    self.a_shared_file_on_both()
+    self.commit_lines(self.worktree, ["1", "2", "3", "4", "five", "6", "7", "8", "9", "10"], "feat(repo): five")
+    self.commit_lines(self.clone, ["1", "two", "3", "4", "5", "6", "7", "8", "9", "10"], "feat(repo): two")
+    self.cherry_pick_to_the_trunk("feat/topic")
+    self.assertTrue(git("cherry", "origin/main", "feat/topic", cwd=self.clone).startswith("+"))
+    result = self.gwd("--dry-run", "feat/topic")
+    self.assertEqual(result.returncode, 0, result.stdout)
+    self.assertIn("            = ", result.stdout)
+    self.assertIn("feat(repo): five", result.stdout)
+    self.assertIn("Dry run: nothing removed", result.stdout)
+
+  def test_a_commit_missing_from_the_trunk_still_stops_the_removal_next_to_a_cherry_picked_one(self):
+    self.a_shared_file_on_both()
+    self.commit_lines(self.worktree, ["1", "2", "3", "4", "five", "6", "7", "8", "9", "10"], "feat(repo): five")
+    self.cherry_pick_to_the_trunk("feat/topic")
+    self.commit_lines(self.worktree, ["1", "2", "3", "4", "five", "6", "7", "8", "9", "ten"], "feat(repo): ten")
+    result = self.gwd("--dry-run", "feat/topic")
+    self.assertEqual(result.returncode, 1, result.stdout)
+    self.assertIn("not on origin/main:\n+", result.stdout)
+    self.assertIn("feat(repo): ten", result.stdout)
+    self.assertTrue(self.worktree.exists())
+
 
 if __name__ == "__main__":
   unittest.main()

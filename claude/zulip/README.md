@@ -26,7 +26,7 @@ The peers' messages are mirrored on the sender's side, by the hook on the tool t
 - `init.py`: creates the organization, the owner's user (realm owner) and `agents-bot`; idempotent.
 - `scripts/bin/zulip-agents`: `up`, `init`, `status`, `down`, `purge`.
 - `scripts/bin/zulip-agents-hook`: the hook; reads the hook's JSON on stdin, posts through the REST API (`POST /api/v1/messages`), trusts only the server's own certificate, never fails the session (errors go to `~/.local/state/zulip-agents/hook.log`). `--dry-run` prints the message instead.
-- `hooks.json`: the hooks to merge into `claude/settings.json`, all `async`.
+- `hooks.json`: the hooks, all `async`, wired in `claude/settings.json` since 2026-12-04 (the owner, for the 20-minute run); this file is for a session started with `--settings`.
 
 Secrets and config stay out of the repository, in `~/.config/zulip-agents/` (mode 700): `compose.env` (the services' passwords), `env` (server URL, bot e-mail and API key, owner id, owner password), `cert.pem`.
 

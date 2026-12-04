@@ -56,6 +56,11 @@
             "type": "command",
             "command": "\"${HOME}/.scripts/agent-status\" hook",
             "async": true
+          },
+          {
+            "type": "command",
+            "command": "\"${HOME}/.scripts/zulip-agents-hook\"",
+            "async": true
           }
         ]
       }
@@ -118,6 +123,11 @@
           {
             "type": "command",
             "command": "\"${HOME}/.scripts/pontos-save\" hook",
+            "async": true
+          },
+          {
+            "type": "command",
+            "command": "\"${HOME}/.scripts/zulip-agents-hook\"",
             "async": true
           }
         ]
@@ -228,6 +238,23 @@
           {
             "type": "command",
             "command": "\"${HOME}/.scripts/agent-status\" hook",
+            "async": true
+          },
+          {
+            "type": "command",
+            "command": "\"${HOME}/.scripts/zulip-agents-hook\"",
+            "async": true
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "SendMessage|mcp__.*post_room",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${HOME}/.scripts/zulip-agents-hook\"",
             "async": true
           }
         ]

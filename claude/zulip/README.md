@@ -7,8 +7,8 @@ A PoC (2026-12-04): Zulip as the window where the owner reads what the local age
 | Event (Claude Code hook) | Stream | Topic | Notifies |
 | --- | --- | --- | --- |
 | `SubagentStop` | `<agent>` (the `agent-name` of the session) | the subagent's description | no |
-| `Stop` (the main turn ends, with no subagent still running) | `<agent>` | `main` | no |
-| `Notification` (waiting for input or permission) | `<agent>` | `needs-owner` | yes, mentions the owner |
+| `Stop` (the main turn ends, with no subagent still running) | `<agent>` | `main` | only when the text has a 🔴 or 🟠 item, then posted whole |
+| `Notification` (a permission, a question, the agent's own push; not `idle_prompt`, which posts nothing) | `<agent>` | `needs-owner` | yes, mentions the owner |
 | `PostToolUse` on `SendMessage` or Triton's `post_room` | `peers-room` | the repository | only an `[ask]` |
 | `SessionEnd` | no message | resolves `main` and `needs-owner` | no |
 

@@ -10,7 +10,10 @@ Reads the hook's JSON on stdin and posts one message:
   PostToolUse SendMessage stream peers-room, topic <repository>: the peer message
   PostToolUse post_room   (Triton) the same
 
-Only Notification and [ask] peer messages mention the owner; the rest are silent.
+Only what needs the owner mentions them: a Notification (but idle_prompt, the "waiting for
+your input" after a turn ends, which Stop already says and which posts nothing), an [ask]
+peer message, and a Stop whose text asks for a decision (a 🔴 or 🟠 item of the owner's
+format), posted whole instead of summarized. The rest is silent.
 What ended is resolved (the topic gets Zulip's "✔ " prefix): a subagent's topic as
 it is posted, needs-owner at the session's next Stop, main and needs-owner at SessionEnd.
 Never fails the session: errors go to the log and the exit code is 0.
@@ -35,6 +38,9 @@ PEERS_STREAM = "peers-room"
 NEEDS_OWNER_TOPIC = "needs-owner"
 RESOLVED = "\u2714 "  # Zulip's marker of a resolved topic
 TOPIC_CHARS = 60
+MESSAGE_CHARS = 9000  # under Zulip's 10000
+DECISION_MARKS = ("\U0001F534", "\U0001F7E0")  # 🔴 🟠: the owner's marks of a decision to take
+IDLE_PROMPT = "Claude is waiting for your input"
 SUMMARY_LINES = 3
 SUMMARY_CHARS = 400
 
@@ -201,16 +207,23 @@ def build(data):
   if event == "Stop":
     # The session went on after asking: the owner answered.
     ended = [(agent, NEEDS_OWNER_TOPIC)]
+    text = data.get("last_assistant_message") or last_text(data.get("transcript_path", ""))
+    decision = any(mark in text for mark in DECISION_MARKS)
     running = [task for task in data.get("background_tasks") or [] if task.get("status") == "running"]
-    if running:
+    if running and not decision:
       # An intermediate turn: the session wakes again when its subagents end.
       return None, ended
-    text = data.get("last_assistant_message") or last_text(data.get("transcript_path", ""))
     path = save_output(agent, "main", text)
+    if decision:
+      # A decision waits for the owner: the whole text, since a summary cuts the items off.
+      whole = text if len(text) <= MESSAGE_CHARS else text[:MESSAGE_CHARS].rstrip() + " …"
+      return (agent, "main", f"@**|{OWNER_ID}** {whole}\n\n`{path}`"), ended
     return (agent, "main", f"{summary(text)}\n\n`{path}`"), ended
   if event == "SessionEnd":
     return None, [(agent, NEEDS_OWNER_TOPIC), (agent, "main")]
   if event == "Notification":
+    if data.get("notification_type") == "idle_prompt" or str(data.get("message", "")).startswith(IDLE_PROMPT):
+      return None, []
     return (agent, NEEDS_OWNER_TOPIC, f"@**|{OWNER_ID}** {data.get('message', 'waiting for you')}"), []
   if event == "PostToolUse":
     tool, given = data.get("tool_name", ""), data.get("tool_input") or {}

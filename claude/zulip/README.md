@@ -10,6 +10,7 @@ A PoC (2026-12-04): Zulip as the window where the owner reads what the local age
 | `Stop` (the main turn ends, with no subagent still running) | `<agent>` | `main` | no |
 | `Notification` (waiting for input or permission) | `<agent>` | `needs-owner` | yes, mentions the owner |
 | `PostToolUse` on `SendMessage` or Triton's `post_room` | `peers-room` | the repository | only an `[ask]` |
+| `SessionEnd` | no message | resolves `main` and `needs-owner` | no |
 
 A message carries a summary (the first 3 lines, at most 400 characters) and the path of a file with the whole text, under `~/.local/state/zulip-agents/out/<agent>/`. Streams are created on first use, with the owner subscribed.
 
@@ -17,6 +18,8 @@ Two facts of Claude Code 2.1.336 the hook depends on, found in the PoC:
 
 - `SubagentStop` carries no `last_assistant_message`: the subagent's result is the `message` of its last `SubagentHandback` tool call, read from `agent_transcript_path`; the topic is the `description` in the transcript's `.meta.json`.
 - `Stop` fires at the end of every turn, also the turns a session ends while its background subagents still run, and wakes again when they end. The hook skips a `Stop` whose `background_tasks` has one `running`, so `main` gets one message per task, not one per wake.
+
+What ended is resolved, so what is open in Zulip is what is still alive: a subagent's topic is posted already resolved (Zulip's `✔ ` prefix), `needs-owner` is resolved at the session's next `Stop` (it went on, so the owner answered), and `main` and `needs-owner` at `SessionEnd`. The hook keeps one file per open topic under `~/.local/state/zulip-agents/open/`, with a message id to move; a resolve moves the whole topic quietly, merging into an earlier `✔ ` one. Search `-is:resolved` hides the rest.
 
 The peers' messages are mirrored on the sender's side, by the hook on the tool that sends them, so each one is posted once, whatever the transport.
 

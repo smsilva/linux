@@ -15,7 +15,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2] / "claude" / "agent-names"
 
 
 def entries_in(path):
-  return [line.split(None, 1) for line in path.read_text().splitlines() if line.strip() and not line.startswith("#")]
+  return [line.split(None, 1) for line in path.read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")]
 
 
 def names_in(path):
@@ -206,6 +206,15 @@ class AgentName(unittest.TestCase):
     self.assertEqual(self.acquire("s1", pid), "alfa")
     self.configure("nereids", "list", "listed")
     self.assertEqual(self.acquire("s1", pid), "alfa")
+
+  def test_a_name_commented_out_is_never_given(self):
+    directory = pathlib.Path(self.home.name) / "agent-names"
+    (directory / "lists").mkdir(parents=True)
+    (directory / "config").write_text("lists=greek\nscope=list\norder=listed\n")
+    (directory / "lists" / "greek").write_text("# Header\nalpha  letter A\n# beta  letter B\n  #gamma  letter C\ndelta  letter D\n")
+    self.configure("greek", "list", "listed")
+    env = {"AGENT_NAME_DIR": str(directory)}
+    self.assertEqual(self.round_of(4, env=env), ["alpha", "delta", "alpha", "delta"])
 
   def test_an_invalid_configuration_is_refused(self):
     for lists, scope, order in (("nato", "list", "shuffled"), ("nato", "everything", "listed"), ("no-such-list", "list", "listed")):

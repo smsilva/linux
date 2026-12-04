@@ -9,7 +9,7 @@ this_script_name="${this_script_path##*/}"
 # round has passed. The configuration (lists, scope, order) decides how a round is built. A closed session's name, or
 # one whose pid is gone, comes back on its turn.
 
-config_directory="${this_script_path%/*}/../../claude/agent-names"
+config_directory="${AGENT_NAME_DIR:-${this_script_path%/*}/../../claude/agent-names}"
 lists_directory="${config_directory}/lists"
 
 # The session id a launcher reserves a name with, before Claude Code has one (agent: launcher-<pid>).
@@ -212,9 +212,10 @@ load_config() {
 }
 
 names_of() {
-  # The first word of each line; the rest is the name's description.
+  # The first word of each line; the rest is the name's description. A line that starts with # (a name commented out,
+  # or the list's header) gives no name.
   local list="${1?}"
-  awk '!/^#/ && NF { print $1 }' "${lists_directory}/${list}"
+  awk '!/^[[:space:]]*#/ && NF { print $1 }' "${lists_directory}/${list}"
 }
 
 all_names() {
@@ -301,7 +302,7 @@ valid_name() {
 }
 
 reserved() {
-  awk '!/^#/ && NF { print $1 }' "${config_directory}/reserved" 2>/dev/null | grep --quiet --line-regexp --fixed-strings "${1?}"
+  awk '!/^[[:space:]]*#/ && NF { print $1 }' "${config_directory}/reserved" 2>/dev/null | grep --quiet --line-regexp --fixed-strings "${1?}"
 }
 
 acquire_exact() {

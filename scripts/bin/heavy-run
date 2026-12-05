@@ -6,7 +6,7 @@
   heavy-run --table        the decision table, as claude/heavy-run/README.md shows it
 
 How many slots there are is a pure function of the readings (decide): the cores, the forecast of Claude's 5-hour usage
-window, the load average, the memory available, the kernel's pressure stall information and a call in progress. The
+window, the weekly window's reset and forecast, the load average, the memory available, the kernel's pressure stall information and a call in progress. The
 same readings always give the same number, and no model takes part. After a grant, no other slot is granted for the
 settle time while a slot is held (settle, pure as well), since the readings take that long to show a run that has just
 started. The reasons are in claude/heavy-run/README.md.
@@ -52,6 +52,10 @@ NO_STATE = 73              # EX_CANTCREAT
 CORES_PER_SLOT = 4  # the base: one slot per 4 cores, at least 1
 WINDOW_AHEAD = 100  # a forecast above it is ahead of pace: the window would run out before its reset
 WINDOW_SPARE = 50   # a forecast under it has room to spare: twice the pace would still fit
+# The weekly window lets the 5-hour window run ahead: when it resets within WEEKLY_RESET_HOURS with its own forecast at
+# or under WEEKLY_ROOM, running out of the 5-hour window only pauses until its reset, and the weekly budget still lasts.
+WEEKLY_RESET_HOURS = 24
+WEEKLY_ROOM = 100
 PAUSE = 0
 UNKNOWN_ALLOWS = 1  # a machine reading that cannot be read never raises: it allows one
 
@@ -91,11 +95,30 @@ def limit_verdict(name, label, unit, high_is_bad, rows, value):
   return Verdict(name, label, text, f"under {mildest}{unit}: no limit" if high_is_bad else f"{mildest}{unit} or more: no limit", None)
 
 
+def weekly_verdict(forecast, hours):
+  """What the weekly window says to the 5-hour window, and whether it lets a window ahead of pace keep the base: only
+  a reset within WEEKLY_RESET_HOURS with a forecast at or under WEEKLY_ROOM does; an unknown part changes nothing."""
+  forecast_text = "unknown" if forecast is None else f"{forecast:.1f}%"
+  reset_text = "reset unknown" if hours is None else f"resets in {duration(hours * 3600)}"
+  value = f"{forecast_text}, {reset_text}"
+  lets_ahead = False
+  if forecast is None or hours is None:
+    rule = "unknown: the window forecast counts"
+  elif hours > WEEKLY_RESET_HOURS:
+    rule = f"resets in more than {WEEKLY_RESET_HOURS}h: the window forecast counts"
+  elif forecast > WEEKLY_ROOM:
+    rule = f"above {WEEKLY_ROOM}% at its reset: the window forecast counts"
+  else:
+    rule, lets_ahead = f"resets within {WEEKLY_RESET_HOURS}h at {WEEKLY_ROOM}% or less: a window forecast above {WINDOW_AHEAD}% keeps the base", True
+  return Verdict("weekly-window", "weekly window", value, rule, None), lets_ahead
+
+
 def decide(readings):
   """The slots these readings give, and what each reading says.
 
   Pure: it reads no clock, file or process, so the same readings always give the same number. A reading that is None
-  is unknown. The window moves the base by one; each machine reading allows a most; the slots are the lowest of them.
+  is unknown. The window moves the base by one (a window ahead of pace keeps it when the weekly window resets soon with
+  room left); each machine reading allows a most; the slots are the lowest of them.
   """
   cores = readings.get("cores")
   base = max(1, cores // CORES_PER_SLOT) if cores else 1
@@ -110,8 +133,14 @@ def decide(readings):
     target, value, rule = base + 1, f"{forecast:.1f}%", f"under {WINDOW_SPARE}%, room to spare: base {base} + 1"
   else:
     target, value, rule = base, f"{forecast:.1f}%", f"{WINDOW_SPARE}% to {WINDOW_AHEAD}%: base stays {base}"
+  weekly, lets_ahead = weekly_verdict(readings.get("weekly-forecast"), readings.get("weekly-reset"))
+  kept = lets_ahead and forecast is not None and forecast > WINDOW_AHEAD
+  if kept:
+    target, rule = base, f"above {WINDOW_AHEAD}%, ahead of pace, the weekly window resetting soon with room: base stays {base}"
   window = Verdict("window-forecast", "window forecast", value, rule, None)
-  verdicts.append(window)
+  verdicts += [window, weekly]
+  # The weekly window decides along with the window when it is what kept the base
+  window_deciding = [window, weekly] if kept else [window]
 
   for name, label, unit, _, high_is_bad, rows in LIMITS:
     value = readings.get(name)
@@ -128,7 +157,7 @@ def decide(readings):
     verdicts.append(Verdict("call", "call", "no", "no call: no limit", None))
 
   slots = min([target] + [verdict.limit for verdict in verdicts if verdict.limit is not None])
-  deciding = ([window] if slots == target else []) + [verdict for verdict in verdicts if verdict.limit == slots]
+  deciding = (window_deciding if slots == target else []) + [verdict for verdict in verdicts if verdict.limit == slots]
   return Decision(slots, verdicts, deciding)
 
 
@@ -157,9 +186,12 @@ def table():
     ("cores", "the machine's CPUs", "known", f"base: 1 per {CORES_PER_SLOT} cores, at least 1"),
     ("", "", "unknown", "base 1"),
     ("window forecast", "the usage Claude's 5-hour window reaches at its reset, as `claude-usage-5h` reads it", f"above {WINDOW_AHEAD}% (ahead of pace)", "base - 1, at least 1"),
+    ("", "", f"above {WINDOW_AHEAD}%, the weekly window resetting within {WEEKLY_RESET_HOURS} hours at {WEEKLY_ROOM}% or less", "base"),
     ("", "", f"under {WINDOW_SPARE}% (room to spare)", "base + 1"),
     ("", "", f"{WINDOW_SPARE}% to {WINDOW_AHEAD}%", "base"),
     ("", "", "unknown (no reading, older than 10 minutes, the window's first 30 minutes)", "base"),
+    ("weekly window", "the hours to the 7-day window's reset and the usage it reaches then: the reading `claude-status-line` saves in `weekly.json`, forecast by `claude-usage-forecast`", f"resets within {WEEKLY_RESET_HOURS} hours, forecast at {WEEKLY_ROOM}% or less", f"a window forecast above {WINDOW_AHEAD}% keeps the base"),
+    ("", "", f"resets later, forecast above {WEEKLY_ROOM}%, or unknown (no reading, older than 10 minutes)", "no change"),
   ]
   for _, label, unit, source, high_is_bad, limits in LIMITS:
     for index, (threshold, limit) in enumerate(limits):
@@ -256,9 +288,60 @@ def measure_window_forecast():
   return float(projection)
 
 
+def saved_weekly():
+  """The weekly reading claude-status-line saved in weekly.json (as claude-usage-plan reads it): the percentage used
+  and the reset's epoch, or None when missing, older than WEEKLY_MAXIMUM_AGE or past its reset."""
+  path = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state") / "claude-status-line" / "weekly.json"
+  try:
+    saved = json.loads(path.read_text())
+    used, resets_at, saved_at = (float(saved[key]) for key in ("used_percentage", "resets_at", "saved_at"))
+  except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    return None
+  now = time.time()
+  if not all(map(math.isfinite, (used, resets_at, saved_at))) or now - saved_at > WEEKLY_MAXIMUM_AGE or resets_at <= now:
+    return None
+  return used, resets_at
+
+
+def measure_weekly_reset(saved):
+  """The weekly window's next reset as (epoch, use), or None. The use is "spend" when a forecast with room left lets
+  the 5-hour window run ahead, "strict" when it changes nothing. Today only the saved reading's reset, a "spend" one;
+  the one place to add a second source (the resets registered in Nereus's usage reef, getnereus/nereus#2751, which
+  carry their own use) without touching decide."""
+  return (saved[1], "spend") if saved else None
+
+
+def measure_weekly():
+  """The weekly window's forecast at its reset and the hours to that reset. The forecast is claude-usage-forecast's,
+  which owns the weekly forecast and the days off; an unknown part stays None."""
+  saved = saved_weekly()
+  reset = measure_weekly_reset(saved)
+  now = time.time()
+  # A "strict" reset changes nothing, as an unknown one does
+  if reset is None or reset[1] != "spend" or reset[0] <= now:
+    return {"weekly-forecast": None, "weekly-reset": None}
+  resets_at = reset[0]
+  forecast = None
+  if saved:
+    try:
+      result = subprocess.run(
+        [str(DIRECTORY / "claude-usage-forecast"), "--used", f"{saved[0]:g}", "--resets-at", str(int(resets_at)), "--now", str(int(now)), "--with-percentage"],
+        capture_output=True, text=True, timeout=10,
+      )
+      forecast = float(result.stdout.split()[0]) if result.returncode == 0 and result.stdout.split() else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+      forecast = None  # the window's first 6 hours have no forecast
+  return {"weekly-forecast": forecast, "weekly-reset": (resets_at - now) / 3600}
+
+
+WEEKLY_MAXIMUM_AGE = 600  # seconds: as claude-usage-5h takes the 5-hour reading, which the same render saves
+WEEKLY = ("weekly-forecast", "weekly-reset")  # read together, once per reading of the machine
+
 MEASURES = {
   "cores": os.cpu_count,
   "window-forecast": measure_window_forecast,
+  "weekly-forecast": None,
+  "weekly-reset": None,
   "load": measure_load,
   "memory-available": measure_memory_available,
   "cpu-pressure": lambda: measure_pressure("cpu"),
@@ -269,7 +352,8 @@ MEASURES = {
 
 
 def readings(given):
-  return {name: given[name] if name in given else measure() for name, measure in MEASURES.items()}
+  weekly = measure_weekly() if any(name not in given for name in WEEKLY) else {}
+  return {name: given[name] if name in given else weekly[name] if name in WEEKLY else measure() for name, measure in MEASURES.items()}
 
 
 def reading(text):
@@ -535,7 +619,7 @@ def main():
   parser.add_argument(
     "--reading", type=reading, action="append", default=[], metavar="<name>=<value>",
     help=f"give a reading instead of measuring it, for tests and to see what the table says (repeatable): {', '.join(MEASURES)}; "
-         "a number as measured (load is the load average, the others percentages), call=yes|no, or unknown",
+         "a number as measured (load is the load average, weekly-reset the hours to the weekly reset, the others percentages), call=yes|no, or unknown",
   )
   parser.add_argument("command", nargs=argparse.REMAINDER, metavar="<command>", help="the heavy command and its arguments")
   arguments = parser.parse_args()

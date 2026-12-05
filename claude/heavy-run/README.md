@@ -38,15 +38,16 @@ heavy-run: running in slot 2 after 1m27s
 Slots: 2 now, 1 held
   slot 1: enkidu, pid 59270, 2s, sleep 9 (/home/me/git/linux-306-heavy-run)
 Readings:
-  cores             8       base 2
-  window forecast   75.0%   50% to 100%: base stays 2  <- decides
-  load per core     0.40    under 0.5: no limit
-  memory available  56.7%   25% or more: no limit
-  cpu pressure      4.2%    under 40%: no limit
-  memory pressure   0.0%    under 10%: no limit
-  io pressure       1.9%    under 40%: no limit
-  call              no      no call: no limit
-  last grant        2s ago  under 90s ago, with a slot held: no new slot  <- decides
+  cores             8                        base 2
+  window forecast   75.0%                    50% to 100%: base stays 2  <- decides
+  weekly window     80.0%, resets in 37h30m  resets in more than 24h: the window forecast counts
+  load per core     0.40                     under 0.5: no limit
+  memory available  56.7%                    25% or more: no limit
+  cpu pressure      4.2%                     under 40%: no limit
+  memory pressure   0.0%                     under 10%: no limit
+  io pressure       1.9%                     under 40%: no limit
+  call              no                       no call: no limit
+  last grant        2s ago                   under 90s ago, with a slot held: no new slot  <- decides
 ```
 
 `<- decides` marks the readings that give the number of slots, and the last grant when it is what makes a run wait.
@@ -60,9 +61,12 @@ The number of slots is a pure function of the readings (`decide` in the script):
 | cores | the machine's CPUs | known | base: 1 per 4 cores, at least 1 |
 |  |  | unknown | base 1 |
 | window forecast | the usage Claude's 5-hour window reaches at its reset, as `claude-usage-5h` reads it | above 100% (ahead of pace) | base - 1, at least 1 |
+|  |  | above 100%, the weekly window resetting within 24 hours at 100% or less | base |
 |  |  | under 50% (room to spare) | base + 1 |
 |  |  | 50% to 100% | base |
 |  |  | unknown (no reading, older than 10 minutes, the window's first 30 minutes) | base |
+| weekly window | the hours to the 7-day window's reset and the usage it reaches then: the reading `claude-status-line` saves in `weekly.json`, forecast by `claude-usage-forecast` | resets within 24 hours, forecast at 100% or less | a window forecast above 100% keeps the base |
+|  |  | resets later, forecast above 100%, or unknown (no reading, older than 10 minutes) | no change |
 | load per core | the 1-minute load average of `/proc/loadavg` over the cores | 1.0 or more | at most 1 |
 |  |  | 0.5 or more | at most 2 |
 |  |  | under 0.5 | no limit |
@@ -88,7 +92,8 @@ The number of slots is a pure function of the readings (`decide` in the script):
 |  |  | 90 seconds ago or more, or no slot held | no limit |
 |  |  | unknown with a slot held (no time on record, or a slot held by a plain `flock`) | no new slot |
 
-- **An unknown reading never raises the number.** A machine reading that cannot be read allows one slot; an unknown window leaves the base as it is, as the rule on `claude-usage-5h` already tells sessions to go on without a fresh reading (`claude/rules/workflow.md`).
+- **An unknown reading never raises the number.** A machine reading that cannot be read allows one slot; an unknown window leaves the base as it is, as the rule on `claude-usage-5h` already tells sessions to go on without a fresh reading (`claude/rules/workflow.md`); an unknown weekly window changes nothing.
+- **The weekly budget is what has to last.** When the weekly (7-day) window resets within 24 hours and its own forecast at the reset stays at or under 100%, a 5-hour forecast above 100% no longer takes a slot: running out of the 5-hour window only pauses until its reset, while the weekly window still ends inside its budget (smsilva/linux#331, after a scene waited on an idle machine for a 5-hour forecast of 126%). Further than 24 hours from the reset, or with the weekly forecast above 100%, the 5-hour window lowers the base as before. Both limits are constants at the top of the script (`WEEKLY_RESET_HOURS`, `WEEKLY_ROOM`).
 - **The lowest level is a pause, and only memory reaches it.** A machine short of processor time slows down evenly, and one run at a time was enough on 2026-12-03, so the load, the cpu and io pressure, a call and the window never go under one slot: a session's work still moves. A machine short of memory does not slow down evenly: one more suite sends it into swap or to the kernel's OOM killer, which costs every session more than the wait. Under 10% of memory available, or with 30% of memory pressure, no new run starts until the reading recovers; the runs already started go on. A paused run says so, and `--max-wait` bounds the wait.
 - **The number is read when a run asks for a slot,** every 5 seconds while it waits (`--poll`) and when a settle time ends. A lower number never stops a run that already holds a slot.
 
@@ -98,6 +103,7 @@ The number of slots is a pure function of the readings (`decide` in the script):
 - **Pressure stall information** is the reading picked beyond CPU and memory: the kernel's own measure of the share of the last 10 seconds in which some task waited for the processor, for memory or for the disk. It is what "the machine is slow" means, it moves within seconds where the load average takes a minute, and it tells a machine waiting on the disk from one waiting on the processor, which the load average adds together.
 - **A call** is the second reading picked, since a call was what the load broke: any running audio capture stream counts, which is what Zoom or a meeting in the browser holds. A dictation holds one too while it records, at the cost of a short wait. Streams are counted, never named: a stream's name is whatever its program chose.
 - **The window forecast** is the one `claude-status-line` saves on each render to `five-hour.json` (the usage so far over the share of the window gone), read through `claude-usage-5h`, which owns what a fresh reading is. Above 100% the window would run out before its reset; under 50%, twice the pace would still fit. It is saved only while the status line shows the 5-hour segment (`claude-status-line-limits`).
+- **The weekly window** is the reading `claude-status-line` saves on each render to `weekly.json` (the usage so far and the reset, whatever segments are shown), as `claude-usage-plan` reads it, unknown when older than 10 minutes; its forecast at the reset is `claude-usage-forecast`'s, which counts the days off. The next reset is read in one function (`measure_weekly_reset`), which returns it with its use (`spend` lifts the 5-hour penalty, `strict` changes nothing; the saved reading is a `spend` one): the place for a second source, the resets registered in Nereus's usage reef (getnereus/nereus#2751).
 - **Not read:** the power source and the temperature. Neither took part in the incident, and a processor slowed down by heat already shows as load and pressure.
 
 The thresholds come from the machine on 2026-12-03 (8 cores, 32 GB). With one suite running under the agreed lock, over 3 minutes: load 21.6 to 28.9 (2.7 to 3.6 per core), cpu pressure 46% to 62%, io pressure 12% to 26%. With no run under the lock, over 20 seconds: load 3.3 to 4.0 (0.41 to 0.50 per core), cpu pressure 2% to 5%, io pressure 1% to 2%. Memory pressure stayed at 0% and the memory available between 59% and 64% in both. So one suite alone passes "1.0 per core" and "40% of cpu pressure": while it runs the next one waits, and two lighter commands may run together. They are constants at the top of the script.
@@ -136,7 +142,7 @@ Exit codes: the command's own; 75 when `--max-wait` passed with no slot and 73 w
 
 ## What it reuses
 
-The lock is `flock(2)` and the readings are the kernel's (`/proc/loadavg`, `/proc/meminfo`, `/proc/pressure`), PipeWire's `pw-dump` and `claude-usage-5h`: what `heavy-run` adds is the table and the wait. GNU parallel's `sem` and task-spooler (`tsp`) give a fixed number of slots and are not installed on this machine; `parallel --load` and `--memfree` hold a start on two of the readings, with no table to test. `systemd-run --user --scope` with `CPUWeight` changes how much of the processor a run gets, not how many run: it fits inside `heavy-run` as a later step.
+The lock is `flock(2)` and the readings are the kernel's (`/proc/loadavg`, `/proc/meminfo`, `/proc/pressure`), PipeWire's `pw-dump`, `claude-usage-5h` and `claude-usage-forecast`: what `heavy-run` adds is the table and the wait. GNU parallel's `sem` and task-spooler (`tsp`) give a fixed number of slots and are not installed on this machine; `parallel --load` and `--memfree` hold a start on two of the readings, with no table to test. `systemd-run --user --scope` with `CPUWeight` changes how much of the processor a run gets, not how many run: it fits inside `heavy-run` as a later step.
 
 ## Machine effects
 

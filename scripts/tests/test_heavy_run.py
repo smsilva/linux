@@ -26,10 +26,12 @@ SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "bin" / "heavy-run"
 README = pathlib.Path(__file__).resolve().parents[2] / "claude" / "heavy-run" / "README.md"
 GAVE_UP = 75
 
-# A machine with nothing to say: 8 cores, the window on pace, every machine reading on its quiet side.
+# A machine with nothing to say: 8 cores, the window on pace, the weekly reset far, every machine reading on its quiet side.
 CALM = {
   "cores": 8,
   "window-forecast": 75.0,
+  "weekly-forecast": 80.0,
+  "weekly-reset": 72.0,
   "load": 1.6,
   "memory-available": 60.0,
   "cpu-pressure": 5.0,
@@ -67,6 +69,48 @@ class Decision(unittest.TestCase):
     for cores, slots in ((1, 1), (2, 1), (4, 1), (7, 1), (8, 2), (12, 3), (16, 4)):
       with self.subTest(cores=cores):
         self.assertEqual(self.slots(cores=cores, load=0.0), slots)
+
+  def test_the_window_ahead_of_pace_keeps_the_base_when_the_weekly_reset_is_near_with_room_left(self):
+    self.assertEqual(self.slots(window_forecast=126.0, weekly_reset=5.0, weekly_forecast=92.0), 2)
+    self.assertEqual(self.slots(window_forecast=126.0, weekly_reset=24.0, weekly_forecast=100.0), 2, "the limits are inclusive")
+    decision = self.decide(window_forecast=126.0, weekly_reset=5.0, weekly_forecast=92.0)
+    rules = {verdict.name: (verdict.value, verdict.rule) for verdict in decision.verdicts}
+    self.assertEqual(rules["window-forecast"], ("126.0%", "above 100%, ahead of pace, the weekly window resetting soon with room: base stays 2"))
+    self.assertEqual(rules["weekly-window"], ("92.0%, resets in 5h0m", "resets within 24h at 100% or less: a window forecast above 100% keeps the base"))
+    self.assertEqual([verdict.name for verdict in decision.deciding], ["window-forecast", "weekly-window"])
+
+  def test_the_window_ahead_of_pace_takes_one_slot_when_the_weekly_reset_is_far(self):
+    self.assertEqual(self.slots(window_forecast=126.0, weekly_reset=24.1, weekly_forecast=92.0), 1)
+    decision = self.decide(window_forecast=126.0, weekly_reset=30.0, weekly_forecast=92.0)
+    self.assertEqual(decision.verdicts[2].rule, "resets in more than 24h: the window forecast counts")
+    self.assertEqual([verdict.name for verdict in decision.deciding], ["window-forecast"])
+
+  def test_the_window_ahead_of_pace_takes_one_slot_when_the_weekly_forecast_is_above_100(self):
+    self.assertEqual(self.slots(window_forecast=126.0, weekly_reset=5.0, weekly_forecast=100.1), 1)
+    self.assertEqual(self.decide(window_forecast=126.0, weekly_reset=5.0, weekly_forecast=130.0).verdicts[2].rule, "above 100% at its reset: the window forecast counts")
+
+  def test_an_unknown_weekly_reading_takes_one_slot_as_before(self):
+    for changes in ({"weekly_forecast": None}, {"weekly_reset": None}, {"weekly_forecast": None, "weekly_reset": None}):
+      with self.subTest(changes=changes):
+        decision = self.decide(**{"window_forecast": 126.0, "weekly_reset": 5.0, "weekly_forecast": 92.0, **changes})
+        self.assertEqual(decision.slots, 1)
+        self.assertEqual(decision.verdicts[2].rule, "unknown: the window forecast counts")
+
+  def test_the_weekly_window_changes_nothing_when_the_window_is_not_ahead(self):
+    for forecast, slots in ((20.0, 3), (75.0, 2), (100.0, 2), (None, 2)):
+      with self.subTest(forecast=forecast):
+        self.assertEqual(self.slots(window_forecast=forecast, weekly_reset=5.0, weekly_forecast=92.0), slots)
+
+  def test_only_a_spend_reset_gives_a_weekly_reading(self):
+    saved = (90.0, time.time() + 7 * 3600)
+    self.assertEqual(self.heavy_run.measure_weekly_reset(saved), (saved[1], "spend"), "the saved reading's reset is a spend one")
+    self.assertIsNone(self.heavy_run.measure_weekly_reset(None))
+    for use, known in (("spend", True), ("strict", False)):
+      with self.subTest(use=use):
+        with unittest.mock.patch.object(self.heavy_run, "saved_weekly", return_value=None), \
+             unittest.mock.patch.object(self.heavy_run, "measure_weekly_reset", return_value=(saved[1], use)):
+          weekly = self.heavy_run.measure_weekly()
+        self.assertEqual(weekly["weekly-reset"] is not None, known)
 
   def test_the_window_ahead_of_pace_lowers_and_room_to_spare_raises(self):
     for forecast, slots in ((140.0, 1), (100.1, 1), (100.0, 2), (75.0, 2), (50.0, 2), (49.9, 3), (10.0, 3)):
@@ -157,8 +201,8 @@ class Decision(unittest.TestCase):
     self.assertEqual(rules["memory-pressure"], ("0.0%", "under 10%: no limit"))
     self.assertEqual(rules["call"], ("yes", "a call in progress: at most 1"))
     self.assertEqual([verdict.name for verdict in decision.deciding], ["load", "cpu-pressure", "call"])
-    self.assertEqual(self.decide(memory_available=5.0).verdicts[3].rule, "under 10%: pause")
-    self.assertEqual(self.decide(io_pressure=None).verdicts[6].rule, "unknown: at most 1")
+    self.assertEqual(self.decide(memory_available=5.0).verdicts[4].rule, "under 10%: pause")
+    self.assertEqual(self.decide(io_pressure=None).verdicts[7].rule, "unknown: at most 1")
     self.assertEqual([verdict.name for verdict in self.decide().deciding], ["window-forecast"])
 
 
@@ -417,20 +461,21 @@ class Runs(unittest.TestCase):
     lines = result.stdout.splitlines()
     self.assertEqual(lines[0], "Slots: 1 now, 1 held")
     self.assertRegex(lines[1], rf"^  slot 1: tester, pid {holder.pid}, \d+s, sh -c 'touch started; sleep 5' \({self.work}\)$")
-    self.assertEqual(lines[2:11], [
+    self.assertEqual(lines[2:12], [
       "Readings:",
-      "  cores             8       base 2",
-      "  window forecast   75.0%   50% to 100%: base stays 2",
-      "  load per core     2.17    1.0 or more: at most 1  <- decides",
-      "  memory available  60.0%   25% or more: no limit",
-      "  cpu pressure      5.0%    under 40%: no limit",
-      "  memory pressure   0.0%    under 10%: no limit",
-      "  io pressure       2.0%    under 40%: no limit",
-      "  call              yes     a call in progress: at most 1  <- decides",
+      "  cores             8                       base 2",
+      "  window forecast   75.0%                   50% to 100%: base stays 2",
+      "  weekly window     80.0%, resets in 72h0m  resets in more than 24h: the window forecast counts",
+      "  load per core     2.17                    1.0 or more: at most 1  <- decides",
+      "  memory available  60.0%                   25% or more: no limit",
+      "  cpu pressure      5.0%                    under 40%: no limit",
+      "  memory pressure   0.0%                    under 10%: no limit",
+      "  io pressure       2.0%                    under 40%: no limit",
+      "  call              yes                     a call in progress: at most 1  <- decides",
     ])
     # The one slot is held, so the readings decide the wait and the last grant's row has no mark
-    self.assertRegex(lines[11], r"^  last grant        \ds ago  under 90s ago, with a slot held: no new slot$")
-    self.assertEqual(len(lines), 12)
+    self.assertRegex(lines[12], r"^  last grant        \ds ago                  under 90s ago, with a slot held: no new slot$")
+    self.assertEqual(len(lines), 13)
 
   def test_status_of_a_machine_that_never_ran_one_writes_nothing(self):
     result = self.heavy_run("--status", memory_pressure=45.0)
@@ -501,6 +546,40 @@ class Runs(unittest.TestCase):
     self.assertEqual(self.row(self.status_without("window-forecast"), "window forecast"), unknown, "older than 10 minutes, though it would raise")
     self.save_window(None)
     self.assertEqual(self.row(self.status_without("window-forecast"), "window forecast"), unknown, "the window's first 30 minutes have no forecast")
+
+  def save_weekly(self, used, hours_to_reset, age=0):
+    now = int(time.time())
+    cache = self.state / "claude-status-line" / "weekly.json"
+    cache.parent.mkdir(exist_ok=True)
+    cache.write_text(json.dumps({"used_percentage": used, "resets_at": now + int(hours_to_reset * 3600) + 30, "saved_at": now - age}))  # 30 s for the clock to move
+
+  def status_without_weekly(self, **changes):
+    readings = self.readings(**changes)  # pairs of --reading and <name>=<value>
+    arguments = [argument for pair in zip(readings[::2], readings[1::2]) if not pair[1].startswith("weekly-") for argument in pair]
+    # No days off, whatever this machine has: the forecast counts every hour of the window
+    environment = {name: value for name, value in self.environment.items() if name not in ("CLAUDE_USAGE_DAYS_OFF_FILE", "XDG_CONFIG_HOME")}
+    result = subprocess.run([SCRIPT, *arguments, "--status"], capture_output=True, text=True, env=environment)
+    self.assertEqual(result.returncode, 0)
+    return result.stdout
+
+  def test_the_weekly_window_is_the_reading_the_status_line_saved_forecast_by_claude_usage_forecast(self):
+    # 7 of the 168 hours left with 90% used: 90 x 168 / 161 = 93.9% at the reset
+    self.save_weekly(90, 7)
+    status = self.status_without_weekly(window_forecast=126.0)
+    self.assertIn("Slots: 2 now, 0 held", status)
+    self.assertEqual(self.row(status, "weekly window"), ["weekly window", "93.9%, resets in 7h0m", "resets within 24h at 100% or less: a window forecast above 100% keeps the base", "<- decides"])
+    self.save_weekly(99, 7)  # 103.3% at the reset
+    status = self.status_without_weekly(window_forecast=126.0)
+    self.assertIn("Slots: 1 now, 0 held", status)
+    self.assertEqual(self.row(status, "weekly window")[2], "above 100% at its reset: the window forecast counts")
+
+  def test_an_old_or_missing_weekly_reading_is_unknown(self):
+    unknown = ["weekly window", "unknown, reset unknown", "unknown: the window forecast counts"]
+    self.assertEqual(self.row(self.status_without_weekly(window_forecast=126.0), "weekly window"), unknown, "no reading")
+    self.save_weekly(90, 7, age=601)
+    status = self.status_without_weekly(window_forecast=126.0)
+    self.assertEqual(self.row(status, "weekly window"), unknown, "older than 10 minutes, though it would keep the base")
+    self.assertIn("Slots: 1 now, 0 held", status)
 
   def fake_pw_dump(self, script):
     bin_directory = self.work / "bin"

@@ -92,6 +92,12 @@ SECRET_NAME = re.compile(rf"(?=.*[-_/]){NAME_WORDS}(?:/{NAME_WORDS})*")
 # a name ends the token: only closing quotes, a markdown backtick or punctuation before a space or the end
 # (`google-oauth$x` is no name)
 NAME_END = re.compile(r"[\\\"'`),;}\]]*(?=\s|$)")
+# a value fetched at run time, whole: a command substitution (`$(gh auth token --user x)`) or a variable reference
+# (`${GH_TOKEN}`, `$OTHER`), with no quote, backslash or nested `$` inside that could carry or hide a literal
+RUN_TIME_VALUE = re.compile(r"\$\((?P<command>[^()\"'`$\\\n]*)\)|\$\{(?P<variable>[A-Za-z_]\w*[^{}\"'`$\\\n]*)\}"
+                            r"|\$[A-Za-z_]\w*")
+# a word that looks like a literal secret inside it (`$(echo s3cr3tv4lue123)`, `${X:-abc123def456ghi}`)
+LITERAL_WORD = re.compile(r"(?=\S*\d)(?=\S*[A-Za-z])\S{12,}")
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 # git@<host> is an SSH remote, not a person
 EMAIL_ALLOWED = re.compile(r"(?i)^git@|@(example\.(com|org|net)|anthropic\.com|users\.noreply\.github\.com)$")
@@ -538,9 +544,22 @@ def denied():
 def names_a_secret(match):
   """A value that only names a secret, never a password's, and ending its token: nothing after it can hide."""
   value = match.groupdict().get("value")
-  if not value or re.match(r"(?i)passw", match.group(0)):
+  if not value:
+    return False
+  if fetched_at_run_time(value.strip()) and NAME_END.match(match.string, match.end()):
+    return True
+  if re.match(r"(?i)passw", match.group(0)):
     return False
   return bool(SECRET_NAME.fullmatch(value) and NAME_END.match(match.string, match.end()))
+
+
+def fetched_at_run_time(value):
+  """A value that is, whole, a command substitution or a variable reference (`GH_TOKEN="$(gh auth token --user x)"`,
+  the line claude/rules/github.md asks for), with no word inside it that looks like a literal secret: it names where the
+  secret comes from, not the secret (smsilva/linux#332)."""
+  whole = RUN_TIME_VALUE.fullmatch(value)
+  inside = whole and (whole.group("command") or whole.group("variable") or "")
+  return bool(whole) and not LITERAL_WORD.search(inside)
 
 
 def ends_inside_a_quote(lines):

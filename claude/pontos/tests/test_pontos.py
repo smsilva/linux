@@ -219,6 +219,25 @@ class Pontos(unittest.TestCase):
   def test_a_quoted_value_with_spaces_that_names_a_secret_is_still_a_secret(self):
     self.assertTrue(self.pontos.check('secret = "see the vault entry"'))
 
+  def test_a_value_fetched_at_run_time_is_no_secret(self):
+    # the line claude/rules/github.md asks for (smsilva/linux#332), and its kin
+    for text in ('GH_TOKEN="$(gh auth token --user smsilva)" gh pr create --repo smsilva/linux',
+                 "GH_TOKEN='$(gh auth token --user smsilva)' gh issue list",
+                 'export API_KEY="$(pass show work/api key)"', 'password = "$(read -s secret value)"; next',
+                 'token="${GH_TOKEN:-none set}" gh api user', '`TOKEN="$(gh auth token)"`, then'):
+      self.assertEqual(self.pontos.check(text), [], text)
+      self.assertEqual(self.pontos.redact(text), (text, 0), text)
+
+  def test_a_literal_value_next_to_a_run_time_one_is_still_a_secret(self):
+    literal = "gh" + "p_" + "abcdefghijklmnopqrstuvwxyz0123"  # built from parts, so this file's diff blocks no log
+    for text in (f"GH_TOKEN={literal} gh pr create", f'GH_TOKEN="{literal}" gh pr create',
+                 f'TOKEN="{self.QUOTED_VALUE}"', 'token="abcdefghijkl" next',
+                 # a literal inside the substitution, or text joined to it
+                 'TOKEN="$(echo s3cr3t' + 'v4lue123 now)"', 'token="${X:-abc123' + 'def456ghi more}"',
+                 'TOKEN="$(gh auth token) and more words"', 'TOKEN="$(gh auth token)"abc123def456ghi'):
+      self.assertTrue(self.pontos.check(text), text)
+      self.assertNotEqual(self.pontos.redact(text)[1], 0, text)
+
   def test_what_is_no_quoted_value_with_spaces_stays_as_it_was(self):
     for text in ('password = ""', 'token = " "', 'password = "[REDACTED]"', 'token = "short"',
                  # the closing quote ends the value: the next string is not part of it
@@ -430,7 +449,8 @@ class Pontos(unittest.TestCase):
     # the value ends on its line (its own quote closed, then a space, a delimiter or the line's end); what stays open is
     # a wrapper around it (a Python ''' or """ string, an outer shell quote, a backslash continuation), and it closes
     # further down the turn, so nothing of the value is on the next lines
-    for text in ('''rep(\'\'\'echo "Admission refuses" password="$(kubectl get secret alpha | base64 --decode)"\n\'\'\', \'\'\'other\'\'\')''',
+    # (a value fetched at run time, whole, is no secret: a literal word before it keeps this one a secret)
+    for text in ('''rep(\'\'\'echo "Admission refuses" password="fake $(kubectl get secret alpha | base64 --decode)"\n\'\'\', \'\'\'other\'\'\')''',
                  '''run("""token = "fake alpha bravo charlie" \nend""")''',
                  '''curl --fail --user "probes:${password}" \\\n  --header "Accept: x" \\\n  "http://example.com/v2/"''',
                  # a shell line inside a Python string, the way a test script holds it

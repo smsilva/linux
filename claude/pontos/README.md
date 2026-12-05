@@ -39,7 +39,7 @@ Errors make it exit 1. For review, not errors: project `other`, no topics, confi
 
 Only repositories of `smsilva`, `getnereus` and `wasp-foundry` are saved; another one only when listed in `claude/pontos/allow-list` (public: only names that may be public) or `~/.config/pontos/allow-list` (local). Client and employer work never reaches the Drive.
 
-Before any upload, the check refuses secrets (tokens, keys, kubeconfig and cloud credentials, the live value of any secret in the environment), personal data (CPF, phone numbers, street addresses, e-mails other than `example.com` and the repository's own `git config user.email`) and the names in `~/.config/pontos/deny-list`.
+Before any upload, the check refuses secrets (tokens, keys, kubeconfig and cloud credentials, the live value of any secret in the environment), personal data (CPF, phone numbers, street addresses, e-mails other than `example.com` and the repository's own `git config user.email`) and the names in `~/.config/pontos/deny-list`. A value that is, whole, a command substitution or a variable reference (`GH_TOKEN="$(gh auth token --user smsilva)"`, the line `claude/rules/github.md` asks for, or `"${GH_TOKEN}"`) is no secret, unless a word inside it looks like a literal one (12 or more characters mixing letters and digits) or text is joined to it.
 
 ## Blocked logs
 

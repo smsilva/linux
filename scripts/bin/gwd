@@ -6,7 +6,8 @@ show_usage() {
   cat <<EOF
 
   Remove a worktree of the current repository, and its branch, once its commits are on the trunk,
-  or once its pull request was closed without merging (--closed)
+  or once its pull request was closed without merging (--closed), or a worktree with no branch whose
+  commits the owner lets go (--detached)
 
   A commit is on the trunk under its own SHA, or under another one with the same change (a cherry-pick,
   a rebase merge): git cherry finds its patch there ("-"), or applying it to the trunk changes nothing
@@ -19,6 +20,8 @@ show_usage() {
       -k,  --keep-branch  Keep the worktree's branch (default: false)
       -c,  --closed       Remove even with commits not on the trunk when the branch's pull request was closed
                           without merging (a closed one on GitHub, none open; asks gh) (default: false)
+      -d,  --detached     Remove a detached worktree (no branch, git worktree add --detach) even with commits
+                          not on the trunk: they are dropped, each one named under "Dropped:" (default: false)
       -f,  --force        Remove even when a tmux pane runs a program inside the worktree (default: false)
       -ae, --after-exit   When a program runs inside the worktree, remove it once that program exits:
                           the removal waits, recorded, for the SessionEnd hook (default: false)
@@ -43,6 +46,9 @@ show_usage() {
       # a pull request closed as superseded: its commits never reach the trunk
       ${this_script_name} --closed fix/superseded
 
+      # a detached worktree a test left behind, at a commit that never reached the trunk
+      ${this_script_name} --detached repo-test-b
+
       # a session removes its own worktree after its PR merged, once it exits
       ${this_script_name} --after-exit
 EOF
@@ -65,6 +71,10 @@ while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
 
     -c | --closed )
       closed=true
+      ;;
+
+    -d | --detached )
+      detached=true
       ;;
 
     -ae | --after-exit )
@@ -106,6 +116,7 @@ dry_run="${dry_run:-false}"
 keep_branch="${keep_branch:-false}"
 force="${force:-false}"
 closed="${closed:-false}"
+detached="${detached:-false}"
 after_exit="${after_exit:-false}"
 hook="${hook:-false}"
 
@@ -364,11 +375,36 @@ if [[ -n "${missing}" && "${closed}" == "true" && "${branch}" != "(detached)" ]]
   fi
 fi
 
+# A detached worktree has no branch, so no pull request to ask about: with --detached its commits not on the trunk
+# are let go on the owner's word, and named under "Dropped:" so none is lost silently
+dropped=""
+
+if [[ -n "${missing}" && "${detached}" == "true" && "${branch}" == "(detached)" ]]; then
+  commits="not on ${trunk}, dropped (--detached)"
+  dropped="${missing}"
+  missing=""
+fi
+
+# The commits a detached worktree takes with it: no branch keeps them, only their SHAs find them again
+show_dropped() {
+  [[ -z "${dropped}" ]] && return 0
+  echo "Dropped:  commits not on ${trunk}, on no branch once the worktree is gone:"
+  while read -r entry; do
+    echo "            ${entry}"
+  done <<< "${dropped}"
+}
+
 if [[ -n "${missing}" ]]; then
   echo "Commits of ${worktree_path} (${branch}) not on ${trunk}:"
   echo "${missing}"
   show_matched
-  [[ "${closed}" == "false" ]] && echo "Its pull request closed without merging? Pass --closed"
+  if [[ "${branch}" == "(detached)" ]]; then
+    echo "A detached worktree (no branch) whose commits can go? Pass --detached"
+  elif [[ "${detached}" == "true" ]]; then
+    echo "--detached is for a worktree with no branch: this one is on ${branch}"
+  elif [[ "${closed}" == "false" ]]; then
+    echo "Its pull request closed without merging? Pass --closed"
+  fi
   exit 1
 fi
 
@@ -391,6 +427,7 @@ if [[ "${#busy_panes[@]}" -gt 0 && "${force}" == "false" && "${after_exit}" == "
   echo "Branch:   ${branch}"
   echo "Commits:  ${commits}"
   show_matched
+  show_dropped
   echo "Panes:    run a program inside:"
   printf '            %s\n' "${busy_panes[@]}"
   if [[ "${dry_run}" == "true" ]]; then
@@ -416,6 +453,7 @@ echo "Worktree: ${worktree_path}"
 echo "Branch:   ${branch}"
 echo "Commits:  ${commits}"
 show_matched
+show_dropped
 
 if [[ "${#idle_panes[@]}" -gt 0 ]]; then
   echo "Panes:    ${idle_panes[*]} move to ${main_clone}"

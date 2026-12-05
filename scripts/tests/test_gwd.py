@@ -194,6 +194,80 @@ class Gwd(unittest.TestCase):
     self.assertIn("Pass --closed", result.stdout)
     self.assertTrue(self.worktree.exists())
 
+  def a_detached_worktree(self, off_the_trunk=False):
+    """A worktree with no branch (git worktree add --detach), as a test leaves one; its HEAD commit when off the trunk."""
+    detached = self.clone.parent / "repo-detached"
+    git("worktree", "add", "--quiet", "--detach", str(detached), "origin/main", cwd=self.clone)
+    if not off_the_trunk:
+      return detached, None
+    git("commit", "--quiet", "--allow-empty", "--message", "test(repo): an older version", cwd=detached)
+    return detached, git("rev-parse", "HEAD", cwd=detached).strip()
+
+  def test_a_detached_worktree_on_the_trunk_is_removed_with_no_flag(self):
+    detached, _ = self.a_detached_worktree()
+    result = self.gwd("repo-detached")
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    self.assertFalse(detached.exists())
+    self.assertTrue(self.branch_exists())
+
+  def test_a_detached_worktree_with_a_commit_off_the_trunk_is_kept_and_the_option_named(self):
+    detached, commit = self.a_detached_worktree(off_the_trunk=True)
+    result = self.gwd("repo-detached")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn(commit, result.stdout)
+    self.assertIn("Pass --detached", result.stdout)
+    self.assertNotIn("--closed", result.stdout)
+    self.assertTrue(detached.exists())
+
+  def test_closed_does_not_remove_a_detached_worktree_with_a_commit_off_the_trunk(self):
+    detached, _ = self.a_detached_worktree(off_the_trunk=True)
+    self.pull_requests.write_text("#7 CLOSED\n")
+    result = self.gwd("--closed", "repo-detached")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("Pass --detached", result.stdout)
+    self.assertTrue(detached.exists())
+
+  def test_detached_removes_a_detached_worktree_and_names_the_commits_it_drops(self):
+    detached, commit = self.a_detached_worktree(off_the_trunk=True)
+    result = self.gwd("--detached", str(detached))
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    self.assertIn("Dropped:", result.stdout)
+    self.assertIn(f"+ {commit} test(repo): an older version", result.stdout)
+    self.assertFalse(detached.exists())
+    self.assertNotIn(str(detached), git("worktree", "list", cwd=self.clone))
+
+  def test_detached_dry_run_names_the_commits_and_removes_nothing(self):
+    detached, commit = self.a_detached_worktree(off_the_trunk=True)
+    result = self.gwd("--detached", "--dry-run", "repo-detached")
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    self.assertIn(commit, result.stdout)
+    self.assertIn("Dry run: nothing removed", result.stdout)
+    self.assertTrue(detached.exists())
+
+  def test_detached_still_refuses_while_a_program_runs_inside(self):
+    detached, _ = self.a_detached_worktree(off_the_trunk=True)
+    self.panes.write_text(f"%1\t{os.getpid()}\t{detached}\n")
+    result = self.gwd("--detached", "repo-detached")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("tmux panes run a program inside", result.stdout)
+    self.assertTrue(detached.exists())
+
+  def test_detached_still_refuses_uncommitted_changes(self):
+    detached, _ = self.a_detached_worktree(off_the_trunk=True)
+    (detached / "file").write_text("work")
+    result = self.gwd("--detached", "repo-detached")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("Uncommitted changes", result.stdout)
+    self.assertTrue(detached.exists())
+
+  def test_detached_does_not_let_go_the_commits_of_a_worktree_with_a_branch(self):
+    self.work_not_on_the_trunk()
+    result = self.gwd("--detached", "feat/topic")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("--detached is for a worktree with no branch", result.stdout)
+    self.assertTrue(self.worktree.exists())
+    self.assertTrue(self.branch_exists())
+
   def commit_lines(self, folder, lines, message):
     """Write the lines to a shared file and commit them, in the clone (the trunk) or the worktree (the branch)."""
     (folder / "notes.txt").write_text("".join(f"{line}\n" for line in lines))

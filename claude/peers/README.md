@@ -40,7 +40,7 @@ One line first, the kind in brackets, then the details on the next lines if any.
 | Kind | Says | Example |
 | --- | --- | --- |
 | `[claim]` | the issue, the worktree, the paths it will touch, the shared resources it will use | `[claim] #621 (the room's protocol) in ../nereus-621-room-protocol, paths docs/agent/, .claude/skills/room/` |
-| `[ask]` | a shared resource it is about to take, and for how long | `[ask] deploy to k3d-nereus now? about 10 minutes` |
+| `[ask]` | a shared resource it is about to take, and for how long | `[ask] stop k3d-nereus for memory? about 20 minutes` |
 | `[ok]` | no objection | `[ok] go ahead, no scene here` |
 | `[wait]` | an objection, why, and until when | `[wait] my scene runs until about 14:20, I send [release] when it ends` |
 | `[note]` | something the other needs to know | `[note] controllers/triton/door.py renamed Board.heard to Board.beat, rebase before you touch it` |

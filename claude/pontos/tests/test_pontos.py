@@ -223,8 +223,10 @@ class Pontos(unittest.TestCase):
     # the line claude/rules/github.md asks for (smsilva/linux#332), and its kin
     for text in ('GH_TOKEN="$(gh auth token --user smsilva)" gh pr create --repo smsilva/linux',
                  "GH_TOKEN='$(gh auth token --user smsilva)' gh issue list",
-                 'export API_KEY="$(pass show work/api key)"', 'password = "$(read -s secret value)"; next',
-                 'token="${GH_TOKEN:-none set}" gh api user', '`TOKEN="$(gh auth token)"`, then'):
+                 'export API_KEY="$(pass show work/api-key)"', '`TOKEN="$(gh auth token)"`, then',
+                 'token="$(vault kv get -field=token secret/ci)"; next',
+                 'secret="$(kubectl get secret ci -o name | base64 --decode)" end',
+                 'API_KEY="$(security find-generic-password -s ci -w)"'):
       self.assertEqual(self.pontos.check(text), [], text)
       self.assertEqual(self.pontos.redact(text), (text, 0), text)
 
@@ -233,8 +235,13 @@ class Pontos(unittest.TestCase):
     for text in (f"GH_TOKEN={literal} gh pr create", f'GH_TOKEN="{literal}" gh pr create',
                  f'TOKEN="{self.QUOTED_VALUE}"', 'token="abcdefghijkl" next',
                  # a literal inside the substitution, or text joined to it
-                 'TOKEN="$(echo s3cr3t' + 'v4lue123 now)"', 'token="${X:-abc123' + 'def456ghi more}"',
-                 'TOKEN="$(gh auth token) and more words"', 'TOKEN="$(gh auth token)"abc123def456ghi'):
+                 f'TOKEN="$(echo {literal})"', 'TOKEN="$(echo fake alpha bravo)"', 'TOKEN="$(echo s3cr3t' + 'v4lue123 now)"',
+                 'TOKEN="$(pass show s3cr3t' + 'v4lue123)"', 'TOKEN="$(gh auth token) and more words"',
+                 'TOKEN="$(gh auth token)"abc123def456ghi', 'TOKEN="$(gh auth token; echo fake alpha)"',
+                 # an expansion's default may be a literal: only a plain reference passes
+                 f'TOKEN="${{X:-{literal}}}"', 'token="${X:-fake alpha bravo}"', 'token="${X:=fake alpha bravo}"',
+                 # a password's value is never exempted, fetched or not (as before smsilva/linux#332)
+                 'password = "$(read -s secret value)"; next', 'PASSWORD="$(gh auth token --user smsilva)" next'):
       self.assertTrue(self.pontos.check(text), text)
       self.assertNotEqual(self.pontos.redact(text)[1], 0, text)
 
@@ -449,8 +456,7 @@ class Pontos(unittest.TestCase):
     # the value ends on its line (its own quote closed, then a space, a delimiter or the line's end); what stays open is
     # a wrapper around it (a Python ''' or """ string, an outer shell quote, a backslash continuation), and it closes
     # further down the turn, so nothing of the value is on the next lines
-    # (a value fetched at run time, whole, is no secret: a literal word before it keeps this one a secret)
-    for text in ('''rep(\'\'\'echo "Admission refuses" password="fake $(kubectl get secret alpha | base64 --decode)"\n\'\'\', \'\'\'other\'\'\')''',
+    for text in ('''rep(\'\'\'echo "Admission refuses" password="$(kubectl get secret alpha | base64 --decode)"\n\'\'\', \'\'\'other\'\'\')''',
                  '''run("""token = "fake alpha bravo charlie" \nend""")''',
                  '''curl --fail --user "probes:${password}" \\\n  --header "Accept: x" \\\n  "http://example.com/v2/"''',
                  # a shell line inside a Python string, the way a test script holds it

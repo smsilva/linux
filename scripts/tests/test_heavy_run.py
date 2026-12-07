@@ -36,6 +36,8 @@ CALM = {
   "memory-available": 60.0,
   "cpu-pressure": 5.0,
   "memory-pressure": 0.0,
+  "memory-full-pressure": 0.0,
+  "memory-pressure-60": 0.0,
   "io-pressure": 2.0,
   "call": False,
 }
@@ -137,6 +139,10 @@ class Decision(unittest.TestCase):
       ({"memory_pressure": 10.0}, 1),
       ({"memory_pressure": 29.9}, 1),
       ({"memory_pressure": 30.0}, 0),   # pause
+      ({"memory_full_pressure": 4.9}, 2),
+      ({"memory_full_pressure": 5.0}, 0),  # pause: every task waited on memory for 5% of the last 10 seconds
+      ({"memory_pressure_60": 9.9}, 2),
+      ({"memory_pressure_60": 10.0}, 1),
       ({"io_pressure": 39.9}, 2),
       ({"io_pressure": 40.0}, 1),
       ({"call": True}, 1),
@@ -159,6 +165,8 @@ class Decision(unittest.TestCase):
       "memory_available": (90.0, 40.0, 25.0, 20.0, 10.0, 9.0, 0.0),
       "cpu_pressure": (0.0, 20.0, 39.0, 40.0, 70.0, 100.0),
       "memory_pressure": (0.0, 5.0, 10.0, 20.0, 30.0, 80.0),
+      "memory_full_pressure": (0.0, 2.0, 4.9, 5.0, 50.0),
+      "memory_pressure_60": (0.0, 5.0, 9.9, 10.0, 60.0),
       "io_pressure": (0.0, 20.0, 39.0, 40.0, 90.0),
       "call": (False, True),
     }
@@ -174,6 +182,8 @@ class Decision(unittest.TestCase):
     self.assertEqual(self.slots(**worst), 1)
     self.assertEqual(self.slots(memory_available=0.0), 0)
     self.assertEqual(self.slots(memory_pressure=100.0), 0)
+    self.assertEqual(self.slots(memory_full_pressure=100.0), 0)
+    self.assertEqual(self.slots(memory_pressure_60=100.0), 1, "the minute's average only lowers to one")
 
   def test_an_unknown_reading_never_raises(self):
     for name in CALM:
@@ -202,7 +212,9 @@ class Decision(unittest.TestCase):
     self.assertEqual(rules["call"], ("yes", "a call in progress: at most 1"))
     self.assertEqual([verdict.name for verdict in decision.deciding], ["load", "cpu-pressure", "call"])
     self.assertEqual(self.decide(memory_available=5.0).verdicts[4].rule, "under 10%: pause")
-    self.assertEqual(self.decide(io_pressure=None).verdicts[7].rule, "unknown: at most 1")
+    self.assertEqual(rules["memory-full-pressure"], ("0.0%", "under 5%: no limit"))
+    self.assertEqual(rules["memory-pressure-60"], ("0.0%", "under 10%: no limit"))
+    self.assertEqual(self.decide(io_pressure=None).verdicts[9].rule, "unknown: at most 1")
     self.assertEqual([verdict.name for verdict in self.decide().deciding], ["window-forecast"])
 
 
@@ -461,21 +473,23 @@ class Runs(unittest.TestCase):
     lines = result.stdout.splitlines()
     self.assertEqual(lines[0], "Slots: 1 now, 1 held")
     self.assertRegex(lines[1], rf"^  slot 1: tester, pid {holder.pid}, \d+s, sh -c 'touch started; sleep 5' \({self.work}\)$")
-    self.assertEqual(lines[2:12], [
+    self.assertEqual(lines[2:14], [
       "Readings:",
-      "  cores             8                       base 2",
-      "  window forecast   75.0%                   50% to 100%: base stays 2",
-      "  weekly window     80.0%, resets in 72h0m  resets in more than 24h: the window forecast counts",
-      "  load per core     2.17                    1.0 or more: at most 1  <- decides",
-      "  memory available  60.0%                   25% or more: no limit",
-      "  cpu pressure      5.0%                    under 40%: no limit",
-      "  memory pressure   0.0%                    under 10%: no limit",
-      "  io pressure       2.0%                    under 40%: no limit",
-      "  call              yes                     a call in progress: at most 1  <- decides",
+      "  cores                 8                       base 2",
+      "  window forecast       75.0%                   50% to 100%: base stays 2",
+      "  weekly window         80.0%, resets in 72h0m  resets in more than 24h: the window forecast counts",
+      "  load per core         2.17                    1.0 or more: at most 1  <- decides",
+      "  memory available      60.0%                   25% or more: no limit",
+      "  cpu pressure          5.0%                    under 40%: no limit",
+      "  memory pressure       0.0%                    under 10%: no limit",
+      "  memory full pressure  0.0%                    under 5%: no limit",
+      "  memory pressure 60s   0.0%                    under 10%: no limit",
+      "  io pressure           2.0%                    under 40%: no limit",
+      "  call                  yes                     a call in progress: at most 1  <- decides",
     ])
     # The one slot is held, so the readings decide the wait and the last grant's row has no mark
-    self.assertRegex(lines[12], r"^  last grant        \ds ago                  under 90s ago, with a slot held: no new slot$")
-    self.assertEqual(len(lines), 13)
+    self.assertRegex(lines[14], r"^  last grant            \ds ago                  under 90s ago, with a slot held: no new slot$")
+    self.assertEqual(len(lines), 15)
 
   def test_status_of_a_machine_that_never_ran_one_writes_nothing(self):
     result = self.heavy_run("--status", memory_pressure=45.0)

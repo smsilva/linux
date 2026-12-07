@@ -353,8 +353,9 @@ class Reservations(unittest.TestCase):
       2: {"pid": 2, "class": "suite", "reserve": 2.0, "since": now - 601},  # past the 10 minutes: its use shows in MemAvailable
       3: None,  # a lock taken outside heavy-run: counted as a suite
       4: {"pid": 4, "since": now - 30},  # an older heavy-run's record, with no class: counted as a suite
+      5: {"pid": 5, "command": "make scene-tenancy", "since": now - 30},  # with no class but its command: a scene
     }
-    self.assertEqual(self.heavy_run.reserved(held, now), 8.0)
+    self.assertEqual(self.heavy_run.reserved(held, now), 12.0)
     self.assertEqual(self.heavy_run.reserved({}, now), 0.0)
 
 

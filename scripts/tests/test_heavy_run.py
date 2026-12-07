@@ -371,7 +371,7 @@ class Signals(unittest.TestCase):
       def wait(self):
         return 0
 
-    def popen(command, env=None):
+    def popen(command, **options):
       os.kill(os.getpid(), signal.SIGTERM)  # after the command was asked for, before run has its child
       return Child()
 
@@ -604,6 +604,62 @@ class Runs(unittest.TestCase):
     stdout, _ = holder.communicate(timeout=10)
     self.assertEqual((holder.returncode, stdout), (3, "stopped\n"))
 
+  def grandchild(self, process):
+    """The pid of the sleep the command left in the background, once it is written."""
+    self.started(process, "grandchild")
+    for _ in range(100):
+      text = (self.work / "grandchild").read_text().strip()
+      if text:
+        return int(text)
+      time.sleep(0.05)
+    self.fail("the command did not write its grandchild's pid")
+
+  def gone(self, pid, seconds=5):
+    """Whether the process ends (or is only a zombie) within the seconds given."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+      try:
+        state = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+      except (OSError, IndexError):
+        return True
+      if state == "Z":
+        return True
+      time.sleep(0.05)
+    os.kill(pid, signal.SIGKILL)  # not left behind by the test
+    return False
+
+  def test_the_command_runs_in_a_process_group_of_its_own(self):
+    holder = self.holder("sleep 30 & echo $! > grandchild; wait")
+    grandchild = self.grandchild(holder)
+    self.assertNotEqual(os.getpgid(grandchild), os.getpgid(holder.pid))
+    self.assertEqual(os.getsid(grandchild), os.getpgid(grandchild), "the group leads a session of its own")
+
+  def test_a_sigkill_of_heavy_run_leaves_no_grandchild_alive(self):
+    holder = self.holder("sleep 300 & echo $! > grandchild; wait")
+    grandchild = self.grandchild(holder)
+    os.kill(holder.pid, signal.SIGKILL)  # heavy-run alone: no handler, no chance to pass anything on
+    holder.communicate(timeout=10)
+    self.assertTrue(self.gone(grandchild), "the grandchild outlived heavy-run's SIGKILL")
+
+  def test_a_sigterm_of_heavy_run_reaches_the_whole_group(self):
+    # The command's shell waits and does not pass the signal on: only a signal to the group reaches its sleep
+    holder = self.holder("sleep 300 & echo $! > grandchild; wait")
+    grandchild = self.grandchild(holder)
+    os.kill(holder.pid, signal.SIGTERM)
+    holder.communicate(timeout=10)
+    self.assertEqual(holder.returncode, 128 + signal.SIGTERM)
+    self.assertTrue(self.gone(grandchild), "the grandchild outlived heavy-run's SIGTERM")
+
+  def test_the_group_s_leader_ends_its_group_when_heavy_run_dies(self):
+    # The negative control of pdeathsig's reach: a command that ignores SIGTERM still ends, by the SIGKILL after the grace
+    heavy_run = load()
+    self.assertEqual(heavy_run.LEAD_GRACE, 30)
+    holder = self.holder("trap '' TERM; sleep 300 & echo $! > grandchild; wait", environment={"HEAVY_RUN_LEAD_GRACE": "1"})
+    grandchild = self.grandchild(holder)
+    os.kill(holder.pid, signal.SIGKILL)
+    holder.communicate(timeout=10)
+    self.assertTrue(self.gone(grandchild, seconds=8), "a command that ignores SIGTERM outlived the grace")
+
   def test_inside_a_heavy_run_another_one_runs_at_once(self):
     # One slot, held by the outer run: without the mark the inner one would wait for its own parent
     result = self.heavy_run("--", str(SCRIPT), *self.readings(cores=4), "--max-wait", "0", "--", "echo", "inner", cores=4)
@@ -731,7 +787,7 @@ class Runs(unittest.TestCase):
     names = "nereus-scn-2855-0c5d8d\nnereus\nnereus-scn-2871-e3d6a3\nnereus-scn-2871-e3d6a3"
     environment = self.fake_tool("docker", f"printf '{names}\\n'")
     self.assertEqual(self.row(self.status_without("clusters", environment), "clusters")[:2], ["clusters", "2"])
-    for script in ("exit 1", "sleep 30"):
+    for script in ("exit 1", "exec sleep 30"):  # exec: the timeout ends the sleep itself
       with self.subTest(script=script):
         status = self.status_without("clusters", self.fake_tool("docker", script))
         self.assertEqual(self.row(status, "clusters")[:2], ["clusters", "unknown"])

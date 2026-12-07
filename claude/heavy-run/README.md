@@ -36,21 +36,25 @@ heavy-run: running in slot 2 after 1m27s
 
 ```text
 Slots: 2 now, 1 held
-  slot 1: enkidu, pid 59270, 2s, sleep 9 (/home/me/git/linux-306-heavy-run)
+  slot 1: enkidu, pid 59270, 2s, make scene-tenancy (/home/me/git/nereus-344-scene), scene: 4.0 GiB reserved for 9m58s more
 Readings:
-  cores             8                        base 2
-  window forecast   75.0%                    50% to 100%: base stays 2  <- decides
-  weekly window     80.0%, resets in 37h30m  resets in more than 24h: the window forecast counts
-  load per core     0.40                     under 0.6: no limit
-  memory available  56.7%                    25% or more: no limit
-  cpu pressure      4.2%                     under 40%: no limit
-  memory pressure   0.0%                     under 10%: no limit
-  io pressure       1.9%                     under 40%: no limit
-  call              no                       no call: no limit
-  last grant        2s ago                   under 90s ago, with a slot held: no new slot  <- decides
+  cores                 8                        base 2
+  window forecast       75.0%                    50% to 100%: base stays 2  <- decides
+  weekly window         80.0%, resets in 37h30m  resets in more than 24h: the window forecast counts
+  load per core         0.40                     under 0.6: no limit
+  memory available      56.7%                    25% or more: no limit
+  cpu pressure          4.2%                     under 40%: no limit
+  memory pressure       0.0%                     under 10%: no limit
+  memory full pressure  0.0%                     under 5%: no limit
+  memory pressure 60s   0.0%                     under 10%: no limit
+  io pressure           1.9%                     under 40%: no limit
+  call                  no                       no call: no limit
+  clusters              1                        not a scene: no limit
+  memory reserved       4.0 GiB                  18.1 GiB available - 4.0 reserved - 0.5 for a small command = 13.6 GiB, the floor of 6.4 or more: no limit
+  last grant            2s ago                   under 90s ago, with a slot held: no new slot  <- decides
 ```
 
-`<- decides` marks the readings that give the number of slots, and the last grant when it is what makes a run wait.
+`<- decides` marks the readings that give the number of slots, and the last grant or the memory reserved when it is what makes a run wait. `heavy-run --status -- <command>` reads the clusters and the memory reserved for that command's class.
 
 ## The table
 
@@ -155,8 +159,10 @@ heavy-run: waiting: 1 of 2 slots held by pid 4242 (make scene-tenancy, 1m3s); no
 
 A slot is an exclusive `flock` on `${XDG_STATE_HOME:-~/.local/state}/heavy-run/slot-<n>.lock`, the kernel's lock that `flock(1)` takes: the kernel drops it when the holder dies, so a killed run never leaves a slot taken. `gate.lock`, next to them, lets one process at a time count the held slots and take one, so two runs never take the last slot together, and `last-grant` keeps the time a slot was last granted.
 
-- **The holder** writes its process id, its session's name (`AGENT_NAME`), its command and its folder in its slot file, which is what `--status` and a waiting run show.
-- **The command** runs as a child that does not inherit the lock, so a process it leaves behind never keeps the slot; `SIGINT`, `SIGTERM` and `SIGHUP` are passed on to it, one that arrives while it starts included.
+- **The holder** writes its process id, its session's name (`AGENT_NAME`), its command, its folder, its class and its reservation in its slot file, which is what `--status` and a waiting run show.
+- **The command** runs under a leader, a child that does not inherit the lock, so a process it leaves behind never keeps the slot; `SIGINT`, `SIGTERM` and `SIGHUP` are passed on to it, one that arrives while it starts included.
+- **The command dies with heavy-run** (smsilva/linux#344). The leader (`heavy-run --lead`, the same script) starts a session and a process group of its own, and the command runs in it; a signal heavy-run passes on goes to the whole group, background processes included (a scene's `checks record` and its `test/scene-*`). The kernel sends the leader `SIGTERM` when heavy-run dies (`PR_SET_PDEATHSIG`, Linux), `SIGKILL` included, which no handler sees; the leader then sends the group `SIGTERM` and, 30 seconds later (`LEAD_GRACE`, time for a scene's trap to delete its cluster), `SIGKILL`. The leader is there because the kernel's signal reaches only the direct child: a `make` would die alone and leave its children running. On 2026-12-07 a killed heavy-run left a `make scene-presentations` running with its cluster in no slot.
+- **Not on Ctrl-C's terminal group:** the command is in a session of its own, so a Ctrl-C reaches heavy-run, which passes it on to the group.
 - **Inside a heavy run,** another `heavy-run` runs at once (`HEAVY_RUN_SLOT` is set for the command): a Makefile that calls it does not wait for its own parent.
 - **A lock taken with `flock`:** a slot file may be a symbolic link to an older lock file. A plain `flock <that file> <command>` then holds that slot, and a run in that slot holds the old lock, so sessions move from the old lock to `heavy-run` one at a time: `ln --symbolic <old lock> ~/.local/state/heavy-run/slot-1.lock`, removed once no session uses the old lock. While a plain `flock` holds that slot, `heavy-run` grants no other one (the settle time).
 - **What it does not do:** keep a queue (the waiting run that reads first takes a freed slot).

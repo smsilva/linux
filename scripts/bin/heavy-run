@@ -29,6 +29,7 @@ Examples:
 import argparse
 import collections
 import contextlib
+import ctypes
 import fcntl
 import json
 import math
@@ -48,6 +49,10 @@ LAST_GRANT = STATE / "last-grant"  # the time a slot was last granted, in epoch 
 INSIDE = "HEAVY_RUN_SLOT"  # set for the command: a heavy-run started inside it is covered by its slot
 GAVE_UP = 75               # EX_TEMPFAIL
 NO_STATE = 73              # EX_CANTCREAT
+PR_SET_PDEATHSIG = 1       # prctl(2): the signal a process gets when its parent dies
+# When heavy-run dies, the command's group gets SIGTERM and, this many seconds later, SIGKILL: time for a scene's own
+# trap to delete its cluster. HEAVY_RUN_LEAD_GRACE changes it, for tests.
+LEAD_GRACE = 30
 
 # --- The table: `heavy-run --table` prints it from these, and a test compares that with the doc ---
 
@@ -762,10 +767,29 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
     time.sleep(pause if max_wait is None else max(0.0, min(pause, max_wait - waited)))
 
 
+def die_with(parent):
+  """What the child runs before its exec: the kernel sends it SIGTERM when heavy-run dies, SIGKILL included (Linux's
+  PR_SET_PDEATHSIG; elsewhere nothing). A heavy-run already gone by then ends the child before it starts anything."""
+  try:
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+  except (OSError, AttributeError):
+    prctl = None
+
+  def before_exec():
+    if prctl:
+      prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+    if os.getppid() != parent:
+      os.kill(os.getpid(), signal.SIGKILL)
+  return before_exec
+
+
 def run(command, environment=None):
-  """Runs the command as a child, which does not inherit the lock: a process it leaves behind never keeps the slot.
-  SIGINT, SIGTERM and SIGHUP are passed on to it, one that arrives while it starts included: handled only once the
-  child is there, such a signal would end heavy-run and leave the command running with no slot."""
+  """Runs the command under a leader (lead, this same script), which does not inherit the lock: a process the command
+  leaves behind never keeps the slot. The leader starts a session and a process group of its own and dies with
+  heavy-run, so a SIGKILL of heavy-run, which no handler sees, still ends the command (pdeathsig reaches only the
+  direct child, which is why the leader is there: it passes the signal on to the whole group). SIGINT, SIGTERM and
+  SIGHUP are passed on to it, one that arrives while it starts included: handled only once the child is there, such a
+  signal would end heavy-run and leave the command running with no slot."""
   child = None
   early = []
 
@@ -777,14 +801,69 @@ def run(command, environment=None):
 
   for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(signum, pass_on)
+  leader = [sys.executable, str(pathlib.Path(__file__).resolve()), "--lead", "--", *command]
   try:
-    child = subprocess.Popen(command, env=environment)
+    child = subprocess.Popen(leader, env=environment, start_new_session=True, preexec_fn=die_with(os.getpid()))
+  except OSError as error:
+    say(f"{sys.executable}: {error.strerror}")
+    return 126
+  for received in early:
+    child.send_signal(received)
+  code = child.wait()
+  return 128 - code if code < 0 else code
+
+
+def lead(command):
+  """The leader of the command's session and process group, run by heavy-run as its direct child. SIGINT, SIGTERM and
+  SIGHUP go on to the whole group, so a command's processes in the background get them too. When heavy-run dies (the
+  SIGTERM of pdeathsig, or a parent that changed), the group gets SIGTERM and, LEAD_GRACE seconds later, SIGKILL. The
+  exit code is the command's, or 128 plus the signal that ended it."""
+  parent = os.getppid()
+  try:
+    grace = float(os.environ.get("HEAVY_RUN_LEAD_GRACE", LEAD_GRACE))
+  except ValueError:
+    grace = LEAD_GRACE
+  child = None
+  early = []
+  orphaned = []  # the time the group gets SIGKILL, once heavy-run is gone
+
+  def to_group(signum):
+    previous = signal.signal(signum, signal.SIG_IGN)  # the leader is in the group: not to itself again
+    try:
+      os.killpg(0, signum)
+    except OSError:
+      pass
+    finally:
+      signal.signal(signum, previous)
+
+  def pass_on(received, frame):
+    if os.getppid() != parent and not orphaned:
+      orphaned.append(time.monotonic() + grace)
+    if child is None:
+      early.append(received)
+    else:
+      to_group(received)
+
+  for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(signum, pass_on)
+  try:
+    child = subprocess.Popen(command)
   except OSError as error:
     say(f"{command[0]}: {error.strerror}")
     return 127 if isinstance(error, FileNotFoundError) else 126
   for received in early:
-    child.send_signal(received)
-  code = child.wait()
+    to_group(received)
+  while True:
+    try:
+      code = child.wait(timeout=1)
+      break
+    except subprocess.TimeoutExpired:
+      pass
+    if not orphaned and os.getppid() != parent:  # heavy-run died before its pdeathsig was set
+      orphaned.append(time.monotonic() + grace)
+      to_group(signal.SIGTERM)
+    if orphaned and time.monotonic() >= orphaned[0]:
+      os.killpg(0, signal.SIGKILL)
   return 128 - code if code < 0 else code
 
 
@@ -800,6 +879,7 @@ def main():
     help=f"give a reading instead of measuring it, for tests and to see what the table says (repeatable): {', '.join(MEASURES)}; "
          "a number as measured (load is the load average, weekly-reset the hours to the weekly reset, the others percentages), call=yes|no, or unknown",
   )
+  parser.add_argument("--lead", action="store_true", help=argparse.SUPPRESS)  # heavy-run's own child: see lead
   parser.add_argument("command", nargs=argparse.REMAINDER, metavar="<command>", help="the heavy command and its arguments")
   arguments = parser.parse_args()
   given = dict(arguments.reading)
@@ -812,6 +892,8 @@ def main():
     return status(given, arguments.settle, classify(command))
   if not command:
     parser.error("a command to run, --status or --table")
+  if arguments.lead:
+    return lead(command)
   if os.environ.get(INSIDE):
     return run(command)
 

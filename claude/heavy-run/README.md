@@ -97,6 +97,9 @@ The number of slots is a pure function of the readings (`decide` in the script):
 | clusters | the running k3d clusters named `nereus-scn-*`, the scenes' throwaway ones (`docker ps`) | 2 or more | pause for a scene, no limit for the rest |
 |  |  | under 2 | no limit |
 |  |  | unknown | at most 1 for a scene, no limit for the rest |
+| memory reserved | `MemAvailable` less the memory reserved by the slots granted in the last 10 minutes and by the run that asks: a scene 4 GiB, a suite 2 GiB, anything else 0.5 GiB | under 20% of `MemTotal` | no new slot |
+|  |  | 20% of `MemTotal` or more | no limit |
+|  |  | unknown | no limit |
 | last grant | the time a slot was last granted, kept in the state folder (`last-grant`) | under 90 seconds ago, with a slot held | no new slot |
 |  |  | 90 seconds ago or more, or no slot held | no limit |
 |  |  | unknown with a slot held (no time on record, or a slot held by a plain `flock`) | no new slot |
@@ -120,6 +123,8 @@ The number of slots is a pure function of the readings (`decide` in the script):
 
 The thresholds come from the machine on 2026-12-03 (8 cores, 32 GB). With one suite running under the agreed lock, over 3 minutes: load 21.6 to 28.9 (2.7 to 3.6 per core), cpu pressure 46% to 62%, io pressure 12% to 26%. With no run under the lock, over 20 seconds: load 3.3 to 4.0 (0.41 to 0.50 per core), cpu pressure 2% to 5%, io pressure 1% to 2%. Memory pressure stayed at 0% and the memory available between 59% and 64% in both. So one suite alone passes "1.0 per core" and "40% of cpu pressure": while it runs the next one waits, and two lighter commands may run together. They are constants at the top of the script. On 2026-12-07 the owner raised the load's step to two slots from 0.5 to 0.7 per core (16 cores now): five runs at 0.62 per core left the machine calm, with cpu pressure at 7% and io pressure under 1%. The same day, late morning, the load average peaked around 530 on 16 cores and memory ran short (k3d scenes and browser test suites at once), so the owner lowered it to 0.6.
 
+That overload (smsilva/linux#344) is what the reservations, the clusters, the earlier memory pressure rows and the process group come from. The load average reached about 530 on the 16-core, 31 GB machine, with the journal logging memory pressure from 10:53 to 11:02, while until 10:50 the load had stayed at 0.4 to 1.1 per core: the queue was tasks waiting on memory and swap, not on the processor. Five slots were held at 10:42, under every threshold, with the kept cluster (5 to 10 GB) and throwaway scene clusters growing after their grants, which the instant readings counted only against new grants; and a `make scene-presentations` whose heavy-run had been killed kept running, with its cluster, in no slot.
+
 ## The settle time
 
 After a slot is granted, no other slot is granted for 90 seconds while a slot is held. The readings lag behind a run that has just started: `some avg10` is an average over the last 10 seconds, the load average one over the last minute, and a suite starts with its lightest step. Without the settle time, runs that start within the same few seconds all read a calm machine and all get a slot, and suites started together are what the incident of 2026-12-03 was.
@@ -130,6 +135,21 @@ After a slot is granted, no other slot is granted for 90 seconds while a slot is
 - **Unknown never raises here either.** With a slot held and no time on record (the file is missing, or is not a time), no new slot is granted until the slots are free. A lock taken with a plain `flock` on a linked slot file records no time, so while it holds its slot no other slot is granted.
 - **It counts from the last grant, whether or not that run is still going.** While a slot is held, a short run that already ended still holds the next one back for the rest of its 90 seconds.
 - **It does not cover a command that turns heavy later** than 90 seconds after its start (a build behind a long download, a suite behind a long first step). From then on the readings hold the next run, as they do for the whole of a run.
+
+## The reservations
+
+The readings are instant ones: a run's memory shows in `MemAvailable` only as it grows, and a scene's cluster grows for minutes after its start. So each grant reserves the memory its command's class is expected to take ([the class](#the-readings): a scene 4 GiB, a suite 2 GiB, anything else 0.5 GiB), recorded in its slot file, and a slot is granted only while `MemAvailable`, less the reservations of the slots granted in the last 10 minutes and less the run's own, stays at 20% of `MemTotal` or more. It holds a grant back as the settle time does (`admit` and `reserved` in the script, both pure), and a run held by it says so, with the sum:
+
+```text
+heavy-run: waiting: 1 of 2 slots held by pid 4242 (make scene-tenancy, 1m3s); no new slot because memory reserved 4.0 GiB (12.8 GiB available - 4.0 reserved - 4.0 for a scene = 4.8 GiB, under the floor of 6.4: no new slot)
+```
+
+- **The sizes:** 4 GiB for a scene is what a scene's cluster reached in its first 2 minutes on 2026-12-07 (3.3 GiB, still growing); 2 GiB for a suite and 0.5 GiB for the rest are the estimates the owner accepted in smsilva/linux#344, still to be measured. They are constants at the top of the script (`RESERVE_GIB`).
+- **10 minutes** (`RESERVE_MINUTES`): by then a scene has brought its cluster up and its use shows in `MemAvailable` itself, so its reservation would count twice. Until then it counts in full, on top of what it already shows: the error is on the safe side.
+- **The floor, 20% of `MemTotal`** (`MEMORY_FLOOR`): about 6 GiB on the 31 GB machine, above the 10% where the memory available pauses everything, so the reservations stop a scene before the machine reaches that pause.
+- **Only held slots reserve.** A run that ended frees its memory, so its reservation goes with its slot. A slot held by a plain `flock`, or by an older heavy-run whose record has no reservation, counts as a suite.
+- **An unknown memory never holds:** the memory available, unknown, already allows one slot.
+- `heavy-run --status` shows each slot's class and reservation and, in the row `memory reserved`, the sum for a small command, or for the class of the command given after `--` (`heavy-run --status -- make scene-tenancy`).
 
 ## The slots
 

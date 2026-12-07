@@ -34,6 +34,7 @@ CALM = {
   "weekly-reset": 72.0,
   "load": 1.6,
   "memory-available": 60.0,
+  "memory-total": 32.0,
   "cpu-pressure": 5.0,
   "memory-pressure": 0.0,
   "memory-full-pressure": 0.0,
@@ -296,6 +297,67 @@ class SettleTime(unittest.TestCase):
     self.assertEqual(verdict(0, None), ("last grant", "unknown", "no slot held: no limit"))
 
 
+class Reservations(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    cls.heavy_run = load()
+
+  def admit(self, kind, available, reserved, total=32.0):
+    return self.heavy_run.admit(getattr(self.heavy_run, kind.upper()), available, total, reserved)
+
+  def test_the_sizes_the_window_and_the_floor(self):
+    heavy_run = self.heavy_run
+    self.assertEqual(heavy_run.RESERVE_GIB, {heavy_run.SCENE: 4.0, heavy_run.SUITE: 2.0, heavy_run.SMALL: 0.5})
+    self.assertEqual((heavy_run.RESERVE_MINUTES, heavy_run.MEMORY_FLOOR), (10, 20))
+
+  def test_a_grant_leaves_the_floor_of_memory_after_the_reservations_and_its_own(self):
+    # 32 GiB, the floor 6.4: at 30% (9.6 GiB) a scene would leave 5.6, a suite 7.6, a small command 9.1
+    self.assertTrue(self.admit("scene", 30.0, 0.0).holds)
+    self.assertFalse(self.admit("suite", 30.0, 0.0).holds)
+    self.assertFalse(self.admit("small", 30.0, 0.0).holds)
+    # At 50% (16 GiB): one scene reserved lets another one in (8.0 left), two do not (4.0)
+    self.assertFalse(self.admit("scene", 50.0, 4.0).holds)
+    self.assertTrue(self.admit("scene", 50.0, 8.0).holds)
+    self.assertTrue(self.admit("scene", 50.0, 6.0).holds, "6.0 left")
+    self.assertFalse(self.admit("suite", 50.0, 6.0).holds, "a suite still fits: 8.0 left")
+    self.assertFalse(self.admit("scene", 32.5, 0.0).holds, "exactly the floor is enough")
+
+  def test_more_reserved_or_less_available_never_admits_what_was_held(self):
+    for kind in ("scene", "suite", "small"):
+      with self.subTest(kind=kind):
+        holds = [self.admit(kind, 50.0, reserved).holds for reserved in (0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0)]
+        self.assertEqual(holds, sorted(holds))
+        holds = [self.admit(kind, available, 0.0).holds for available in (90.0, 50.0, 30.0, 25.0, 20.0, 10.0)]
+        self.assertEqual(holds, sorted(holds))
+        self.assertTrue(holds[-1])
+
+  def test_an_unknown_memory_never_holds(self):
+    for available, total, reserved in ((None, 32.0, 0.0), (50.0, None, 0.0)):
+      verdict, holds = self.heavy_run.admit(self.heavy_run.SCENE, available, total, reserved)
+      self.assertFalse(holds)
+      self.assertEqual((verdict.value, verdict.rule), ("unknown", "unknown: no limit"))
+
+  def test_it_names_the_rule_it_triggered(self):
+    verdict, holds = self.admit("scene", 40.0, 4.0)
+    self.assertEqual((verdict.label, verdict.value, verdict.rule), (
+      "memory reserved", "4.0 GiB",
+      "12.8 GiB available - 4.0 reserved - 4.0 for a scene = 4.8 GiB, under the floor of 6.4: no new slot",
+    ))
+    verdict, holds = self.admit("small", 60.0, 0.0)
+    self.assertEqual(verdict.rule, "19.2 GiB available - 0.0 reserved - 0.5 for a small command = 18.7 GiB, the floor of 6.4 or more: no limit")
+
+  def test_the_reservations_are_those_of_the_slots_granted_in_the_last_10_minutes(self):
+    now = 10_000.0
+    held = {
+      1: {"pid": 1, "class": "scene", "reserve": 4.0, "since": now - 60},
+      2: {"pid": 2, "class": "suite", "reserve": 2.0, "since": now - 601},  # past the 10 minutes: its use shows in MemAvailable
+      3: None,  # a lock taken outside heavy-run: counted as a suite
+      4: {"pid": 4, "since": now - 30},  # an older heavy-run's record, with no class: counted as a suite
+    }
+    self.assertEqual(self.heavy_run.reserved(held, now), 8.0)
+    self.assertEqual(self.heavy_run.reserved({}, now), 0.0)
+
+
 class Signals(unittest.TestCase):
   def test_a_signal_that_arrives_while_the_command_starts_is_passed_on_to_it(self):
     heavy_run = load()
@@ -366,10 +428,11 @@ class Runs(unittest.TestCase):
       time.sleep(0.05)
     self.fail(f"the holder did not get to {mark}")
 
-  def holder(self, script, environment=None, settle=0, **changes):
-    """A heavy-run in the background, in its own process group, whose command has started."""
+  def holder(self, script, environment=None, settle=0, name=(), **changes):
+    """A heavy-run in the background, in its own process group, whose command has started. The name is the command's
+    $0, which gives it a class: test/scene-<x> is a scene."""
     process = subprocess.Popen(
-      [SCRIPT, *self.readings(**changes), *self.settle(settle), "--", "sh", "-c", f"touch started; {script}"],
+      [SCRIPT, *self.readings(**changes), *self.settle(settle), "--", "sh", "-c", f"touch started; {script}", *name],
       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=self.work,
       env={**self.environment, **(environment or {})}, start_new_session=True,
     )
@@ -501,8 +564,8 @@ class Runs(unittest.TestCase):
     self.assertEqual(result.returncode, 0)
     lines = result.stdout.splitlines()
     self.assertEqual(lines[0], "Slots: 1 now, 1 held")
-    self.assertRegex(lines[1], rf"^  slot 1: tester, pid {holder.pid}, \d+s, sh -c 'touch started; sleep 5' \({self.work}\)$")
-    self.assertEqual(lines[2:15], [
+    self.assertRegex(lines[1], rf"^  slot 1: tester, pid {holder.pid}, \d+s, sh -c 'touch started; sleep 5' \({self.work}\), small: 0\.5 GiB reserved for \d+m\d+s more$")
+    self.assertEqual(lines[2:16], [
       "Readings:",
       "  cores                 8                       base 2",
       "  window forecast       75.0%                   50% to 100%: base stays 2",
@@ -516,10 +579,11 @@ class Runs(unittest.TestCase):
       "  io pressure           2.0%                    under 40%: no limit",
       "  call                  yes                     a call in progress: at most 1  <- decides",
       "  clusters              0                       not a scene: no limit",
+      "  memory reserved       0.5 GiB                 19.2 GiB available - 0.5 reserved - 0.5 for a small command = 18.2 GiB, the floor of 6.4 or more: no limit",
     ])
     # The one slot is held, so the readings decide the wait and the last grant's row has no mark
-    self.assertRegex(lines[15], r"^  last grant            \ds ago                  under 90s ago, with a slot held: no new slot$")
-    self.assertEqual(len(lines), 16)
+    self.assertRegex(lines[16], r"^  last grant            \ds ago                  under 90s ago, with a slot held: no new slot$")
+    self.assertEqual(len(lines), 17)
 
   def test_status_of_a_machine_that_never_ran_one_writes_nothing(self):
     result = self.heavy_run("--status", memory_pressure=45.0)
@@ -680,6 +744,36 @@ class Runs(unittest.TestCase):
     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "make checks\n", ""))
     result = self.heavy_run("--max-wait", "0", "--", "make", "scene-presentations", environment=environment, clusters=1)
     self.assertEqual((result.returncode, result.stdout), (0, "make scene-presentations\n"), "one cluster lets a scene run")
+
+  def test_a_scene_granted_minutes_ago_holds_its_memory_for_the_next_scene_and_not_for_a_suite(self):
+    environment = self.fake_tool("make", "echo make $*")
+    self.holder("sleep 30", name=["test/scene-first"])
+    record = json.loads((self.state / "heavy-run" / "slot-1.lock").read_text())
+    self.assertEqual((record["class"], record["reserve"]), ("scene", 4.0))
+    # 40% of 32 GiB is 12.8: with the scene's 4.0 reserved, another scene leaves 4.8 GiB, under the floor of 6.4
+    result = self.heavy_run("--max-wait", "0", "--", "make", "scene-second", environment=environment, memory_available=40.0)
+    self.assertEqual((result.returncode, result.stdout), (GAVE_UP, ""))
+    self.assertRegex(result.stderr.splitlines()[0], (
+      r"^heavy-run: waiting: 1 of 2 slots held by pid \d+ \(sh -c 'touch started; sleep 30' test/scene-first, \d+s\); "
+      r"no new slot because memory reserved 4\.0 GiB \(12\.8 GiB available - 4\.0 reserved - 4\.0 for a scene = 4\.8 GiB, "
+      r"under the floor of 6\.4: no new slot\)$"
+    ))
+    result = self.heavy_run("--max-wait", "0", "--", "make", "checks", environment=environment, memory_available=40.0)
+    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "make checks\n", ""), "a suite leaves 6.8 GiB")
+    # Ten minutes after its grant the scene's use shows in MemAvailable: its reservation no longer counts
+    (self.state / "heavy-run" / "slot-1.lock").write_text(json.dumps({**record, "since": time.time() - 601}))
+    result = self.heavy_run("--max-wait", "0", "--", "make", "scene-second", environment=environment, memory_available=40.0)
+    self.assertEqual((result.returncode, result.stdout), (0, "make scene-second\n"))
+
+  def test_status_shows_each_slot_s_reservation_and_the_rule_for_the_command_given(self):
+    self.holder("sleep 30", name=["test/scene-first"])
+    status = self.heavy_run("--status", "--", "make", "scene-second", memory_available=40.0).stdout
+    self.assertRegex(status.splitlines()[1], r", scene: 4\.0 GiB reserved for 9m5\ds more$")
+    self.assertEqual(self.row(status, "memory reserved"), [
+      "memory reserved", "4.0 GiB", "12.8 GiB available - 4.0 reserved - 4.0 for a scene = 4.8 GiB, under the floor of 6.4: no new slot", "<- decides",
+    ])
+    status = self.heavy_run("--status", memory_available=40.0).stdout
+    self.assertEqual(self.row(status, "memory reserved")[2], "12.8 GiB available - 4.0 reserved - 0.5 for a small command = 8.3 GiB, the floor of 6.4 or more: no limit")
 
   # --- The switch from a lock taken with flock ---
 

@@ -62,7 +62,7 @@ UNKNOWN_ALLOWS = 1  # a machine reading that cannot be read never raises: it all
 # A machine reading: its name, its label, its unit, how it is read, whether its high side is the bad one, and its rows
 # from the worst, each a threshold and the most slots that may be held past it.
 LIMITS = (
-  ("load", "load per core", "", "the 1-minute load average of `/proc/loadavg` over the cores", True, ((1.0, 1), (0.5, 2))),
+  ("load", "load per core", "", "the 1-minute load average of `/proc/loadavg` over the cores", True, ((1.0, 1), (0.7, 2))),
   ("memory-available", "memory available", "%", "`MemAvailable` over `MemTotal` in `/proc/meminfo`", False, ((10, PAUSE), (25, 1))),
   ("cpu-pressure", "cpu pressure", "%", "`some avg10` of `/proc/pressure/cpu`", True, ((40, 1),)),
   ("memory-pressure", "memory pressure", "%", "`some avg10` of `/proc/pressure/memory`", True, ((30, PAUSE), (10, 1))),

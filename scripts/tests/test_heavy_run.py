@@ -122,8 +122,8 @@ class Decision(unittest.TestCase):
 
   def test_each_row_of_the_table(self):
     rows = (
-      ({"load": 3.9}, 2),               # 0.49 per core: no limit
-      ({"load": 4.0, "window_forecast": 20.0}, 2),  # 0.5 per core: at most 2, where the window alone gives 3
+      ({"load": 5.5}, 2),               # 0.69 per core: no limit
+      ({"load": 5.6, "window_forecast": 20.0}, 2),  # 0.7 per core: at most 2, where the window alone gives 3
       ({"load": 7.9, "window_forecast": 20.0}, 2),
       ({"load": 8.0}, 1),               # 1.0 per core: at most 1
       ({"load": 62.0}, 1),              # the load of 2026-12-03

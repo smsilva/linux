@@ -41,7 +41,7 @@ Readings:
   cores             8                        base 2
   window forecast   75.0%                    50% to 100%: base stays 2  <- decides
   weekly window     80.0%, resets in 37h30m  resets in more than 24h: the window forecast counts
-  load per core     0.40                     under 0.5: no limit
+  load per core     0.40                     under 0.7: no limit
   memory available  56.7%                    25% or more: no limit
   cpu pressure      4.2%                     under 40%: no limit
   memory pressure   0.0%                     under 10%: no limit
@@ -68,8 +68,8 @@ The number of slots is a pure function of the readings (`decide` in the script):
 | weekly window | the hours to the 7-day window's reset and the usage it reaches then: the reading `claude-status-line` saves in `weekly.json`, forecast by `claude-usage-forecast` | resets within 24 hours, forecast at 100% or less | a window forecast above 100% keeps the base |
 |  |  | resets later, forecast above 100%, or unknown (no reading, older than 10 minutes) | no change |
 | load per core | the 1-minute load average of `/proc/loadavg` over the cores | 1.0 or more | at most 1 |
-|  |  | 0.5 or more | at most 2 |
-|  |  | under 0.5 | no limit |
+|  |  | 0.7 or more | at most 2 |
+|  |  | under 0.7 | no limit |
 |  |  | unknown | at most 1 |
 | memory available | `MemAvailable` over `MemTotal` in `/proc/meminfo` | under 10% | pause |
 |  |  | under 25% | at most 1 |
@@ -106,7 +106,7 @@ The number of slots is a pure function of the readings (`decide` in the script):
 - **The weekly window** is the reading `claude-status-line` saves on each render to `weekly.json` (the usage so far and the reset, whatever segments are shown), as `claude-usage-plan` reads it, unknown when older than 10 minutes; its forecast at the reset is `claude-usage-forecast`'s, which counts the days off. The next reset is read in one function (`measure_weekly_reset`), which returns it with its use (`spend` lifts the 5-hour penalty, `strict` changes nothing; the saved reading is a `spend` one): the place for a second source, the resets registered in Nereus's usage reef (getnereus/nereus#2751).
 - **Not read:** the power source and the temperature. Neither took part in the incident, and a processor slowed down by heat already shows as load and pressure.
 
-The thresholds come from the machine on 2026-12-03 (8 cores, 32 GB). With one suite running under the agreed lock, over 3 minutes: load 21.6 to 28.9 (2.7 to 3.6 per core), cpu pressure 46% to 62%, io pressure 12% to 26%. With no run under the lock, over 20 seconds: load 3.3 to 4.0 (0.41 to 0.50 per core), cpu pressure 2% to 5%, io pressure 1% to 2%. Memory pressure stayed at 0% and the memory available between 59% and 64% in both. So one suite alone passes "1.0 per core" and "40% of cpu pressure": while it runs the next one waits, and two lighter commands may run together. They are constants at the top of the script.
+The thresholds come from the machine on 2026-12-03 (8 cores, 32 GB). With one suite running under the agreed lock, over 3 minutes: load 21.6 to 28.9 (2.7 to 3.6 per core), cpu pressure 46% to 62%, io pressure 12% to 26%. With no run under the lock, over 20 seconds: load 3.3 to 4.0 (0.41 to 0.50 per core), cpu pressure 2% to 5%, io pressure 1% to 2%. Memory pressure stayed at 0% and the memory available between 59% and 64% in both. So one suite alone passes "1.0 per core" and "40% of cpu pressure": while it runs the next one waits, and two lighter commands may run together. They are constants at the top of the script. On 2026-12-07 the owner raised the load's step to two slots from 0.5 to 0.7 per core (16 cores now): five runs at 0.62 per core left the machine calm, with cpu pressure at 7% and io pressure under 1%.
 
 ## The settle time
 

@@ -66,6 +66,9 @@ LIMITS = (
   ("memory-available", "memory available", "%", "`MemAvailable` over `MemTotal` in `/proc/meminfo`", False, ((10, PAUSE), (25, 1))),
   ("cpu-pressure", "cpu pressure", "%", "`some avg10` of `/proc/pressure/cpu`", True, ((40, 1),)),
   ("memory-pressure", "memory pressure", "%", "`some avg10` of `/proc/pressure/memory`", True, ((30, PAUSE), (10, 1))),
+  # Earlier than `some avg10`: every task waiting on memory at once, and a minute of some task waiting (#344)
+  ("memory-full-pressure", "memory full pressure", "%", "`full avg10` of `/proc/pressure/memory`", True, ((5, PAUSE),)),
+  ("memory-pressure-60", "memory pressure 60s", "%", "`some avg60` of `/proc/pressure/memory`", True, ((10, 1),)),
   ("io-pressure", "io pressure", "%", "`some avg10` of `/proc/pressure/io`", True, ((40, 1),)),
 )
 CALL_ALLOWS = 1
@@ -240,14 +243,15 @@ def measure_memory_available():
     return None
 
 
-def measure_pressure(resource):
-  """The share of the last 10 seconds in which some task waited for the resource (pressure stall information)."""
+def measure_pressure(resource, kind="some", average="avg10"):
+  """The share of the last 10 seconds (avg60: 60) in which some task (full: every task) waited for the resource
+  (pressure stall information)."""
   for line in read_text(f"/proc/pressure/{resource}").splitlines():
-    if line.startswith("some "):
+    if line.startswith(f"{kind} "):
       for field in line.split():
-        if field.startswith("avg10="):
+        if field.startswith(f"{average}="):
           try:
-            return float(field[len("avg10="):])
+            return float(field[len(average) + 1:])
           except ValueError:
             return None
   return None
@@ -346,6 +350,8 @@ MEASURES = {
   "memory-available": measure_memory_available,
   "cpu-pressure": lambda: measure_pressure("cpu"),
   "memory-pressure": lambda: measure_pressure("memory"),
+  "memory-full-pressure": lambda: measure_pressure("memory", "full"),
+  "memory-pressure-60": lambda: measure_pressure("memory", "some", "avg60"),
   "io-pressure": lambda: measure_pressure("io"),
   "call": measure_call,
 }

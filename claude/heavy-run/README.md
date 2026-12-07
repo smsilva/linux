@@ -82,6 +82,12 @@ The number of slots is a pure function of the readings (`decide` in the script):
 |  |  | 10% or more | at most 1 |
 |  |  | under 10% | no limit |
 |  |  | unknown | at most 1 |
+| memory full pressure | `full avg10` of `/proc/pressure/memory` | 5% or more | pause |
+|  |  | under 5% | no limit |
+|  |  | unknown | at most 1 |
+| memory pressure 60s | `some avg60` of `/proc/pressure/memory` | 10% or more | at most 1 |
+|  |  | under 10% | no limit |
+|  |  | unknown | at most 1 |
 | io pressure | `some avg10` of `/proc/pressure/io` | 40% or more | at most 1 |
 |  |  | under 40% | no limit |
 |  |  | unknown | at most 1 |
@@ -94,13 +100,14 @@ The number of slots is a pure function of the readings (`decide` in the script):
 
 - **An unknown reading never raises the number.** A machine reading that cannot be read allows one slot; an unknown window leaves the base as it is, as the rule on `claude-usage-5h` already tells sessions to go on without a fresh reading (`claude/rules/workflow.md`); an unknown weekly window changes nothing.
 - **The weekly budget is what has to last.** When the weekly (7-day) window resets within 24 hours and its own forecast at the reset stays at or under 100%, a 5-hour forecast above 100% no longer takes a slot: running out of the 5-hour window only pauses until its reset, while the weekly window still ends inside its budget (smsilva/linux#331, after a scene waited on an idle machine for a 5-hour forecast of 126%). Further than 24 hours from the reset, or with the weekly forecast above 100%, the 5-hour window lowers the base as before. Both limits are constants at the top of the script (`WEEKLY_RESET_HOURS`, `WEEKLY_ROOM`).
-- **The lowest level is a pause, and only memory reaches it.** A machine short of processor time slows down evenly, and one run at a time was enough on 2026-12-03, so the load, the cpu and io pressure, a call and the window never go under one slot: a session's work still moves. A machine short of memory does not slow down evenly: one more suite sends it into swap or to the kernel's OOM killer, which costs every session more than the wait. Under 10% of memory available, or with 30% of memory pressure, no new run starts until the reading recovers; the runs already started go on. A paused run says so, and `--max-wait` bounds the wait.
+- **The lowest level is a pause, and only memory reaches it.** A machine short of processor time slows down evenly, and one run at a time was enough on 2026-12-03, so the load, the cpu and io pressure, a call and the window never go under one slot: a session's work still moves. A machine short of memory does not slow down evenly: one more suite sends it into swap or to the kernel's OOM killer, which costs every session more than the wait. Under 10% of memory available, with 30% of memory pressure (`some avg10`) or with 5% of full memory pressure (`full avg10`), no new run starts until the reading recovers; the runs already started go on. A paused run says so, and `--max-wait` bounds the wait.
 - **The number is read when a run asks for a slot,** every 5 seconds while it waits (`--poll`) and when a settle time ends. A lower number never stops a run that already holds a slot.
 
 ## The readings
 
 - **Load per core** is the figure of the incident (62 on 8 cores, 7.8 per core). It remembers the last minute, so a suite that goes quiet for a few seconds does not open the door.
 - **Pressure stall information** is the reading picked beyond CPU and memory: the kernel's own measure of the share of the last 10 seconds in which some task waited for the processor, for memory or for the disk. It is what "the machine is slow" means, it moves within seconds where the load average takes a minute, and it tells a machine waiting on the disk from one waiting on the processor, which the load average adds together.
+- **Memory pressure is read three ways** (smsilva/linux#344): `some avg10` (some task waited on memory), `full avg10` (every task waited at once: the machine does no work while it lasts) and `some avg60` (the last minute). On 2026-12-07 the readings heavy-run took were instant ones, and the machine went from calm to a load of about 530 in minutes; `full avg10` at 5% pauses before `some avg10` reaches 30%, and `some avg60` at 10% holds one slot through a pressure that comes and goes within the 10-second window.
 - **A call** is the second reading picked, since a call was what the load broke: any running audio capture stream counts, which is what Zoom or a meeting in the browser holds. A dictation holds one too while it records, at the cost of a short wait. Streams are counted, never named: a stream's name is whatever its program chose.
 - **The window forecast** is the one `claude-status-line` saves on each render to `five-hour.json` (the usage so far over the share of the window gone), read through `claude-usage-5h`, which owns what a fresh reading is. Above 100% the window would run out before its reset; under 50%, twice the pace would still fit. It is saved only while the status line shows the 5-hour segment (`claude-status-line-limits`).
 - **The weekly window** is the reading `claude-status-line` saves on each render to `weekly.json` (the usage so far and the reset, whatever segments are shown), as `claude-usage-plan` reads it, unknown when older than 10 minutes; its forecast at the reset is `claude-usage-forecast`'s, which counts the days off. The next reset is read in one function (`measure_weekly_reset`), which returns it with its use (`spend` lifts the 5-hour penalty, `strict` changes nothing; the saved reading is a `spend` one): the place for a second source, the resets registered in Nereus's usage reef (getnereus/nereus#2751).

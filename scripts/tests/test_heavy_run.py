@@ -40,6 +40,7 @@ CALM = {
   "memory-pressure-60": 0.0,
   "io-pressure": 2.0,
   "call": False,
+  "clusters": 0,
 }
 
 
@@ -195,6 +196,34 @@ class Decision(unittest.TestCase):
     self.assertEqual(self.slots(window_forecast=None), 2, "an unknown window leaves the base")
     self.assertEqual(self.slots(window_forecast=20.0, call=None), 1, "an unknown machine reading allows one")
     self.assertEqual(self.slots(window_forecast=20.0, cores=None), 1, "unknown cores give the base of one")
+
+  def test_two_scene_clusters_pause_a_scene_and_nothing_else(self):
+    scene = self.heavy_run.SCENE
+    self.assertEqual(self.heavy_run.decide(with_changes({"clusters": 1}), scene).slots, 2)
+    decision = self.heavy_run.decide(with_changes({"clusters": 2}), scene)
+    self.assertEqual(decision.slots, 0)
+    self.assertEqual([(verdict.name, verdict.value, verdict.rule) for verdict in decision.deciding], [("clusters", "2", "2 or more, a scene: pause")])
+    self.assertEqual(self.heavy_run.decide(with_changes({"clusters": 5}), self.heavy_run.SUITE).slots, 2)
+    self.assertEqual(self.slots(clusters=5), 2, "a small command")
+    rules = {verdict.name: verdict.rule for verdict in self.decide(clusters=5).verdicts}
+    self.assertEqual(rules["clusters"], "not a scene: no limit")
+    self.assertEqual(self.heavy_run.decide(with_changes({"clusters": None}), scene).slots, 1, "unknown allows one scene")
+    self.assertEqual(self.heavy_run.decide(with_changes({"clusters": None}), self.heavy_run.SUITE).slots, 2)
+
+  def test_the_class_of_a_command(self):
+    classes = {
+      "scene": (["make", "scene-presentations"], ["make", "-C", "nereus", "scene-tenancy"], ["test/scene-presentations"],
+                ["sh", "-c", "make lint scene-foo"], ["./test/scene-environments", "--keep"], ["k3d", "cluster", "create", "nereus-scn-1"]),
+      "suite": (["make", "checks"], ["make", "test"], ["make", "lint", "test"], ["make", "deck-test"], ["make", "docs-build"],
+                ["make", "test-e2e"], ["make", "checks", "CHECKS=lint"], ["uv", "run", "pytest"], ["python3", "-m", "unittest", "discover"],
+                ["docker", "build", "."]),
+      "small": (["sleep", "5"], ["make", "build"], ["sh", "-c", "touch started"], ["python3", "-m", "unittest", "scripts/tests/test_x.py"],
+                ["cat", "scenes"], ["make", "scenes-list"]),
+    }
+    for expected, commands in classes.items():
+      for command in commands:
+        with self.subTest(command=command):
+          self.assertEqual(self.heavy_run.classify(command), expected)
 
   def test_the_same_readings_always_give_the_same_number(self):
     readings = with_changes({"load": 6.0, "window_forecast": 20.0})
@@ -473,7 +502,7 @@ class Runs(unittest.TestCase):
     lines = result.stdout.splitlines()
     self.assertEqual(lines[0], "Slots: 1 now, 1 held")
     self.assertRegex(lines[1], rf"^  slot 1: tester, pid {holder.pid}, \d+s, sh -c 'touch started; sleep 5' \({self.work}\)$")
-    self.assertEqual(lines[2:14], [
+    self.assertEqual(lines[2:15], [
       "Readings:",
       "  cores                 8                       base 2",
       "  window forecast       75.0%                   50% to 100%: base stays 2",
@@ -486,10 +515,11 @@ class Runs(unittest.TestCase):
       "  memory pressure 60s   0.0%                    under 10%: no limit",
       "  io pressure           2.0%                    under 40%: no limit",
       "  call                  yes                     a call in progress: at most 1  <- decides",
+      "  clusters              0                       not a scene: no limit",
     ])
     # The one slot is held, so the readings decide the wait and the last grant's row has no mark
-    self.assertRegex(lines[14], r"^  last grant            \ds ago                  under 90s ago, with a slot held: no new slot$")
-    self.assertEqual(len(lines), 15)
+    self.assertRegex(lines[15], r"^  last grant            \ds ago                  under 90s ago, with a slot held: no new slot$")
+    self.assertEqual(len(lines), 16)
 
   def test_status_of_a_machine_that_never_ran_one_writes_nothing(self):
     result = self.heavy_run("--status", memory_pressure=45.0)
@@ -515,7 +545,7 @@ class Runs(unittest.TestCase):
     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "inner\n", ""))
 
   def test_an_unknown_reading_name_or_value_is_refused(self):
-    for reading in ("temperature=40", "load=high", "load=nan", "load=-1", "call=maybe", "cores=0", "load"):
+    for reading in ("temperature=40", "load=high", "load=nan", "load=-1", "call=maybe", "cores=0", "load", "clusters=1.5", "clusters=-1"):
       with self.subTest(reading=reading):
         result = subprocess.run([SCRIPT, "--reading", reading, "--status"], capture_output=True, text=True, env=self.environment)
         self.assertEqual(result.returncode, 2)
@@ -624,6 +654,32 @@ class Runs(unittest.TestCase):
         status = self.status_without("call", self.fake_pw_dump(script))
         self.assertEqual(self.row(status, "call"), ["call", "unknown", "unknown: at most 1", "<- decides"])
         self.assertIn("Slots: 1 now, 0 held", status)
+
+  def fake_tool(self, name, script):
+    bin_directory = self.work / "bin"
+    bin_directory.mkdir(exist_ok=True)
+    (bin_directory / name).write_text(f"#!/bin/sh\n{script}\n")
+    (bin_directory / name).chmod(0o755)
+    return {"PATH": f"{bin_directory}:{self.environment['PATH']}"}
+
+  def test_the_clusters_are_the_running_k3d_scene_clusters(self):
+    names = "nereus-scn-2855-0c5d8d\nnereus\nnereus-scn-2871-e3d6a3\nnereus-scn-2871-e3d6a3"
+    environment = self.fake_tool("docker", f"printf '{names}\\n'")
+    self.assertEqual(self.row(self.status_without("clusters", environment), "clusters")[:2], ["clusters", "2"])
+    for script in ("exit 1", "sleep 30"):
+      with self.subTest(script=script):
+        status = self.status_without("clusters", self.fake_tool("docker", script))
+        self.assertEqual(self.row(status, "clusters")[:2], ["clusters", "unknown"])
+
+  def test_two_scene_clusters_refuse_a_scene_and_grant_make_checks(self):
+    environment = self.fake_tool("make", "echo make $*")
+    result = self.heavy_run("--max-wait", "0", "--", "make", "scene-presentations", environment=environment, clusters=2)
+    self.assertEqual((result.returncode, result.stdout), (GAVE_UP, ""))
+    self.assertEqual(result.stderr.splitlines()[0], "heavy-run: paused: clusters 2 (2 or more, a scene: pause)")
+    result = self.heavy_run("--max-wait", "0", "--", "make", "checks", environment=environment, clusters=2)
+    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "make checks\n", ""))
+    result = self.heavy_run("--max-wait", "0", "--", "make", "scene-presentations", environment=environment, clusters=1)
+    self.assertEqual((result.returncode, result.stdout), (0, "make scene-presentations\n"), "one cluster lets a scene run")
 
   # --- The switch from a lock taken with flock ---
 

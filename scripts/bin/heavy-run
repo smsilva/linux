@@ -3,6 +3,7 @@
 
   heavy-run <command...>   run the command once it holds a slot; until then wait, saying why on stderr in one line
   heavy-run --status       the slots now, who holds them, and each reading with the rule it triggered
+  heavy-run --status -- <command...>   the same, for a run of that command's class (scene, suite or small)
   heavy-run --table        the decision table, as claude/heavy-run/README.md shows it
 
 How many slots there are is a pure function of the readings (decide): the cores, the forecast of Claude's 5-hour usage
@@ -33,6 +34,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import signal
@@ -76,6 +78,20 @@ CALL_ALLOWS = 1
 # pressure took to pass its 40% after a suite started, and 28 more (README.md, "The settle time").
 SETTLE_SECONDS = 90
 
+# The command's class, by the first of these that its words match (joined by spaces); none is a small command. A scene
+# brings up a throwaway k3d cluster; a suite is a test suite, a linter over the tree or a build (claude/heavy-run/commands).
+SCENE, SUITE, SMALL = "scene", "suite", "small"
+CLASSES = (
+  (SCENE, (r"\bmake\b(?:\s+\S+)*?\s+scene-[\w-]+(?![\w-])", r"(?:^|[\s/])test/scene-[\w-]+", r"\bk3d\s+cluster\s+create\b")),
+  (SUITE, (
+    r"\bmake\b(?:\s+\S+)*?\s+(?:test(?:-[\w-]+)?|lint|checks|deck-test|docs-build|shellcheck)(?![\w-])",
+    r"(?:^|\s)pytest(?![\w.-])", r"(?:^|\s)-m\s+unittest\s+discover\b", r"\bdocker\s+(?:buildx\s+)?build\b",
+  )),
+)
+# The throwaway clusters of the scenes: with CLUSTERS_LIMIT of them running, no new scene is granted (#344)
+CLUSTER_PREFIX = "nereus-scn-"
+CLUSTERS_LIMIT = 2
+
 Verdict = collections.namedtuple("Verdict", "name label value rule limit")  # limit: the most slots, None for no limit
 Decision = collections.namedtuple("Decision", "slots verdicts deciding")
 Settle = collections.namedtuple("Settle", "verdict wait")  # wait: the seconds a new run still waits (inf: unknown)
@@ -116,8 +132,29 @@ def weekly_verdict(forecast, hours):
   return Verdict("weekly-window", "weekly window", value, rule, None), lets_ahead
 
 
-def decide(readings):
-  """The slots these readings give, and what each reading says.
+def classify(command):
+  """The class of a command (a list of words): scene, suite or small."""
+  text = " ".join(command)
+  for kind, patterns in CLASSES:
+    if any(re.search(pattern, text) for pattern in patterns):
+      return kind
+  return SMALL
+
+
+def clusters_verdict(clusters, kind):
+  """What the running scene clusters say to a run of this class: only a scene waits for them."""
+  value = "unknown" if clusters is None else str(clusters)
+  if kind != SCENE:
+    return Verdict("clusters", "clusters", value, "not a scene: no limit", None)
+  if clusters is None:
+    return Verdict("clusters", "clusters", value, f"unknown, a scene: {allows(UNKNOWN_ALLOWS)}", UNKNOWN_ALLOWS)
+  if clusters >= CLUSTERS_LIMIT:
+    return Verdict("clusters", "clusters", value, f"{CLUSTERS_LIMIT} or more, a scene: {allows(PAUSE)}", PAUSE)
+  return Verdict("clusters", "clusters", value, f"under {CLUSTERS_LIMIT}: no limit", None)
+
+
+def decide(readings, kind=SMALL):
+  """The slots these readings give a run of this class, and what each reading says.
 
   Pure: it reads no clock, file or process, so the same readings always give the same number. A reading that is None
   is unknown. The window moves the base by one (a window ahead of pace keeps it when the weekly window resets soon with
@@ -158,6 +195,7 @@ def decide(readings):
     verdicts.append(Verdict("call", "call", "yes", f"a call in progress: {allows(CALL_ALLOWS)}", CALL_ALLOWS))
   else:
     verdicts.append(Verdict("call", "call", "no", "no call: no limit", None))
+  verdicts.append(clusters_verdict(readings.get("clusters"), kind))
 
   slots = min([target] + [verdict.limit for verdict in verdicts if verdict.limit is not None])
   deciding = (window_deciding if slots == target else []) + [verdict for verdict in verdicts if verdict.limit == slots]
@@ -207,6 +245,9 @@ def table():
     ("call", "an audio capture stream running in PipeWire (`pw-dump`): the microphone in use", "yes", allows(CALL_ALLOWS)),
     ("", "", "no", "no limit"),
     ("", "", "unknown", allows(UNKNOWN_ALLOWS)),
+    ("clusters", f"the running k3d clusters named `{CLUSTER_PREFIX}*`, the scenes' throwaway ones (`docker ps`)", f"{CLUSTERS_LIMIT} or more", "pause for a scene, no limit for the rest"),
+    ("", "", f"under {CLUSTERS_LIMIT}", "no limit"),
+    ("", "", "unknown", f"{allows(UNKNOWN_ALLOWS)} for a scene, no limit for the rest"),
     ("last grant", "the time a slot was last granted, kept in the state folder (`last-grant`)", f"under {SETTLE_SECONDS} seconds ago, with a slot held", "no new slot"),
     ("", "", f"{SETTLE_SECONDS} seconds ago or more, or no slot held", "no limit"),
     ("", "", "unknown with a slot held (no time on record, or a slot held by a plain `flock`)", "no new slot"),
@@ -338,6 +379,23 @@ def measure_weekly():
   return {"weekly-forecast": forecast, "weekly-reset": (resets_at - now) / 3600}
 
 
+def measure_clusters():
+  """The running k3d clusters named CLUSTER_PREFIX*, by their server containers' labels; None when docker is missing,
+  fails or takes over 5 seconds."""
+  if not shutil.which("docker"):
+    return None
+  try:
+    result = subprocess.run(
+      ["docker", "ps", "--filter", "label=app=k3d", "--filter", "label=k3d.role=server", "--format", '{{.Label "k3d.cluster"}}'],
+      capture_output=True, text=True, timeout=5,
+    )
+  except (OSError, subprocess.TimeoutExpired):
+    return None
+  if result.returncode != 0:
+    return None
+  return len({name for name in result.stdout.split() if name.startswith(CLUSTER_PREFIX)})
+
+
 WEEKLY_MAXIMUM_AGE = 600  # seconds: as claude-usage-5h takes the 5-hour reading, which the same render saves
 WEEKLY = ("weekly-forecast", "weekly-reset")  # read together, once per reading of the machine
 
@@ -354,6 +412,7 @@ MEASURES = {
   "memory-pressure-60": lambda: measure_pressure("memory", "some", "avg60"),
   "io-pressure": lambda: measure_pressure("io"),
   "call": measure_call,
+  "clusters": measure_clusters,
 }
 
 
@@ -374,11 +433,11 @@ def reading(text):
       raise argparse.ArgumentTypeError(f"{text}: call is yes, no or unknown")
     return name, value == "yes"
   try:
-    number = int(value) if name == "cores" else float(value)
+    number = int(value) if name in ("cores", "clusters") else float(value)
   except ValueError:
     number = -1
   if not math.isfinite(number) or number < (1 if name == "cores" else 0):
-    raise argparse.ArgumentTypeError(f"{text}: expected a number (cores from 1) or unknown")
+    raise argparse.ArgumentTypeError(f"{text}: expected a number (cores from 1, clusters a whole one) or unknown")
   return name, number
 
 
@@ -535,8 +594,8 @@ def say(text):
   print(f"heavy-run: {text}", file=sys.stderr, flush=True)
 
 
-def status(given, settle_seconds):
-  decision = decide(readings(given))
+def status(given, settle_seconds, kind=SMALL):
+  decision = decide(readings(given), kind)
   held, last_grant = {}, None
   if STATE.is_dir():
     with gate():
@@ -569,7 +628,7 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
   started = time.monotonic()
   said = None
   while True:
-    decision = decide(readings(given))
+    decision = decide(readings(given), record["class"])
     with gate():
       held, settling, number, handle = take_slot(decision.slots, record, settle_seconds)
     waited = time.monotonic() - started
@@ -634,16 +693,15 @@ def main():
   if arguments.table:
     print(table())
     return 0
-  if arguments.status:
-    return status(given, arguments.settle)
-
   command = arguments.command[1:] if arguments.command[:1] == ["--"] else arguments.command
+  if arguments.status:
+    return status(given, arguments.settle, classify(command))
   if not command:
     parser.error("a command to run, --status or --table")
   if os.environ.get(INSIDE):
     return run(command)
 
-  record = {"pid": os.getpid(), "holder": os.environ.get("AGENT_NAME") or None, "command": shlex.join(command), "cwd": os.getcwd()}
+  record = {"pid": os.getpid(), "holder": os.environ.get("AGENT_NAME") or None, "command": shlex.join(command), "cwd": os.getcwd(), "class": classify(command)}
   slot = wait_for_slot(given, record, arguments.max_wait, max(0.05, arguments.poll), arguments.settle)
   if slot is None:
     return GAVE_UP

@@ -256,14 +256,25 @@ def admit(kind, available, total, reserved):
   return Admission(Verdict("memory-reserved", "memory reserved", value, f"{sums}, the floor of {floor:.1f} or more: no limit", None), False)
 
 
+def record_class(record):
+  """A held slot's class: the one it recorded, else its command's (an older heavy-run's record), else unknown (None)."""
+  if record.get("class") in RESERVE_GIB:
+    return record["class"]
+  try:
+    return classify(shlex.split(record["command"]))
+  except (KeyError, TypeError, AttributeError, ValueError):
+    return None
+
+
 def reservation(record, now):
   """The GiB a held slot reserves now: its own while within RESERVE_MINUTES of its grant, none after. A slot with no
-  record (a plain flock) or one without a reservation (an older heavy-run) counts as a suite, granted now."""
+  record (a plain flock) counts as a suite granted now, and one without a reservation (an older heavy-run) as its
+  command's class, or a suite."""
   if record is None:
     return RESERVE_GIB[SUITE]
   reserve = record.get("reserve")
   if isinstance(reserve, bool) or not isinstance(reserve, (int, float)):
-    reserve = RESERVE_GIB[SUITE]
+    reserve = RESERVE_GIB.get(record_class(record), RESERVE_GIB[SUITE])
   try:
     granted = float(record.get("since"))
   except (TypeError, ValueError):
@@ -677,7 +688,7 @@ def say(text):
 def reserving(record, now):
   """A held slot's class and reservation, as --status shows it."""
   amount = reservation({**record, "since": now}, now)  # its reservation, whatever its age
-  kind = shown(record.get("class") or "unknown class", 20)
+  kind = record_class(record) or "unknown class"
   try:
     left = float(record.get("since")) + RESERVE_MINUTES * 60 - now
   except (TypeError, ValueError):

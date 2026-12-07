@@ -88,6 +88,14 @@ CLASSES = (
     r"(?:^|\s)pytest(?![\w.-])", r"(?:^|\s)-m\s+unittest\s+discover\b", r"\bdocker\s+(?:buildx\s+)?build\b",
   )),
 )
+# What a grant reserves of memory, by class, in GiB: a slot is granted only while MemAvailable, less the reservations of
+# the slots granted in the last RESERVE_MINUTES and less its own, stays at MEMORY_FLOOR percent of MemTotal or more. A
+# scene's cluster reached 3.3 GiB in its first 2 minutes on 2026-12-07 and kept growing; by RESERVE_MINUTES a run's use
+# shows in MemAvailable itself, so its reservation stops counting (README.md, "The reservations"; #344).
+RESERVE_GIB = {SCENE: 4.0, SUITE: 2.0, SMALL: 0.5}
+RESERVE_MINUTES = 10
+MEMORY_FLOOR = 20
+
 # The throwaway clusters of the scenes: with CLUSTERS_LIMIT of them running, no new scene is granted (#344)
 CLUSTER_PREFIX = "nereus-scn-"
 CLUSTERS_LIMIT = 2
@@ -95,6 +103,7 @@ CLUSTERS_LIMIT = 2
 Verdict = collections.namedtuple("Verdict", "name label value rule limit")  # limit: the most slots, None for no limit
 Decision = collections.namedtuple("Decision", "slots verdicts deciding")
 Settle = collections.namedtuple("Settle", "verdict wait")  # wait: the seconds a new run still waits (inf: unknown)
+Admission = collections.namedtuple("Admission", "verdict holds")  # holds: no new slot for this run
 
 
 def allows(limit):
@@ -221,6 +230,52 @@ def settle(held, since, seconds):
   return Settle(Verdict("last-grant", "last grant", value, f"{seconds:g}s ago or more: no limit", None), 0)
 
 
+def described(kind):
+  return f"a {kind}" if kind != SMALL else "a small command"
+
+
+def admit(kind, available, total, reserved):
+  """Whether the memory lets a run of this class in, after the memory the held slots reserved.
+
+  Pure, as decide is: `available` is the memory available in percent, `total` MemTotal in GiB and `reserved` the GiB
+  the slots granted in the last RESERVE_MINUTES reserved. The run is held while the memory left after them and after its
+  own reservation is under MEMORY_FLOOR percent of the total. An unknown memory never holds: the memory available,
+  unknown, already allows one slot.
+  """
+  if available is None or total is None:
+    return Admission(Verdict("memory-reserved", "memory reserved", "unknown", "unknown: no limit", None), False)
+  request = RESERVE_GIB[kind]
+  available_gib = available * total / 100
+  left = available_gib - reserved - request
+  floor = total * MEMORY_FLOOR / 100
+  sums = f"{available_gib:.1f} GiB available - {reserved:.1f} reserved - {request:.1f} for {described(kind)} = {left:.1f} GiB"
+  value = f"{reserved:.1f} GiB"
+  # Rounded as shown, so a run exactly at the floor is let in whatever the float arithmetic says
+  if round(left, 6) < round(floor, 6):
+    return Admission(Verdict("memory-reserved", "memory reserved", value, f"{sums}, under the floor of {floor:.1f}: no new slot", None), True)
+  return Admission(Verdict("memory-reserved", "memory reserved", value, f"{sums}, the floor of {floor:.1f} or more: no limit", None), False)
+
+
+def reservation(record, now):
+  """The GiB a held slot reserves now: its own while within RESERVE_MINUTES of its grant, none after. A slot with no
+  record (a plain flock) or one without a reservation (an older heavy-run) counts as a suite, granted now."""
+  if record is None:
+    return RESERVE_GIB[SUITE]
+  reserve = record.get("reserve")
+  if isinstance(reserve, bool) or not isinstance(reserve, (int, float)):
+    reserve = RESERVE_GIB[SUITE]
+  try:
+    granted = float(record.get("since"))
+  except (TypeError, ValueError):
+    return reserve
+  return reserve if now - granted < RESERVE_MINUTES * 60 else 0.0
+
+
+def reserved(held, now):
+  """The GiB the held slots reserve now."""
+  return float(sum(reservation(record, now) for record in held.values()))
+
+
 def table():
   """The decision table in markdown, from the same constants decide and settle use."""
   rows = [
@@ -248,6 +303,9 @@ def table():
     ("clusters", f"the running k3d clusters named `{CLUSTER_PREFIX}*`, the scenes' throwaway ones (`docker ps`)", f"{CLUSTERS_LIMIT} or more", "pause for a scene, no limit for the rest"),
     ("", "", f"under {CLUSTERS_LIMIT}", "no limit"),
     ("", "", "unknown", f"{allows(UNKNOWN_ALLOWS)} for a scene, no limit for the rest"),
+    ("memory reserved", f"`MemAvailable` less the memory reserved by the slots granted in the last {RESERVE_MINUTES} minutes and by the run that asks: a scene {RESERVE_GIB[SCENE]:g} GiB, a suite {RESERVE_GIB[SUITE]:g} GiB, anything else {RESERVE_GIB[SMALL]:g} GiB", f"under {MEMORY_FLOOR}% of `MemTotal`", "no new slot"),
+    ("", "", f"{MEMORY_FLOOR}% of `MemTotal` or more", "no limit"),
+    ("", "", "unknown", "no limit"),
     ("last grant", "the time a slot was last granted, kept in the state folder (`last-grant`)", f"under {SETTLE_SECONDS} seconds ago, with a slot held", "no new slot"),
     ("", "", f"{SETTLE_SECONDS} seconds ago or more, or no slot held", "no limit"),
     ("", "", "unknown with a slot held (no time on record, or a slot held by a plain `flock`)", "no new slot"),
@@ -282,6 +340,17 @@ def measure_memory_available():
     return int(fields["MemAvailable"][0]) * 100 / int(fields["MemTotal"][0])
   except (KeyError, IndexError, ValueError, ZeroDivisionError):
     return None
+
+
+def measure_memory_total():
+  """MemTotal of /proc/meminfo, in GiB."""
+  for line in read_text("/proc/meminfo").splitlines():
+    if line.startswith("MemTotal:"):
+      try:
+        return int(line.split()[1]) / 1024 ** 2
+      except (IndexError, ValueError):
+        return None
+  return None
 
 
 def measure_pressure(resource, kind="some", average="avg10"):
@@ -406,6 +475,7 @@ MEASURES = {
   "weekly-reset": None,
   "load": measure_load,
   "memory-available": measure_memory_available,
+  "memory-total": measure_memory_total,
   "cpu-pressure": lambda: measure_pressure("cpu"),
   "memory-pressure": lambda: measure_pressure("memory"),
   "memory-full-pressure": lambda: measure_pressure("memory", "full"),
@@ -510,11 +580,21 @@ def since_last_grant(held):
   return max(0.0, time.time() - granted) if math.isfinite(granted) else None
 
 
-def take_slot(slots, record, settle_seconds):
-  """Under the gate: the held slots, what the last grant says, and the number and the lock of the slot taken, when
-  fewer than `slots` are held and the last grant has settled."""
-  held = held_slots()
+def holding(held, record, settle_seconds, memory):
+  """Under the gate: what holds a new grant back, as a Settle: the last grant while it settles, else the memory
+  reserved when it leaves too little for this run (asked again at the next reading), else nothing (wait 0)."""
   settling = settle(len(held), since_last_grant(held), settle_seconds)
+  if settling.wait:
+    return settling
+  admission = admit(record["class"], memory.get("memory-available"), memory.get("memory-total"), reserved(held, time.time()))
+  return Settle(admission.verdict, math.inf) if admission.holds else settling
+
+
+def take_slot(slots, record, settle_seconds, memory):
+  """Under the gate: the held slots, what holds a grant back, and the number and the lock of the slot taken, when
+  fewer than `slots` are held, the last grant has settled and the memory has room for this run's reservation."""
+  held = held_slots()
+  settling = holding(held, record, settle_seconds, memory)
   number = 0
   while len(held) < slots and not settling.wait:
     number += 1
@@ -523,7 +603,7 @@ def take_slot(slots, record, settle_seconds):
     handle = try_lock(slot_file(number))
     if handle is None:  # taken since the count, by a process that does not use the gate
       held[number] = None
-      settling = settle(len(held), since_last_grant(held), settle_seconds)
+      settling = holding(held, record, settle_seconds, memory)
       continue
     now = round(time.time(), 3)  # one time for the holder's record and for the last grant, so the two read the same
     handle.truncate(0)
@@ -583,7 +663,7 @@ def why(decision, held, settling):
     f"{who(record)} ({shown(record.get('command'))}, {since(record)})" if record else "a lock taken outside heavy-run"
     for _, record in sorted(held.items())
   )
-  waiting = f"waiting: {len(held)} of {plural(decision.slots)} held by {holders}"
+  waiting = f"waiting: {len(held)} of {plural(decision.slots)} held" + (f" by {holders}" if holders else "")
   if len(held) < decision.slots:
     last = settling.verdict
     return f"{waiting}; no new slot because {last.label} {last.value} ({last.rule})"
@@ -594,22 +674,44 @@ def say(text):
   print(f"heavy-run: {text}", file=sys.stderr, flush=True)
 
 
+def reserving(record, now):
+  """A held slot's class and reservation, as --status shows it."""
+  amount = reservation({**record, "since": now}, now)  # its reservation, whatever its age
+  kind = shown(record.get("class") or "unknown class", 20)
+  try:
+    left = float(record.get("since")) + RESERVE_MINUTES * 60 - now
+  except (TypeError, ValueError):
+    left = None
+  if left is None:
+    return f"{kind}: {amount:.1f} GiB reserved"
+  if left <= 0:
+    return f"{kind}: {amount:.1f} GiB, no longer reserved"
+  return f"{kind}: {amount:.1f} GiB reserved for {duration(left)} more"
+
+
 def status(given, settle_seconds, kind=SMALL):
-  decision = decide(readings(given), kind)
+  measured = readings(given)
+  decision = decide(measured, kind)
   held, last_grant = {}, None
   if STATE.is_dir():
     with gate():
       held = held_slots()
       last_grant = since_last_grant(held)
+  now = time.time()
   settling = settle(len(held), last_grant, settle_seconds)
-  verdicts = decision.verdicts + [settling.verdict]
-  # The last grant decides when it is what makes a run wait: a slot is free and the grant has not settled
-  deciding = decision.deciding + ([settling.verdict] if settling.wait and len(held) < decision.slots else [])
+  admission = admit(kind, measured.get("memory-available"), measured.get("memory-total"), reserved(held, now))
+  verdicts = decision.verdicts + [admission.verdict, settling.verdict]
+  # The last grant decides when it is what makes a run wait: a slot is free and the grant has not settled; else the
+  # memory reserved, when it leaves too little for a run of this class
+  free = len(held) < decision.slots
+  deciding = decision.deciding + (
+    [settling.verdict] if settling.wait and free else [admission.verdict] if admission.holds and free else []
+  )
   print(f"Slots: {decision.slots} now{' (paused)' if decision.slots == PAUSE else ''}, {len(held)} held")
   for number, record in sorted(held.items()):
     if record:
       name = f"{who(record)}, pid {record.get('pid')}" if record.get("holder") else who(record)
-      print(f"  slot {number}: {name}, {since(record)}, {shown(record.get('command'))} ({shown(record.get('cwd'))})")
+      print(f"  slot {number}: {name}, {since(record)}, {shown(record.get('command'))} ({shown(record.get('cwd'))}), {reserving(record, now)}")
     else:
       print(f"  slot {number}: held outside heavy-run (a plain flock on its file)")
   print("Readings:")
@@ -628,16 +730,17 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
   started = time.monotonic()
   said = None
   while True:
-    decision = decide(readings(given), record["class"])
+    measured = readings(given)
+    decision = decide(measured, record["class"])
     with gate():
-      held, settling, number, handle = take_slot(decision.slots, record, settle_seconds)
+      held, settling, number, handle = take_slot(decision.slots, record, settle_seconds, measured)
     waited = time.monotonic() - started
     if handle:
       if said is not None:
         say(f"running in slot {number} after {duration(waited)}")
       return number, handle
     settles = len(held) < decision.slots  # a slot is free: the last grant is what makes this run wait
-    reason = (decision.slots, tuple(verdict.name for verdict in decision.deciding), tuple(sorted(held)), settles)
+    reason = (decision.slots, tuple(verdict.name for verdict in decision.deciding), tuple(sorted(held)), settles and settling.verdict.name)
     if reason != said:  # once, and again only when the slots, the readings that decide, the holders or the cause change
       say(why(decision, held, settling))
       said = reason
@@ -701,7 +804,9 @@ def main():
   if os.environ.get(INSIDE):
     return run(command)
 
-  record = {"pid": os.getpid(), "holder": os.environ.get("AGENT_NAME") or None, "command": shlex.join(command), "cwd": os.getcwd(), "class": classify(command)}
+  record = {"pid": os.getpid(), "holder": os.environ.get("AGENT_NAME") or None, "command": shlex.join(command), "cwd": os.getcwd()}
+  record["class"] = classify(command)
+  record["reserve"] = RESERVE_GIB[record["class"]]
   slot = wait_for_slot(given, record, arguments.max_wait, max(0.05, arguments.poll), arguments.settle)
   if slot is None:
     return GAVE_UP

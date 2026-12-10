@@ -591,6 +591,111 @@ class Runs(unittest.TestCase):
     self.assertEqual(result.stdout.splitlines()[0], "Slots: 0 now (paused), 0 held")
     self.assertFalse((self.state / "heavy-run").exists())
 
+  # --- The events log: one JSON line per decision ---
+
+  def events(self, pid=None):
+    path = self.state / "heavy-run" / "events.jsonl"
+    lines = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [line for line in lines if pid is None or line["pid"] == pid]
+
+  def test_a_grant_and_a_release_are_recorded_with_the_decision_and_the_readings(self):
+    result = self.heavy_run("--", "sh", "-c", "exit 3", environment={"AGENT_NAME": "tester"})
+    self.assertEqual(result.returncode, 3)
+    grant, released = self.events()
+    expected = {"holder": "tester", "class": "small", "command": "sh -c 'exit 3'", "slots": 2,
+                "rule": "window forecast 75.0% (50% to 100%: base stays 2)", "readings": CALM}
+    for line, kind in ((grant, "grant"), (released, "release")):
+      with self.subTest(event=kind):
+        self.assertEqual(line["event"], kind)
+        self.assertEqual({name: line[name] for name in expected}, expected)
+        self.assertRegex(line["time"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$")
+        self.assertIsInstance(line["pid"], int)
+        self.assertEqual(line["slot"], 1)
+    self.assertEqual(grant["held"], 0)
+    self.assertLess(grant["waited"], 1)
+    self.assertEqual(released["exit"], 3)
+    self.assertGreaterEqual(released["held_seconds"], 0)
+
+  def test_a_wait_is_recorded_once_while_its_reason_holds_then_the_grant_says_how_long_it_waited(self):
+    self.holder("sleep 2; touch ended", cores=4)
+    result = self.heavy_run("--poll", "0.1", "--", "sh", "-c", "test -e ended", cores=4)
+    self.assertEqual(result.returncode, 0)
+    holder = self.events()[0]["pid"]
+    waiter = [line for line in self.events() if line["pid"] != holder]
+    self.assertEqual([line["event"] for line in waiter], ["wait", "grant", "release"], "a wait line per poll, or none")
+    wait, grant, _ = waiter
+    self.assertEqual((wait["slots"], wait["held"], wait["rule"]), (1, 1, "window forecast 75.0% (50% to 100%: base stays 1)"))
+    self.assertGreater(grant["waited"], 1.0)
+    self.assertEqual(grant["slot"], 1)
+
+  def test_a_wait_for_the_settle_time_names_the_last_grant_as_its_rule(self):
+    self.holder("sleep 5")
+    result = self.heavy_run("--max-wait", "0", "--", "true", settle=30)
+    self.assertEqual(result.returncode, GAVE_UP)
+    wait, gave_up = self.events()[-2:]
+    self.assertEqual((wait["event"], wait["slots"], wait["held"]), ("wait", 2, 1))
+    self.assertRegex(wait["rule"], r"^window forecast 75\.0% \(50% to 100%: base stays 2\); last grant [012]s ago \(under 30s ago, with a slot held: no new slot\)$")
+    self.assertEqual(gave_up["event"], "timeout")
+
+  def test_a_pause_and_a_timeout_are_recorded_and_nothing_ran(self):
+    result = self.heavy_run("--max-wait", "0.3", "--poll", "0.1", "--", "touch", "ran", memory_available=5.0)
+    self.assertEqual(result.returncode, GAVE_UP)
+    paused, gave_up = self.events()
+    self.assertEqual((paused["event"], paused["slots"], paused["rule"]), ("pause", 0, "memory available 5.0% (under 10%: pause)"))
+    self.assertEqual((gave_up["event"], gave_up["slots"]), ("timeout", 0))
+    self.assertGreaterEqual(gave_up["waited"], 0.3)
+
+  def test_the_log_rotates_past_5_mib_keeping_one_generation(self):
+    folder = self.state / "heavy-run"
+    folder.mkdir()
+    old = "x" * (5 * 1024 * 1024) + "\n"
+    (folder / "events.jsonl").write_text(old)
+    self.assertEqual(self.heavy_run("--", "true").returncode, 0)
+    self.assertEqual((folder / "events.jsonl.1").read_text(), old)
+    self.assertEqual([line["event"] for line in self.events()], ["grant", "release"])
+    self.assertEqual(sorted(path.name for path in folder.glob("events*")), ["events.jsonl", "events.jsonl.1"])
+
+  def test_history_prints_the_events_since_the_duration_given(self):
+    self.heavy_run("--", "true", environment={"AGENT_NAME": "tester"})
+    old = {**self.events()[0], "time": "2026-01-01T00:00:00+00:00", "holder": None, "pid": 4242, "slots": 1, "rule": "load per core 2.17 (1.0 or more: at most 1)"}
+    path = self.state / "heavy-run" / "events.jsonl"
+    path.write_text(json.dumps(old) + "\n" + path.read_text() + "not json\n")
+    every = self.heavy_run("--history").stdout.splitlines()
+    self.assertEqual(re.split(r"\s{2,}", every[0]), ["TIME", "EVENT", "WHO", "CLASS", "SLOTS", "WAITED/HELD", "RULE"])
+    self.assertEqual(len(every), 4, "the line that is not JSON is left out")
+    self.assertEqual(re.split(r"\s{2,}", every[1])[1:], ["grant", "pid 4242", "small", "1", "waited 0s", "load per core 2.17 (1.0 or more: at most 1)"])
+    recent = self.heavy_run("--history", "--since", "1h").stdout.splitlines()
+    self.assertEqual(len(recent), 3)
+    self.assertRegex(recent[1], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d  grant ")
+    self.assertEqual(re.split(r"\s{2,}", recent[1])[1:6], ["grant", "tester", "small", "2", "waited 0s"])
+    self.assertEqual(re.split(r"\s{2,}", recent[2])[1:6], ["release", "tester", "small", "2", "held 0s, exit 0"])
+
+  def test_history_reads_the_rotated_generation_first(self):
+    self.heavy_run("--", "true")
+    folder = self.state / "heavy-run"
+    (folder / "events.jsonl").rename(folder / "events.jsonl.1")
+    self.heavy_run("--", "false")
+    self.assertEqual([line.split()[2] for line in self.heavy_run("--history").stdout.splitlines()[1:]], ["grant", "release", "grant", "release"])
+
+  def test_history_refuses_a_duration_it_cannot_read(self):
+    result = self.heavy_run("--history", "--since", "soon")
+    self.assertEqual(result.returncode, 2)
+    self.assertIn("soon", result.stderr)
+
+  def test_status_table_and_history_write_no_event(self):
+    self.heavy_run("--", "true")
+    path = self.state / "heavy-run" / "events.jsonl"
+    before = path.read_bytes()
+    for arguments in (("--status",), ("--table",), ("--history",), ("--status", "--", "make", "test")):
+      with self.subTest(arguments=arguments):
+        self.assertEqual(self.heavy_run(*arguments).returncode, 0)
+        self.assertEqual(path.read_bytes(), before)
+
+  def test_history_of_a_machine_that_never_ran_one_writes_nothing(self):
+    result = self.heavy_run("--history")
+    self.assertEqual((result.returncode, result.stdout.split()), (0, ["TIME", "EVENT", "WHO", "CLASS", "SLOTS", "WAITED/HELD", "RULE"]))
+    self.assertFalse((self.state / "heavy-run").exists())
+
   def test_a_killed_holder_leaves_no_slot_taken(self):
     holder = self.holder("sleep 30")
     self.assertIn("Slots: 2 now, 1 held", self.heavy_run("--status").stdout)

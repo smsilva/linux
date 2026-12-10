@@ -5,6 +5,7 @@
   heavy-run --status       the slots now, who holds them, and each reading with the rule it triggered
   heavy-run --status -- <command...>   the same, for a run of that command's class (scene, suite or small)
   heavy-run --table        the decision table, as claude/heavy-run/README.md shows it
+  heavy-run --history [--since <duration>]   the decisions recorded: when the slots were fewer, why, and the waits
 
 How many slots there are is a pure function of the readings (decide): the cores, the forecast of Claude's 5-hour usage
 window, the weekly window's reset and forecast, the load average, the memory available, the kernel's pressure stall information and a call in progress. The
@@ -13,7 +14,8 @@ settle time while a slot is held (settle, pure as well), since the readings take
 started. The reasons are in claude/heavy-run/README.md.
 
 A slot is an exclusive flock on ${XDG_STATE_HOME:-~/.local/state}/heavy-run/slot-<n>.lock: the kernel drops it when
-the holder dies, so a killed run never leaves a slot taken. The time of the last grant is in last-grant, next to them.
+the holder dies, so a killed run never leaves a slot taken. The time of the last grant is in last-grant, next to them,
+and every decision (grant, wait, pause, release, timeout) is one JSON line of events.jsonl, which --history reads.
 
 Exit codes: the command's own; 75 when --max-wait passed with no slot, 73 when the state folder cannot be written (the
 command did not run in either case).
@@ -24,12 +26,14 @@ Examples:
   heavy-run --max-wait 600 -- make lint test
   heavy-run --status
   heavy-run --status --reading load=62 --reading call=yes
+  heavy-run --history --since 6h
 """
 
 import argparse
 import collections
 import contextlib
 import ctypes
+import datetime
 import fcntl
 import json
 import math
@@ -46,6 +50,10 @@ import time
 DIRECTORY = pathlib.Path(__file__).resolve().parent
 STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state") / "heavy-run"
 LAST_GRANT = STATE / "last-grant"  # the time a slot was last granted, in epoch seconds
+# Every decision, one JSON line each (grant, wait, pause, release, timeout), read by --history; past EVENTS_BYTES it
+# moves to events.jsonl.1, one generation kept
+EVENTS = STATE / "events.jsonl"
+EVENTS_BYTES = 5 * 1024 * 1024
 INSIDE = "HEAVY_RUN_SLOT"  # set for the command: a heavy-run started inside it is covered by its slot
 GAVE_UP = 75               # EX_TEMPFAIL
 NO_STATE = 73              # EX_CANTCREAT
@@ -638,6 +646,77 @@ def release(handle):
   handle.close()
 
 
+# --- The events log ---
+
+def rules(decision, held, settling):
+  """The rules that decided, each as `label value (rule)`: the readings that gave the number of slots and, when a slot
+  is free and a run still waits, what holds it back (the last grant or the memory reserved): what --status marks."""
+  verdicts = list(decision.deciding)
+  if decision.slots != PAUSE and len(held) < decision.slots and settling.wait:
+    verdicts.append(settling.verdict)
+  return "; ".join(f"{verdict.label} {verdict.value} ({verdict.rule})" for verdict in verdicts)
+
+
+def decided(record, decision, held, settling, measured):
+  """What every line of a run says about the decision: who asks, for what, and what the readings gave."""
+  return {
+    "pid": record["pid"], "holder": record["holder"], "class": record["class"], "command": record["command"],
+    "slots": decision.slots, "rule": rules(decision, held, settling), "readings": measured,
+  }
+
+
+def record_event(kind, fields):
+  """Under the gate: appends one line to the events log, moving it to events.jsonl.1 first once it passes
+  EVENTS_BYTES. A log that cannot be written says so and never stops a run."""
+  line = {"time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "event": kind, **fields}
+  try:
+    if EVENTS.exists() and EVENTS.stat().st_size >= EVENTS_BYTES:
+      os.replace(EVENTS, EVENTS.with_name(EVENTS.name + ".1"))
+    with open(EVENTS, "a") as log:
+      log.write(json.dumps(line) + "\n")
+  except OSError as error:
+    say(f"cannot record the {kind} in {EVENTS}: {error.strerror}")
+
+
+def seconds_of(text):
+  """A --since value: a number of seconds, or one with s, m, h or d."""
+  match = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", text)
+  if not match:
+    raise argparse.ArgumentTypeError(f"{text}: expected a duration such as 90s, 30m, 6h or 2d")
+  return float(match.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)]
+
+
+def history(since=None):
+  """The events log as a table, the rotated generation first; with since, only the last that many seconds. Reads only."""
+  rows = [("TIME", "EVENT", "WHO", "CLASS", "SLOTS", "WAITED/HELD", "RULE")]
+  oldest = None if since is None else datetime.datetime.now().astimezone() - datetime.timedelta(seconds=since)
+  for path in (EVENTS.with_name(EVENTS.name + ".1"), EVENTS):
+    try:
+      lines = path.read_text().splitlines()
+    except OSError:
+      continue
+    for text in lines:
+      try:
+        line = json.loads(text)
+        moment = datetime.datetime.fromisoformat(line["time"]).astimezone()
+      except (ValueError, KeyError, TypeError):
+        continue
+      if oldest and moment < oldest:
+        continue
+      if line.get("event") == "release":
+        spent = f"held {duration(line.get('held_seconds') or 0)}, exit {line.get('exit')}"
+      else:
+        spent = f"waited {duration(line.get('waited') or 0)}"
+      rows.append((
+        moment.strftime("%Y-%m-%d %H:%M:%S"), shown(line.get("event"), 10), who(line), shown(line.get("class"), 10),
+        str(line.get("slots")), spent, shown(line.get("rule"), 200),
+      ))
+  widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]) - 1)]
+  for row in rows:
+    print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)) + "  " + row[-1])
+  return 0
+
+
 # --- What it prints ---
 
 def shown(text, limit=80):
@@ -742,7 +821,8 @@ def status(given, settle_seconds, kind=SMALL):
 # --- The run ---
 
 def wait_for_slot(given, record, max_wait, poll, settle_seconds):
-  """The number and the lock of the slot taken, or None when max_wait passed with none."""
+  """The number and the lock of the slot taken, with what the decision said for the events log, or None when max_wait
+  passed with none. Each grant, each change of the reason to wait and a timeout are recorded under the gate."""
   started = time.monotonic()
   said = None
   while True:
@@ -750,17 +830,26 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
     decision = decide(measured, record["class"])
     with gate():
       held, settling, number, handle = take_slot(decision.slots, record, settle_seconds, measured)
-    waited = time.monotonic() - started
+      waited = time.monotonic() - started
+      fields = decided(record, decision, held, settling, measured)
+      settles = len(held) < decision.slots  # a slot is free: the last grant is what makes this run wait
+      reason = (decision.slots, tuple(verdict.name for verdict in decision.deciding), tuple(sorted(held)), settles and settling.verdict.name)
+      spent = {"held": len(held), "waited": round(waited, 1)}
+      if handle:
+        record_event("grant", {**fields, "slot": number, **spent})
+      elif reason != said:
+        record_event("pause" if decision.slots == PAUSE else "wait", {**fields, **spent})
+      gave_up = not handle and max_wait is not None and waited >= max_wait
+      if gave_up:
+        record_event("timeout", {**fields, **spent})
     if handle:
       if said is not None:
         say(f"running in slot {number} after {duration(waited)}")
-      return number, handle
-    settles = len(held) < decision.slots  # a slot is free: the last grant is what makes this run wait
-    reason = (decision.slots, tuple(verdict.name for verdict in decision.deciding), tuple(sorted(held)), settles and settling.verdict.name)
+      return number, handle, fields
     if reason != said:  # once, and again only when the slots, the readings that decide, the holders or the cause change
       say(why(decision, held, settling))
       said = reason
-    if max_wait is not None and waited >= max_wait:
+    if gave_up:
       say(f"gave up after {duration(waited)} with no slot; the command did not run")
       return None
     pause = max(0.05, min(poll, settling.wait)) if settles else poll  # a settling grant is asked again when it ends
@@ -871,6 +960,8 @@ def main():
   parser = argparse.ArgumentParser(prog="heavy-run", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--status", action="store_true", help="print the slots now, who holds them, and each reading with the rule it triggered")
   parser.add_argument("--table", action="store_true", help="print the decision table in markdown")
+  parser.add_argument("--history", action="store_true", help="print the decisions recorded in the events log: when the slots were fewer, why, and how long each run waited and held its slot")
+  parser.add_argument("--since", type=seconds_of, metavar="<duration>", help="with --history, only the last <duration> (90s, 30m, 6h, 2d)")
   parser.add_argument("--max-wait", type=float, metavar="<seconds>", help="give up after waiting this long and exit 75 without running (default: wait for as long as it takes; 0: run now or not at all)")
   parser.add_argument("--poll", type=float, default=5.0, metavar="<seconds>", help="how often a waiting run reads the machine again (default: 5)")
   parser.add_argument("--settle", type=float, default=SETTLE_SECONDS, metavar="<seconds>", help=f"the settle time after a grant, for tests (default: {SETTLE_SECONDS}; 0: none)")
@@ -887,6 +978,8 @@ def main():
   if arguments.table:
     print(table())
     return 0
+  if arguments.history:
+    return history(arguments.since)
   command = arguments.command[1:] if arguments.command[:1] == ["--"] else arguments.command
   if arguments.status:
     return status(given, arguments.settle, classify(command))
@@ -903,11 +996,15 @@ def main():
   slot = wait_for_slot(given, record, arguments.max_wait, max(0.05, arguments.poll), arguments.settle)
   if slot is None:
     return GAVE_UP
-  number, handle = slot
+  number, handle, fields = slot
+  granted, code = time.monotonic(), None
   try:
-    return run(command, {**os.environ, INSIDE: str(number)})
+    code = run(command, {**os.environ, INSIDE: str(number)})
+    return code
   finally:
     release(handle)
+    with gate():
+      record_event("release", {**fields, "slot": number, "held_seconds": round(time.monotonic() - granted, 1), "exit": code})
 
 
 if __name__ == "__main__":

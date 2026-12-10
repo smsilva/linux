@@ -16,6 +16,9 @@ heavy-run --status
 
 # What the table says for readings you give instead of measuring
 heavy-run --status --reading load=62 --reading call=yes
+
+# The decisions of the last 6 hours: when the slots were fewer, why, and how long each run waited
+heavy-run --history --since 6h
 ```
 
 A run that gets a slot at once prints nothing of its own. A run that waits says why on stderr, in one line, and again only when the reason changes:
@@ -55,6 +58,21 @@ Readings:
 ```
 
 `<- decides` marks the readings that give the number of slots, and the last grant or the memory reserved when it is what makes a run wait. `heavy-run --status -- <command>` reads the clusters and the memory reserved for that command's class.
+
+## The history
+
+`heavy-run` records every decision it makes, so one can answer later when and why the slots were fewer and how long each run waited (smsilva/linux#347). Each event is one JSON line of `events.jsonl` in the state folder, appended under the gate: `grant` (the slot, the slots held and the seconds waited since the run first asked), `wait` and `pause` (once, and again only when the reason changes, as the line on stderr), `release` (the seconds the slot was held and the command's exit code) and `timeout` (`--max-wait` passed). Every line has the time with its offset, the pid, the session's name (`AGENT_NAME`, as `--status` shows the holder), the command's class and its command line, the slots the decision gave, the rule that decided (the rows `--status` marks with `<- decides`, joined by `; `) and every reading. Past 5 MiB the file moves to `events.jsonl.1`, one generation kept (`EVENTS_BYTES`). A log that cannot be written says so on stderr and never stops a run.
+
+`heavy-run --history` prints the log as a table, the older generation first; `--since <duration>` (`90s`, `30m`, `6h`, `2d`) keeps the last part of it. It reads only:
+
+```text
+TIME                 EVENT    WHO     CLASS  SLOTS  WAITED/HELD         RULE
+2026-12-10 10:42:07  wait     enkidu  suite  1      waited 0s           load per core 1.12 (1.0 or more: at most 1)
+2026-12-10 10:44:31  grant    enkidu  suite  2      waited 2m24s        window forecast 75.0% (50% to 100%: base stays 2)
+2026-12-10 10:51:02  release  enkidu  suite  2      held 6m31s, exit 0  window forecast 75.0% (50% to 100%: base stays 2)
+```
+
+A `release` repeats the decision of its `grant`.
 
 ## The table
 
@@ -184,6 +202,6 @@ The lock is `flock(2)` and the readings are the kernel's (`/proc/loadavg`, `/pro
 
 ## Machine effects
 
-- `~/.local/state/heavy-run/` holds `gate.lock`, `last-grant` and one `slot-<n>.lock` per slot ever taken, created by the first run; `--status` and `--table` write nothing. To undo, with no run in progress: `rm --recursive ~/.local/state/heavy-run`.
+- `~/.local/state/heavy-run/` holds `gate.lock`, `last-grant`, one `slot-<n>.lock` per slot ever taken and the events log (`events.jsonl`, at most 5 MiB, and `events.jsonl.1`), created by the first run; `--status`, `--table` and `--history` write nothing. To undo, with no run in progress: `rm --recursive ~/.local/state/heavy-run`.
 - The hook is one entry of `claude/settings.json`, in force once `~/.claude/settings.json` has it; to undo, remove it.
 - No timer, no service and no package.

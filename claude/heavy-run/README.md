@@ -52,6 +52,8 @@ Readings:
   memory pressure 60s   0.0%                     under 10%: no limit
   io pressure           1.9%                     under 40%: no limit
   call                  no                       no call: no limit
+  cluster ceiling       3                        learned from the scenes' runs, 1 to 5
+  cluster limit         3                        lowest of memory 3 (11.7 GiB over the floor at 4.0 GiB a cluster: 2 more than 1 running), ceiling 3
   clusters              1                        not a scene: no limit
   memory reserved       4.0 GiB                  18.1 GiB available - 4.0 reserved - 0.5 for a small command = 13.6 GiB, the floor of 6.4 or more: no limit
   last grant            2s ago                   under 90s ago, with a slot held: no new slot  <- decides
@@ -73,7 +75,6 @@ TIME                 EVENT    WHO     CLASS  SLOTS  WAITED/HELD         RULE
 ```
 
 A `release` repeats the decision of its `grant`.
-
 ## The table
 
 The number of slots is a pure function of the readings (`decide` in the script): the same readings always give the same number, the tests give it readings and check the number, and no model takes part. The window moves the base by one, each machine reading says the most slots it allows, and the number is the lowest of them. The last row is not a number: it holds a new grant back after the last one ([the settle time](#the-settle-time)). `heavy-run --table` prints this table from the constants the functions use, and a test fails when the two differ:
@@ -116,8 +117,14 @@ The number of slots is a pure function of the readings (`decide` in the script):
 | call | an audio capture stream running in PipeWire (`pw-dump`): the microphone in use | yes | at most 1 |
 |  |  | no | no limit |
 |  |  | unknown | at most 1 |
-| clusters | the running k3d clusters named `nereus-scn-*`, the scenes' throwaway ones (`docker ps`) | 3 or more | pause for a scene, no limit for the rest |
-|  |  | under 3 | no limit |
+| cluster ceiling | the most scene clusters the scenes' runs have shown the machine holds, kept in the state folder (`cluster-ceiling.json`): one under the clusters of a run with an OOM kill or a memory pause, one step up after 3 clean runs at it, 6 hours or more after the last lowering | 1 to 5 | the cluster limit's top |
+|  |  | never learned (no file) | 3 |
+|  |  | unknown (a file it cannot read) | 1 |
+| cluster limit | the lowest of the clusters running plus those the memory over 20% of `MemTotal` fits, each the larger of 4 GiB and the running ones' average (their containers' cgroups: `memory.current` less `inactive_file`), and the cluster ceiling | known | that number, at least 1 |
+|  |  | memory pressure 60s 5% or more, cpu pressure 40% or more, load per core 1.0 or more, or one of them unknown | the clusters running, at least 1 |
+|  |  | memory or ceiling unknown | 1 |
+| clusters | the running k3d clusters named `nereus-scn-*`, the scenes' throwaway ones (`docker ps`) | the cluster limit or more | pause for a scene, no limit for the rest |
+|  |  | under the cluster limit | no limit |
 |  |  | unknown | at most 1 for a scene, no limit for the rest |
 | memory reserved | `MemAvailable` less the memory reserved by the slots granted in the last 10 minutes and by the run that asks: a scene 4 GiB, a suite 2 GiB, anything else 0.5 GiB | under 20% of `MemTotal` | no new slot |
 |  |  | 20% of `MemTotal` or more | no limit |
@@ -139,13 +146,28 @@ The number of slots is a pure function of the readings (`decide` in the script):
 - **A call** is the second reading picked, since a call was what the load broke: any running audio capture stream counts, which is what Zoom or a meeting in the browser holds. A dictation holds one too while it records, at the cost of a short wait. Streams are counted, never named: a stream's name is whatever its program chose.
 - **The window forecast** is the one `claude-status-line` saves on each render to `five-hour.json` (the usage so far over the share of the window gone), read through `claude-usage-5h`, which owns what a fresh reading is. Above 100% the window would run out before its reset; under 50%, twice the pace would still fit. It is saved only while the status line shows the 5-hour segment (`claude-status-line-limits`).
 - **The weekly window** is the reading `claude-status-line` saves on each render to `weekly.json` (the usage so far and the reset, whatever segments are shown), as `claude-usage-plan` reads it, unknown when older than 10 minutes; its forecast at the reset is `claude-usage-forecast`'s, which counts the days off. The next reset is read in one function (`measure_weekly_reset`), which returns it with its use (`spend` lifts the 5-hour penalty, `strict` changes nothing; the saved reading is a `spend` one): the place for a second source, the resets registered in Nereus's usage reef (getnereus/nereus#2751).
-- **The clusters** are the running k3d clusters named `nereus-scn-*`, the throwaway ones Nereus's scenes bring up, counted by their server containers' labels (`docker ps --filter label=app=k3d --filter label=k3d.role=server`, at most 5 seconds; unknown when `docker` is missing or fails). A scene's cluster grows for minutes after the settle time (3.3 GiB in its first 2 minutes on 2026-12-07, and still growing), so with 3 of them running no new scene starts (`CLUSTERS_LIMIT`); the other commands still do. The limit was 2 until 2026-12-11, when the owner raised it to 3 to see how the machine holds (a scene had waited an hour behind two others with memory to spare); `heavy-run --history` records each decision, to read back if the machine is overloaded again. An unknown count lets one scene run at a time. The kept cluster (`nereus`, 5 to 10 GB) is not counted: it is there all day.
+- **The clusters** are the running k3d clusters named `nereus-scn-*`, the throwaway ones Nereus's scenes bring up, counted by their server containers' labels (`docker ps --no-trunc --filter label=app=k3d`, at most 5 seconds; unknown when `docker` is missing or fails). A scene's cluster grows for minutes after the settle time (3.3 GiB in its first 2 minutes on 2026-12-07, and still growing), so with the [cluster limit](#the-cluster-limit) of them running no new scene starts; the other commands still do. An unknown count lets one scene run at a time. The kept cluster (`nereus`, 5 to 10 GB) is not counted: it is there all day.
+- **The cluster memory** is what the scene clusters' containers hold, read from their cgroups (`memory.current` less `inactive_file` of `memory.stat` under `/sys/fs/cgroup/system.slice/docker-<id>.scope`, as `docker stats` counts it), with no `docker stats` call: the same `docker ps` gives the ids. Unknown when a container's cgroup cannot be read.
 - **The class of a command** comes from its words (`classify`, the patterns in `CLASSES` at the top of the script): a scene is `make scene-*`, `test/scene-*` or `k3d cluster create`; a suite is `make` with `test`, `lint`, `checks`, `deck-test`, `docs-build` or `shellcheck`, a `pytest`, a `unittest discover` or a `docker build`; anything else is small. The slot file records it, and `heavy-run --status -- <command>` shows the readings for that command's class.
 - **Not read:** the power source and the temperature. Neither took part in the incident, and a processor slowed down by heat already shows as load and pressure.
 
 The thresholds come from the machine on 2026-12-03 (8 cores, 32 GB). With one suite running under the agreed lock, over 3 minutes: load 21.6 to 28.9 (2.7 to 3.6 per core), cpu pressure 46% to 62%, io pressure 12% to 26%. With no run under the lock, over 20 seconds: load 3.3 to 4.0 (0.41 to 0.50 per core), cpu pressure 2% to 5%, io pressure 1% to 2%. Memory pressure stayed at 0% and the memory available between 59% and 64% in both. So one suite alone passes "1.0 per core" and "40% of cpu pressure": while it runs the next one waits, and two lighter commands may run together. They are constants at the top of the script. On 2026-12-07 the owner raised the load's step to two slots from 0.5 to 0.7 per core (16 cores now): five runs at 0.62 per core left the machine calm, with cpu pressure at 7% and io pressure under 1%. The same day, late morning, the load average peaked around 530 on 16 cores and memory ran short (k3d scenes and browser test suites at once), so the owner lowered it to 0.6.
 
 That overload (smsilva/linux#344) is what the reservations, the clusters, the earlier memory pressure rows and the process group come from. The load average reached about 530 on the 16-core, 31 GB machine, with the journal logging memory pressure from 10:53 to 11:02, while until 10:50 the load had stayed at 0.4 to 1.1 per core: the queue was tasks waiting on memory and swap, not on the processor. Five slots were held at 10:42, under every threshold, with the kept cluster (5 to 10 GB) and throwaway scene clusters growing after their grants, which the instant readings counted only against new grants; and a `make scene-presentations` whose heavy-run had been killed kept running, with its cluster, in no slot.
+
+## The cluster limit
+
+The number of scene clusters a new scene may join follows the machine (`cluster_limit` in the script, pure as `decide` is, which calls it). Until 2026-12-11 it was a constant, 2 and then 3; a scene had waited an hour behind two others with memory to spare, and three clusters on a busy day may be one too many. The limit is the lowest of:
+
+- **The memory:** the clusters running plus those that fit in the memory over the floor (`MemAvailable` less 20% of `MemTotal`, the reservations' floor), each new one counted at the larger of 4 GiB (a scene's reservation) and the running clusters' average. Three clusters holding 18 GiB count 6 GiB each; a young cluster still counts 4.
+- **The pressure and the load:** with `some avg60` of memory pressure at 5% or more (half of the row that holds one slot), cpu pressure at 40% or more or the load at 1.0 per core or more, or any of them unknown, no new cluster: the limit is the clusters running.
+- **The [cluster ceiling](#the-cluster-ceiling),** learned from the scenes' runs.
+
+It is never under 1, so a scene on a machine with no scene cluster is held only by the rows every run meets (the memory available, the memory reserved). An unknown memory or ceiling allows 1. `--status` shows the limit with each part in the row `cluster limit`, and when the clusters pause a scene the rows `cluster limit` and, when it gave the limit, `cluster ceiling` decide with them, on stderr and in the events log.
+
+## The cluster ceiling
+
+The top of the cluster limit, kept in `cluster-ceiling.json` in the state folder and read as one more reading of `decide`. Never learned (no file), it is 3, the owner's fixed limit until 2026-12-11; a file it cannot read is unknown, and the limit is 1; a ceiling out of bounds is held to 1 to 5 (`CLUSTERS_MAX`).
 
 ## The settle time
 
@@ -202,6 +224,6 @@ The lock is `flock(2)` and the readings are the kernel's (`/proc/loadavg`, `/pro
 
 ## Machine effects
 
-- `~/.local/state/heavy-run/` holds `gate.lock`, `last-grant`, one `slot-<n>.lock` per slot ever taken and the events log (`events.jsonl`, at most 5 MiB, and `events.jsonl.1`), created by the first run; `--status`, `--table` and `--history` write nothing. To undo, with no run in progress: `rm --recursive ~/.local/state/heavy-run`.
+- `~/.local/state/heavy-run/` holds `gate.lock`, `last-grant`, `cluster-ceiling.json` (once a scene has taught it), one `slot-<n>.lock` per slot ever taken and the events log (`events.jsonl`, at most 5 MiB, and `events.jsonl.1`), created by the first run; `--status`, `--table` and `--history` write nothing. To undo, with no run in progress: `rm --recursive ~/.local/state/heavy-run`.
 - The hook is one entry of `claude/settings.json`, in force once `~/.claude/settings.json` has it; to undo, remove it.
 - No timer, no service and no package.

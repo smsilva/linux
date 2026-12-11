@@ -42,7 +42,10 @@ CALM = {
   "io-pressure": 2.0,
   "call": False,
   "clusters": 0,
+  "cluster-memory": 0.0,
+  "cluster-ceiling": 3,
 }
+OMIT = ...  # a reading left out of --reading, so the run measures it (the learned ceiling, in its own state folder)
 
 
 def with_changes(changes):
@@ -203,13 +206,70 @@ class Decision(unittest.TestCase):
     self.assertEqual(self.heavy_run.decide(with_changes({"clusters": 2}), scene).slots, 2)
     decision = self.heavy_run.decide(with_changes({"clusters": 3}), scene)
     self.assertEqual(decision.slots, 0)
-    self.assertEqual([(verdict.name, verdict.value, verdict.rule) for verdict in decision.deciding], [("clusters", "3", "3 or more, a scene: pause")])
+    self.assertEqual([(verdict.name, verdict.value) for verdict in decision.deciding], [("cluster-ceiling", "3"), ("cluster-limit", "3"), ("clusters", "3")])
+    self.assertEqual(decision.deciding[-1].rule, "3 or more, a scene: pause")
     self.assertEqual(self.heavy_run.decide(with_changes({"clusters": 5}), self.heavy_run.SUITE).slots, 2)
     self.assertEqual(self.slots(clusters=5), 2, "a small command")
     rules = {verdict.name: verdict.rule for verdict in self.decide(clusters=5).verdicts}
     self.assertEqual(rules["clusters"], "not a scene: no limit")
     self.assertEqual(self.heavy_run.decide(with_changes({"clusters": None}), scene).slots, 1, "unknown allows one scene")
     self.assertEqual(self.heavy_run.decide(with_changes({"clusters": None}), self.heavy_run.SUITE).slots, 2)
+
+  def scene(self, **changes):
+    return self.heavy_run.decide(with_changes(changes), self.heavy_run.SCENE)
+
+  def limit(self, **changes):
+    verdict = {verdict.name: verdict for verdict in self.scene(**changes).verdicts}["cluster-limit"]
+    return int(verdict.value), verdict.rule
+
+  def test_the_cluster_limit_is_what_the_memory_over_the_floor_fits_on_top_of_the_clusters_running(self):
+    # 60% of 32 GiB is 19.2 available, 12.8 over the floor of 6.4: three clusters of 4 GiB
+    self.assertEqual(self.limit(cluster_ceiling=5), (3, "lowest of memory 3 (12.8 GiB over the floor at 4.0 GiB a cluster: 3 more than 0 running), ceiling 5"))
+    self.assertEqual(self.limit(cluster_ceiling=5, memory_available=40.0)[0], 1, "6.4 GiB over the floor: one more")
+    # Two running clusters holding 12 GiB are 6 GiB each: two more fit
+    self.assertEqual(self.limit(cluster_ceiling=5, clusters=2, cluster_memory=12.0),
+                     (4, "lowest of memory 4 (12.8 GiB over the floor at 6.0 GiB a cluster: 2 more than 2 running), ceiling 5"))
+    self.assertEqual(self.scene(cluster_ceiling=5, clusters=3, cluster_memory=9.0).slots, 2, "three small clusters and room for more: a fourth scene runs")
+    self.assertEqual(self.limit(cluster_ceiling=5, clusters=2, cluster_memory=2.0)[0], 5, "a cluster counts at least 4 GiB, however young")
+
+  def test_the_ceiling_bounds_the_cluster_limit(self):
+    self.assertEqual(self.limit(cluster_ceiling=2), (2, "lowest of memory 3 (12.8 GiB over the floor at 4.0 GiB a cluster: 3 more than 0 running), ceiling 2"))
+    self.assertEqual(self.scene(cluster_ceiling=2, clusters=2).slots, self.heavy_run.PAUSE)
+
+  def test_the_cluster_limit_is_never_under_one(self):
+    # 26% of 32 GiB is 8.3 available, 1.9 over the floor: no cluster fits, and one scene still runs on an empty machine
+    self.assertEqual(self.limit(memory_available=26.0), (1, "lowest of memory 0 (1.9 GiB over the floor at 4.0 GiB a cluster: 0 more than 0 running), ceiling 3, at least 1"))
+    self.assertEqual(self.scene(memory_available=26.0).slots, 2)
+    self.assertEqual(self.scene(memory_available=26.0, clusters=1).slots, self.heavy_run.PAUSE)
+
+  def test_pressure_or_load_holds_the_clusters_at_those_running(self):
+    for changes, part in (
+      ({"cpu_pressure": 45.0}, "cpu pressure 45.0% (40% or more: 2 running)"),
+      ({"memory_pressure_60": 6.0}, "memory pressure 60s 6.0% (5% or more: 2 running)"),
+      ({"load": 8.0}, "load per core 1.00 (1.0 or more: 2 running)"),
+      ({"cpu_pressure": None}, "cpu pressure unknown (2 running)"),
+    ):
+      with self.subTest(changes=changes):
+        limit, rule = self.limit(cluster_ceiling=5, clusters=2, cluster_memory=8.0, **changes)
+        self.assertEqual(limit, 2)
+        self.assertIn(part, rule)
+        self.assertEqual(self.scene(cluster_ceiling=5, clusters=2, cluster_memory=8.0, **changes).slots, self.heavy_run.PAUSE)
+    self.assertEqual(self.limit(cluster_ceiling=5, memory_pressure_60=4.9, cpu_pressure=39.0)[0], 3, "under the thresholds: the memory decides")
+
+  def test_an_unknown_cluster_reading_never_raises_the_limit(self):
+    self.assertEqual(self.limit(memory_available=None), (1, "lowest of memory unknown (1), ceiling 3"))
+    self.assertEqual(self.limit(cluster_ceiling=None)[0], 1)
+    self.assertIn("ceiling unknown (1)", self.limit(cluster_ceiling=None)[1])
+    self.assertEqual(self.limit(cluster_ceiling=5, clusters=2, cluster_memory=None)[0], 5, "an unknown cluster memory counts 4 GiB a cluster")
+    for changes in ({}, {"cluster_memory": 3.0}, {"cluster_memory": None}, {"memory_available": None}, {"cluster_ceiling": None}):
+      with self.subTest(changes=changes):
+        known = self.limit(cluster_ceiling=5, clusters=1, cluster_memory=8.0)[0]
+        self.assertLessEqual(self.limit(**{"cluster_ceiling": 5, "clusters": 1, "cluster_memory": 8.0, **changes})[0], max(known, 5))
+
+  def test_a_suite_or_a_small_command_never_waits_for_the_cluster_limit(self):
+    for kind in (self.heavy_run.SUITE, self.heavy_run.SMALL):
+      with self.subTest(kind=kind):
+        self.assertEqual(self.heavy_run.decide(with_changes({"clusters": 4, "cluster_ceiling": 1, "memory_available": 26.0}), kind).slots, 2)
 
   def test_the_class_of_a_command(self):
     classes = {
@@ -400,6 +460,8 @@ class Runs(unittest.TestCase):
   def readings(self, **changes):
     arguments = []
     for name, value in with_changes(changes).items():
+      if value is OMIT:
+        continue
       text = "unknown" if value is None else "yes" if value is True else "no" if value is False else str(value)
       arguments += ["--reading", f"{name}={text}"]
     return arguments
@@ -566,7 +628,7 @@ class Runs(unittest.TestCase):
     lines = result.stdout.splitlines()
     self.assertEqual(lines[0], "Slots: 1 now, 1 held")
     self.assertRegex(lines[1], rf"^  slot 1: tester, pid {holder.pid}, \d+s, sh -c 'touch started; sleep 5' \({self.work}\), small: 0\.5 GiB reserved for \d+m\d+s more$")
-    self.assertEqual(lines[2:16], [
+    self.assertEqual(lines[2:18], [
       "Readings:",
       "  cores                 8                       base 2",
       "  window forecast       75.0%                   50% to 100%: base stays 2",
@@ -579,12 +641,14 @@ class Runs(unittest.TestCase):
       "  memory pressure 60s   0.0%                    under 10%: no limit",
       "  io pressure           2.0%                    under 40%: no limit",
       "  call                  yes                     a call in progress: at most 1  <- decides",
+      "  cluster ceiling       3                       learned from the scenes' runs, 1 to 5",
+      "  cluster limit         1                       lowest of memory 3 (12.8 GiB over the floor at 4.0 GiB a cluster: 3 more than 0 running), load per core 2.17 (1.0 or more: 0 running), ceiling 3, at least 1",
       "  clusters              0                       not a scene: no limit",
       "  memory reserved       0.5 GiB                 19.2 GiB available - 0.5 reserved - 0.5 for a small command = 18.2 GiB, the floor of 6.4 or more: no limit",
     ])
     # The one slot is held, so the readings decide the wait and the last grant's row has no mark
-    self.assertRegex(lines[16], r"^  last grant            \ds ago                  under 90s ago, with a slot held: no new slot$")
-    self.assertEqual(len(lines), 17)
+    self.assertRegex(lines[18], r"^  last grant            \ds ago                  under 90s ago, with a slot held: no new slot$")
+    self.assertEqual(len(lines), 19)
 
   def test_status_of_a_machine_that_never_ran_one_writes_nothing(self):
     result = self.heavy_run("--status", memory_pressure=45.0)
@@ -771,7 +835,7 @@ class Runs(unittest.TestCase):
     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "inner\n", ""))
 
   def test_an_unknown_reading_name_or_value_is_refused(self):
-    for reading in ("temperature=40", "load=high", "load=nan", "load=-1", "call=maybe", "cores=0", "load", "clusters=1.5", "clusters=-1"):
+    for reading in ("cluster-ceiling=0", "cluster-ceiling=1.5", "cluster-memory=-1", "temperature=40", "load=high", "load=nan", "load=-1", "call=maybe", "cores=0", "load", "clusters=1.5", "clusters=-1"):
       with self.subTest(reading=reading):
         result = subprocess.run([SCRIPT, "--reading", reading, "--status"], capture_output=True, text=True, env=self.environment)
         self.assertEqual(result.returncode, 2)
@@ -888,20 +952,54 @@ class Runs(unittest.TestCase):
     (bin_directory / name).chmod(0o755)
     return {"PATH": f"{bin_directory}:{self.environment['PATH']}"}
 
-  def test_the_clusters_are_the_running_k3d_scene_clusters(self):
-    names = "nereus-scn-2855-0c5d8d\nnereus\nnereus-scn-2871-e3d6a3\nnereus-scn-2871-e3d6a3"
-    environment = self.fake_tool("docker", f"printf '{names}\\n'")
-    self.assertEqual(self.row(self.status_without("clusters", environment), "clusters")[:2], ["clusters", "2"])
+  def fake_cgroups(self, usage):
+    """A cgroup folder per container id, with memory.current and the inactive_file of memory.stat, in GiB."""
+    root = self.work / "cgroup"
+    for container, (current, inactive) in usage.items():
+      scope = root / "system.slice" / f"docker-{container}.scope"
+      scope.mkdir(parents=True)
+      (scope / "memory.current").write_text(f"{int(current * 1024 ** 3)}\n")
+      (scope / "memory.stat").write_text(f"anon 1\nfile 2\ninactive_file {int(inactive * 1024 ** 3)}\n")
+    return {"HEAVY_RUN_CGROUP": str(root)}
+
+  def test_the_clusters_are_the_running_k3d_scene_clusters_and_their_memory_is_their_containers(self):
+    containers = "a1 nereus-scn-2855 server\na2 nereus-scn-2855 agent\na3 nereus-scn-2855 loadbalancer\nb1 nereus server\nc1 nereus-scn-2871 server\nr1  registry"
+    environment = {**self.fake_tool("docker", f"printf '{containers}\\n'"),
+                   **self.fake_cgroups({"a1": (2.5, 0.5), "a2": (1.5, 0.5), "a3": (0.25, 0.25), "b1": (9.0, 0.0), "c1": (3.0, 1.0)})}
+    status = self.status_without_clusters(environment)
+    self.assertEqual(self.row(status, "clusters")[:2], ["clusters", "2"])
+    # (2.5 - 0.5) + (1.5 - 0.5) + 0 + (3.0 - 1.0) = 5 GiB over 2 clusters: 4 GiB a cluster counts
+    self.assertIn("4.0 GiB a cluster: 3 more than 2 running", self.row(status, "cluster limit")[2])
     for script in ("exit 1", "exec sleep 30"):  # exec: the timeout ends the sleep itself
       with self.subTest(script=script):
-        status = self.status_without("clusters", self.fake_tool("docker", script))
+        status = self.status_without_clusters(self.fake_tool("docker", script))
         self.assertEqual(self.row(status, "clusters")[:2], ["clusters", "unknown"])
+
+  def status_without_clusters(self, environment):
+    readings = self.readings(clusters=OMIT, cluster_memory=OMIT)
+    result = subprocess.run([SCRIPT, *readings, "--status", "--", "make", "scene-x"], capture_output=True, text=True, env={**self.environment, **environment})
+    self.assertEqual(result.returncode, 0, result.stderr)
+    return result.stdout
+
+  def test_a_large_cluster_memory_lowers_the_limit(self):
+    containers = "a1 nereus-scn-1 server\nc1 nereus-scn-2 server"
+    environment = {**self.fake_tool("docker", f"printf '{containers}\\n'"), **self.fake_cgroups({"a1": (7.0, 0.0), "c1": (5.0, 0.0)})}
+    status = self.status_without_clusters(environment)
+    # 6 GiB a cluster: 12.8 GiB over the floor fits 2 more, the ceiling 3 is lower
+    self.assertIn("memory 4 (12.8 GiB over the floor at 6.0 GiB a cluster: 2 more than 2 running)", self.row(status, "cluster limit")[2])
+    shutil.rmtree(self.work / "cgroup" / "system.slice" / "docker-c1.scope")
+    status = self.status_without_clusters(environment)
+    self.assertEqual(self.row(status, "clusters")[:2], ["clusters", "2"])
+    self.assertIn("at 4.0 GiB a cluster: 3 more than 2 running", self.row(status, "cluster limit")[2], "a cgroup it cannot read: the memory unknown, 4 GiB a cluster")
 
   def test_three_scene_clusters_refuse_a_scene_and_grant_make_checks(self):
     environment = self.fake_tool("make", "echo make $*")
     result = self.heavy_run("--max-wait", "0", "--", "make", "scene-presentations", environment=environment, clusters=3)
     self.assertEqual((result.returncode, result.stdout), (GAVE_UP, ""))
-    self.assertEqual(result.stderr.splitlines()[0], "heavy-run: paused: clusters 3 (3 or more, a scene: pause)")
+    self.assertEqual(result.stderr.splitlines()[0], (
+      "heavy-run: paused: cluster ceiling 3 (learned from the scenes' runs, 1 to 5), cluster limit 3 (lowest of memory 6 "
+      "(12.8 GiB over the floor at 4.0 GiB a cluster: 3 more than 3 running), ceiling 3), clusters 3 (3 or more, a scene: pause)"
+    ))
     result = self.heavy_run("--max-wait", "0", "--", "make", "checks", environment=environment, clusters=3)
     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "make checks\n", ""))
     result = self.heavy_run("--max-wait", "0", "--", "make", "scene-presentations", environment=environment, clusters=2)
@@ -936,6 +1034,23 @@ class Runs(unittest.TestCase):
     ])
     status = self.heavy_run("--status", memory_available=40.0).stdout
     self.assertEqual(self.row(status, "memory reserved")[2], "12.8 GiB available - 4.0 reserved - 0.5 for a small command = 8.3 GiB, the floor of 6.4 or more: no limit")
+
+  # --- The cluster ceiling ---
+
+  def ceiling_file(self):
+    return self.state / "heavy-run" / "cluster-ceiling.json"
+
+  def test_status_reads_the_learned_ceiling_and_an_unreadable_one_is_unknown(self):
+    self.ceiling_file().parent.mkdir()
+    self.ceiling_file().write_text(json.dumps({"ceiling": 4, "clean": 0, "lowered_at": None}))
+    status = self.heavy_run("--status", cluster_ceiling=OMIT).stdout
+    self.assertEqual(self.row(status, "cluster ceiling")[:2], ["cluster ceiling", "4"])
+    self.ceiling_file().write_text("{")
+    status = self.heavy_run("--status", cluster_ceiling=OMIT).stdout
+    self.assertEqual(self.row(status, "cluster ceiling")[:3], ["cluster ceiling", "unknown", "unknown: 1"])
+    self.ceiling_file().unlink()
+    status = self.heavy_run("--status", cluster_ceiling=OMIT).stdout
+    self.assertEqual(self.row(status, "cluster ceiling")[:2], ["cluster ceiling", "3"], "never learned: it starts at 3")
 
   # --- The switch from a lock taken with flock ---
 

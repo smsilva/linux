@@ -449,8 +449,8 @@ class Learning(unittest.TestCase):
   def setUpClass(cls):
     cls.heavy_run = load()
 
-  def judge(self, code=0, oom_kills=0, pause=None, clusters=3, ceiling=3):
-    return self.heavy_run.judge(code, oom_kills, pause, clusters, ceiling)
+  def judge(self, code=0, oom_kills=0, pause=None, clusters=3, ceiling=3, contained=0):
+    return self.heavy_run.judge(code, oom_kills, pause, clusters, ceiling, contained)
 
   def test_the_bounds(self):
     self.assertEqual((self.heavy_run.CLUSTERS_START, self.heavy_run.CLUSTERS_MAX, self.heavy_run.CLIMB_RUNS, self.heavy_run.CLIMB_HOURS), (3, 5, 3, 6))
@@ -464,6 +464,14 @@ class Learning(unittest.TestCase):
   def test_a_failure_with_no_sign_of_memory_overload_is_an_ordinary_one(self):
     self.assertEqual(self.judge(code=1), ("failed", "exit 1 with no OOM kill and no memory pause: an ordinary failure"))
     self.assertEqual(self.judge(code=137).kind, "failed", "a SIGKILL alone may be anyone's")
+
+  def test_a_container_s_own_memory_limit_oom_is_not_an_overload_and_its_cause_says_so(self):
+    self.assertEqual(self.judge(code=1, contained=2),
+                     ("failed", "exit 1 with 2 container OOM kills (a cgroup at its own memory.max) and no machine OOM kill nor memory pause: an ordinary failure"))
+    self.assertEqual(self.judge(code=0, contained=1, clusters=3, ceiling=3),
+                     ("clean", "exit 0 with 3 clusters, at the ceiling of 3, 1 container OOM kill (a cgroup at its own memory.max)"))
+    self.assertEqual(self.judge(code=1, contained=1, pause="memory full pressure 8.0% (5% or more: pause)").kind, "overload",
+                     "a container OOM with the machine at its pause is an overload all the same")
 
   def test_a_run_at_the_ceiling_is_clean_and_one_under_it_says_nothing(self):
     self.assertEqual(self.judge(clusters=3, ceiling=3), ("clean", "exit 0 with 3 clusters, at the ceiling of 3"))
@@ -1237,14 +1245,51 @@ class Runs(unittest.TestCase):
   def ceiling_file(self):
     return self.state / "heavy-run" / "cluster-ceiling.json"
 
-  def fake_proc(self, oom_kills=0, journal=""):
-    """A /proc with a vmstat (None: none) and a journalctl that prints these lines for systemd-oomd."""
+  def fake_proc(self, oom_kills=0, journal="", ooms=0):
+    """A /proc with a vmstat (None: none), a journalctl that prints these lines for systemd-oomd and a cgroup tree whose
+    system.slice counts these memory.max OOMs in its memory.events (None: no memory.events)."""
     proc = self.work / "proc"
     proc.mkdir(exist_ok=True)
     if oom_kills is not None:
       (proc / "vmstat").write_text(f"pgfault 1\noom_kill {oom_kills}\n")
     (self.work / "journal").write_text(journal)
-    return {"HEAVY_RUN_PROC": str(proc), **self.fake_tool("journalctl", f"cat {self.work}/journal")}
+    cgroup = self.work / "cgroup"
+    for name in ("system.slice", "user.slice"):
+      (cgroup / name).mkdir(parents=True, exist_ok=True)
+    (cgroup / "user.slice" / "memory.events").write_text(self.memory_events(0))
+    if ooms is not None:
+      (cgroup / "system.slice" / "memory.events").write_text(self.memory_events(ooms))
+    return {"HEAVY_RUN_PROC": str(proc), "HEAVY_RUN_CGROUP": str(cgroup), **self.fake_tool("journalctl", f"cat {self.work}/journal")}
+
+  @staticmethod
+  def memory_events(ooms):
+    return f"low 0\nhigh 0\nmax 8200\noom {ooms}\noom_kill {ooms}\noom_group_kill 0\n"
+
+  def test_a_container_s_own_memory_limit_oom_does_not_lower_the_ceiling(self):
+    environment = self.fake_proc()
+    # A pod at its memory.max inside the scene's cluster: the kernel's counter and the cgroup's oom move together
+    events = self.memory_events(1).replace("\n", "\\n")
+    result = self.scene(f"echo 'oom_kill 1' > {self.work}/proc/vmstat; printf '{events}' > {self.work}/cgroup/system.slice/memory.events; exit 1",
+                        environment, clusters=2)
+    self.assertEqual(result.returncode, 1)
+    self.assertFalse(self.ceiling_file().exists())
+    self.assertEqual(self.events()[-1]["outcome"], {
+      "kind": "failed", "clusters": 3,
+      "cause": "exit 1 with 1 container OOM kill (a cgroup at its own memory.max) and no machine OOM kill nor memory pause: an ordinary failure",
+    })
+
+  def test_an_oom_kill_with_no_cgroup_at_its_limit_is_the_machine_s_and_lowers_the_ceiling(self):
+    environment = self.fake_proc()
+    result = self.scene(f"echo 'oom_kill 2' > {self.work}/proc/vmstat; printf '{self.memory_events(1)}' > {self.work}/cgroup/system.slice/memory.events; exit 1",
+                        environment, clusters=2)
+    self.assertEqual(result.returncode, 1)
+    self.assertEqual(self.events()[-2]["outcome"]["cause"], "1 OOM kill (the kernel's or systemd-oomd's) while 3 clusters ran")
+    self.assertEqual(json.loads(self.ceiling_file().read_text())["ceiling"], 2)
+
+  def test_cgroups_it_cannot_read_count_every_oom_kill_as_the_machine_s(self):
+    result = self.scene(f"echo 'oom_kill 1' > {self.work}/proc/vmstat; exit 1", self.fake_proc(ooms=None), clusters=2)
+    self.assertEqual(result.returncode, 1)
+    self.assertEqual(json.loads(self.ceiling_file().read_text())["ceiling"], 2)
 
   def scene(self, script, environment=None, **changes):
     return self.heavy_run("--", "sh", "-c", script, "test/scene-x", environment=environment, cluster_ceiling=OMIT, **changes)

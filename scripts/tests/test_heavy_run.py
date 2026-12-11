@@ -449,8 +449,8 @@ class Learning(unittest.TestCase):
   def setUpClass(cls):
     cls.heavy_run = load()
 
-  def judge(self, code=0, oom_kills=0, pause=None, clusters=3, ceiling=3, contained=0):
-    return self.heavy_run.judge(code, oom_kills, pause, clusters, ceiling, contained)
+  def judge(self, code=0, oom_kills=0, pause=None, clusters=3, ceiling=3, contained=0, held=None, usual=None):
+    return self.heavy_run.judge(code, oom_kills, pause, clusters, ceiling, contained, held, usual)
 
   def test_the_bounds(self):
     self.assertEqual((self.heavy_run.CLUSTERS_START, self.heavy_run.CLUSTERS_MAX, self.heavy_run.CLIMB_RUNS, self.heavy_run.CLIMB_HOURS), (3, 5, 3, 6))
@@ -477,6 +477,35 @@ class Learning(unittest.TestCase):
     self.assertEqual(self.judge(clusters=3, ceiling=3), ("clean", "exit 0 with 3 clusters, at the ceiling of 3"))
     self.assertEqual(self.judge(clusters=2, ceiling=3), ("below", "exit 0 with 2 clusters, under the ceiling of 3"))
     self.assertEqual(self.judge(clusters=None, ceiling=3).kind, "below", "an unknown count never climbs")
+
+  def test_the_duration_bounds(self):
+    self.assertEqual((self.heavy_run.SCENE_BUDGET, self.heavy_run.SLOW_FACTOR, self.heavy_run.SLOW_RUNS), (5400, 2.0, 5))
+
+  def test_a_scene_past_the_budget_at_the_ceiling_is_an_overload_whatever_the_exit(self):
+    self.assertEqual(self.judge(held=6000, usual=1800),
+                     ("overload", "ran 1h40m, past the budget of 1h30m for a scene whose runs alone take 30m0s, while 3 clusters ran"))
+    self.assertEqual(self.judge(code=1, held=5400, usual=1800).kind, "overload")
+
+  def test_the_budget_spares_a_scene_with_no_usual_duration_and_one_under_the_ceiling(self):
+    self.assertEqual(self.judge(held=14913, usual=None).kind, "clean", "a gameday's command line is its own: no usual duration")
+    self.assertEqual(self.judge(held=6000, usual=1800, clusters=2, ceiling=3).kind, "below")
+    self.assertEqual(self.judge(code=1, held=6000, usual=None).kind, "failed")
+
+  def test_a_clean_run_at_the_ceiling_twice_its_usual_duration_is_slow(self):
+    self.assertEqual(self.judge(held=3700, usual=1800),
+                     ("slow", "exit 0 with 3 clusters in 1h1m, 2x or more the 30m0s of its runs alone: the climb waits"))
+    self.assertEqual(self.judge(held=3500, usual=1800).kind, "clean")
+    self.assertEqual(self.judge(held=3700, usual=1800, clusters=2).kind, "below", "under the ceiling a slow run says nothing either")
+
+  def test_the_usual_duration_is_the_median_of_enough_runs_alone(self):
+    usual = self.heavy_run.usual
+    self.assertIsNone(usual([1700, 1800, 1750, 1720]))
+    self.assertEqual(usual([1700, 1800, 1750, 1720, 3000]), 1750)
+    self.assertEqual(usual([1700, 1800, 1750, 1720, 3000, 1710]), 1735)
+
+  def test_a_slow_run_never_climbs_and_clears_its_clusters_count(self):
+    state = self.state(3, clean=2, changed_at=0.0, failures={"3": 2})
+    self.assertEqual(self.learn(state, "slow", clusters=3), (self.state(3, clean=2, changed_at=0.0), None))
 
   def state(self, ceiling=3, clean=0, lowered_at=None, failures=None, banned=None, changed_at=None):
     return {"ceiling": ceiling, "clean": clean, "lowered_at": lowered_at, "changed_at": changed_at, "failures": failures or {}, "banned": banned or {}}
@@ -1350,6 +1379,26 @@ class Runs(unittest.TestCase):
     ceiling = self.events()[-1]
     self.assertEqual((ceiling["event"], ceiling["from"], ceiling["to"]), ("ceiling", 2, 3))
     self.assertEqual(ceiling["cause"], "3 clean runs at the ceiling of 2, 6h or more after its last change")
+
+  def test_a_scene_twice_as_slow_as_its_runs_alone_is_slow_and_history_shows_why(self):
+    self.ceiling_file().parent.mkdir()
+    self.ceiling_file().write_text(json.dumps({"ceiling": 1, "clean": 1, "lowered_at": None, "changed_at": None}))
+    command = "sh -c 'sleep 0.3' test/scene-x"
+    alone = {"event": "release", "time": "2026-12-11T10:00:00-03:00", "class": "scene", "command": command, "exit": 0,
+             "held_seconds": 0.01, "outcome": {"kind": "clean", "cause": "-", "clusters": 1}}
+    others = [{**alone, "command": "make scene-y"}, {**alone, "outcome": {**alone["outcome"], "clusters": 2}}, {**alone, "exit": 1}]
+    events = self.ceiling_file().with_name("events.jsonl")
+    events.write_text("".join(json.dumps(line) + "\n" for line in [alone] * 4 + others))
+    environment = {**self.fake_proc(), "AGENT_NAME": "tester"}
+    self.assertEqual(self.scene("sleep 0.3", environment, clusters=0).returncode, 0)
+    self.assertEqual(self.events()[-1]["outcome"]["kind"], "clean", "4 runs alone are not enough to judge a duration")
+    events.write_text("".join(json.dumps(line) + "\n" for line in [alone] * 5))
+    self.assertEqual(self.scene("sleep 0.3", environment, clusters=0).returncode, 0)
+    released = self.events()[-1]
+    self.assertEqual(released["outcome"]["kind"], "slow")
+    self.assertEqual(json.loads(self.ceiling_file().read_text())["clean"], 2, "the first run counted, the slow one waits")
+    history = subprocess.run([SCRIPT, "--history"], capture_output=True, text=True, env=self.environment).stdout
+    self.assertRegex(history.splitlines()[-1], r"release\s+tester\s+scene\s+\d+\s+held 0s, exit 0\s+slow: exit 0 with 1 clusters in 0s, 2x or more the 0s of its runs alone: the climb waits$")
 
   def test_a_suite_never_teaches_the_ceiling(self):
     environment = {**self.fake_proc(), **self.fake_tool("make", "echo 'oom_kill 1' > $HEAVY_RUN_PROC/vmstat; exit 1")}

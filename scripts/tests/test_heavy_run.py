@@ -274,12 +274,14 @@ class Decision(unittest.TestCase):
   def test_the_class_of_a_command(self):
     classes = {
       "scene": (["make", "scene-presentations"], ["make", "-C", "nereus", "scene-tenancy"], ["test/scene-presentations"],
-                ["sh", "-c", "make lint scene-foo"], ["./test/scene-environments", "--keep"], ["k3d", "cluster", "create", "nereus-scn-1"]),
+                ["sh", "-c", "make lint scene-foo"], ["./test/scene-environments", "--keep"], ["k3d", "cluster", "create", "nereus-scn-1"],
+                # make scene and test/scene, Nereus's integration scene, bring up a cluster too (smsilva/linux, 2026-12-11)
+                ["make", "scene"], ["make", "-C", "nereus", "scene"], ["test/scene", "--keep-cluster"], ["./test/scene"]),
       "suite": (["make", "checks"], ["make", "test"], ["make", "lint", "test"], ["make", "deck-test"], ["make", "docs-build"],
                 ["make", "test-e2e"], ["make", "checks", "CHECKS=lint"], ["uv", "run", "pytest"], ["python3", "-m", "unittest", "discover"],
                 ["docker", "build", "."]),
       "small": (["sleep", "5"], ["make", "build"], ["sh", "-c", "touch started"], ["python3", "-m", "unittest", "scripts/tests/test_x.py"],
-                ["cat", "scenes"], ["make", "scenes-list"]),
+                ["cat", "scenes"], ["make", "scenes-list"], ["scripts/checks/scenes"], ["cat", "test/scene-timing.md"]),
     }
     for expected, commands in classes.items():
       for command in commands:

@@ -25,6 +25,7 @@ REFUSED = (
   ("cd /home/u/git/nereus-2303 && make checks CHECKS=deck-test > /tmp/s/checks.log 2>&1", "make checks"),
   ("timeout 590 make deck-test > /tmp/a-deck-test.log 2>&1", "make deck-test"),
   ("make -C /home/u/git/nereus-2181 scene-core > /tmp/s/scene.log 2>&1", "make -C /home/u/git/nereus-2181 scene-core"),
+  ("cd /home/u/git/nereus-2889 && make scene > /tmp/s/scene.log 2>&1", "make scene"),
   ("L=/tmp/s/checks.log; { echo \"== make decks\"; make decks; echo \"== make checks\"; make checks; } > $L 2>&1", "make checks"),
   ("(cd /home/u/work/api && make test)", "make test"),
   ("if make test; then echo ok; fi", "make test"),

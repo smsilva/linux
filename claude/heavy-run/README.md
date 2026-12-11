@@ -63,7 +63,7 @@ Readings:
 
 ## The history
 
-`heavy-run` records every decision it makes, so one can answer later when and why the slots were fewer and how long each run waited (smsilva/linux#347). Each event is one JSON line of `events.jsonl` in the state folder, appended under the gate: `grant` (the slot, the slots held and the seconds waited since the run first asked), `wait` and `pause` (once, and again only when the reason changes, as the line on stderr), `release` (the seconds the slot was held and the command's exit code) and `timeout` (`--max-wait` passed). Every line has the time with its offset, the pid, the session's name (`AGENT_NAME`, as `--status` shows the holder), the command's class and its command line, the slots the decision gave, the rule that decided (the rows `--status` marks with `<- decides`, joined by `; `) and every reading. Past 5 MiB the file moves to `events.jsonl.1`, one generation kept (`EVENTS_BYTES`). A log that cannot be written says so on stderr and never stops a run.
+`heavy-run` records every decision it makes, so one can answer later when and why the slots were fewer and how long each run waited (smsilva/linux#347). Each event is one JSON line of `events.jsonl` in the state folder, appended under the gate: `grant` (the slot, the slots held and the seconds waited since the run first asked), `wait` and `pause` (once, and again only when the reason changes, as the line on stderr), `release` (the seconds the slot was held and the command's exit code; a scene's also carries its `outcome`, [what its run taught the cluster ceiling](#the-cluster-ceiling)), `timeout` (`--max-wait` passed) and `ceiling` (the cluster ceiling moved: `from`, `to` and its `cause`). Every line has the time with its offset, the pid, the session's name (`AGENT_NAME`, as `--status` shows the holder), the command's class and its command line, the slots the decision gave, the rule that decided (the rows `--status` marks with `<- decides`, joined by `; `) and every reading. Past 5 MiB the file moves to `events.jsonl.1`, one generation kept (`EVENTS_BYTES`). A log that cannot be written says so on stderr and never stops a run.
 
 `heavy-run --history` prints the log as a table, the older generation first; `--since <duration>` (`90s`, `30m`, `6h`, `2d`) keeps the last part of it. It reads only:
 
@@ -74,7 +74,12 @@ TIME                 EVENT    WHO     CLASS  SLOTS  WAITED/HELD         RULE
 2026-12-10 10:51:02  release  enkidu  suite  2      held 6m31s, exit 0  window forecast 75.0% (50% to 100%: base stays 2)
 ```
 
-A `release` repeats the decision of its `grant`.
+A `release` repeats the decision of its `grant`. A `ceiling` line shows the move in the WAITED/HELD column and its cause as the rule:
+
+```text
+2026-12-11 14:03:51  ceiling  ahsoka  scene  2      ceiling 3 -> 2      1 OOM kill in the kernel while 3 clusters ran
+```
+
 ## The table
 
 The number of slots is a pure function of the readings (`decide` in the script): the same readings always give the same number, the tests give it readings and check the number, and no model takes part. The window moves the base by one, each machine reading says the most slots it allows, and the number is the lowest of them. The last row is not a number: it holds a new grant back after the last one ([the settle time](#the-settle-time)). `heavy-run --table` prints this table from the constants the functions use, and a test fails when the two differ:
@@ -167,7 +172,14 @@ It is never under 1, so a scene on a machine with no scene cluster is held only 
 
 ## The cluster ceiling
 
-The top of the cluster limit, kept in `cluster-ceiling.json` in the state folder and read as one more reading of `decide`. Never learned (no file), it is 3, the owner's fixed limit until 2026-12-11; a file it cannot read is unknown, and the limit is 1; a ceiling out of bounds is held to 1 to 5 (`CLUSTERS_MAX`).
+The memory says how many clusters fit now, not how many the machine holds once they have grown and the suites around them run. The ceiling is that second number, learned from what the scenes' runs show: it goes down when a run overloads memory and back up, slowly, when runs at it end clean (`judge` and `learn` in the script, both pure). It is a reading of `decide`, like the others: the state is in `cluster-ceiling.json` in the state folder, written under the gate when a scene releases its slot.
+
+- **While a scene runs,** heavy-run reads the memory rows that pause and the clusters every 10 seconds (`SAMPLE_SECONDS`) and once more at its end, and the kernel's count of OOM kills (`oom_kill` of `/proc/vmstat`, a container's OOM kill in its cgroup included) at its grant and at its end. The clusters of the run are the most it saw, and at least the clusters at its grant plus its own.
+- **An overload** is an OOM kill or a memory reading at its pause (memory available under 10%, `some avg10` at 30% or more, `full avg10` at 5% or more) while the scene ran, whatever its exit: memory ran short with that many clusters. The ceiling goes to one under those clusters, at least one under itself (clusters started outside heavy-run, or a count unknown), never under 1, and a `ceiling` event records the move and its cause.
+- **An ordinary failure** is a non-zero exit with neither: a test that failed, which says nothing about the machine and teaches nothing. A `137` (SIGKILL) alone is one too, since anyone may send it. The exit code alone could not tell the two apart; the kernel's counter and the pressure can, and neither needs root (`journalctl -k` would, in its grep, and the cluster's containers are gone by the time a scene's trap has deleted them, so `docker inspect` cannot see their `OOMKilled`).
+- **A clean run at the ceiling** (exit 0, with as many clusters as the ceiling) counts. After 3 of them (`CLIMB_RUNS`), 6 hours or more after the last lowering (`LOWERED_HOURS`), the ceiling climbs one step, up to 5 (`CLUSTERS_MAX`), and a `ceiling` event records it. A clean run under the ceiling says nothing: the ceiling was not tried.
+- **Never learned** (no file), the ceiling is 3, the owner's fixed limit until then. A file it cannot read is unknown: the limit is 1 for as long as it lasts, and the next scene's release writes a valid one, starting from 1. A ceiling out of bounds is held to them.
+- **A suite or a small command** never teaches it: only a scene brings up a cluster.
 
 ## The settle time
 

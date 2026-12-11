@@ -5,9 +5,9 @@
 # and empty lines are skipped. To add a command, add its line; scripts/tests/test_heavy_run_guard.py has the commands
 # each line must refuse and must let run.
 
-# make targets that run a suite, a linter or a build: make test, make test-<name> (test-crossplane, test-e2e),
+# make targets that run a suite, a linter, a build or a scene (make scene, make scene-<name>): make test, make test-<name> (test-crossplane, test-e2e),
 # make -C <dir> lint test, make checks CHECKS=<name>
-\bmake\b(?:\s+\S+)*?\s+(?:test(?:-[\w-]+)?|lint|checks|deck-test|docs-build|shellcheck|scene-[\w-]+)(?![\w-])
+\bmake\b(?:\s+\S+)*?\s+(?:test(?:-[\w-]+)?|lint|checks|deck-test|docs-build|shellcheck|scene(?:-[\w-]+)?)(?![\w-])
 
 # pytest with no test file named, so a whole suite or a tree, at the start or after `run`, `-m` or `timeout <n>`:
 # pytest -q, uv run --project cli pytest cli/tests, python3 -m pytest

@@ -51,7 +51,8 @@ import time
 DIRECTORY = pathlib.Path(__file__).resolve().parent
 STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state") / "heavy-run"
 LAST_GRANT = STATE / "last-grant"  # the time a slot was last granted, in epoch seconds
-# The cluster ceiling the scenes' runs taught: {"ceiling", "clean", "lowered_at"}, written under the gate at a scene's
+# The cluster ceiling the scenes' runs taught: {"ceiling", "clean", "lowered_at", "changed_at", "failures", "banned"},
+# written under the gate at a scene's
 # release; missing until a scene's run first teaches it (README.md, "The cluster ceiling")
 CEILING = STATE / "cluster-ceiling.json"
 # Where the kernel's files are read: /proc and the cgroups. HEAVY_RUN_PROC and HEAVY_RUN_CGROUP change them, for tests.
@@ -127,16 +128,16 @@ CLUSTER_HOLDS = (  # a reading at or past its threshold: no new cluster
   ("load", "load per core", "", 1.0),
 )
 # The cluster ceiling, learned from the scenes' runs: it starts at CLUSTERS_START (the owner's fixed limit until
-# 2026-12-11), stays within 1 and CLUSTERS_MAX, drops under the clusters of a run that overloaded memory (an OOM kill or
-# a memory pause while it ran) and climbs one step after CLIMB_RUNS clean runs at it, LOWERED_HOURS or more after the
-# last lowering. A scene's run reads the machine every SAMPLE_SECONDS while it runs.
+# 2026-12-11), stays within 1 and CLUSTERS_MAX, drops one step per incident that overloaded memory (an OOM kill, the
+# kernel's or systemd-oomd's, or a memory pause while a scene ran) and climbs one step after CLIMB_RUNS clean runs at
+# it, CLIMB_HOURS or more after its last change. A scene's run reads the machine every SAMPLE_SECONDS while it runs.
 CLUSTERS_START = 3
 # A value of the ceiling that overloads BAN_FAILURES times in a row (no run free of overload at it between) is banned:
 # the ceiling never climbs to it again and the limit stays under it until `heavy-run --unban <n>`. One is never banned.
 BAN_FAILURES = 3
 CLUSTERS_MAX = 5
 CLIMB_RUNS = 3
-LOWERED_HOURS = 6
+CLIMB_HOURS = 6
 SAMPLE_SECONDS = 10
 
 Verdict = collections.namedtuple("Verdict", "name label value rule limit")  # limit: the most slots, None for no limit
@@ -203,7 +204,7 @@ def cluster_limit(readings):
   CLUSTER_GIB and the running ones' average), the running clusters while a CLUSTER_HOLDS reading is at or past its
   threshold or unknown, and the learned ceiling; never under 1. An unknown memory or ceiling allows one.
   """
-  running = readings.get("clusters") or 0
+  running = scene_clusters(readings) or 0
   candidates, parts = [], []
   available, total = readings.get("memory-available"), readings.get("memory-total")
   if available is None or total is None:
@@ -211,11 +212,15 @@ def cluster_limit(readings):
     parts.append(f"memory unknown ({UNKNOWN_ALLOWS})")
   else:
     held = readings.get("cluster-memory")
-    size = max(CLUSTER_GIB, held / running) if running and held is not None else CLUSTER_GIB
-    over = available * total / 100 - total * MEMORY_FLOOR / 100
-    fit = max(0, math.floor(round(over / size, 6)))
-    candidates.append(running + fit)
-    parts.append(f"memory {running + fit} ({over:.1f} GiB over the floor at {size:.1f} GiB a cluster: {fit} more than {running} running)")
+    if running and held is None:  # their size unknown: no new cluster, as an unknown reading never raises
+      candidates.append(running)
+      parts.append(f"memory unknown with {running} running ({running})")
+    else:
+      size = max(CLUSTER_GIB, held / running) if running else CLUSTER_GIB
+      over = available * total / 100 - total * MEMORY_FLOOR / 100
+      fit = max(0, math.floor(round(over / size, 6)))
+      candidates.append(running + fit)
+      parts.append(f"memory {running + fit} ({over:.1f} GiB over the floor at {size:.1f} GiB a cluster: {fit} more than {running} running)")
   cores = readings.get("cores")
   for name, label, unit, threshold in CLUSTER_HOLDS:
     value = readings.get(name)
@@ -245,9 +250,18 @@ def cluster_limit(readings):
   return limit, Verdict("cluster-limit", "cluster limit", str(limit), rule, None)
 
 
-def clusters_verdict(clusters, kind, limit):
+def scene_clusters(readings):
+  """The scene clusters a new scene joins: the larger of those docker shows and the scenes holding a slot, whose cluster
+  may not show yet; None when docker's count is unknown. Pure."""
+  clusters = readings.get("clusters")
+  return None if clusters is None else max(clusters, readings.get("scenes") or 0)
+
+
+def clusters_verdict(readings, kind, limit):
   """What the running scene clusters say to a run of this class, against the cluster limit: only a scene waits."""
-  value = "unknown" if clusters is None else str(clusters)
+  shown_clusters, scenes = readings.get("clusters"), readings.get("scenes") or 0
+  clusters = scene_clusters(readings)
+  value = "unknown" if clusters is None else f"{shown_clusters}, {scenes} scenes held" if scenes > shown_clusters else str(clusters)
   if kind != SCENE:
     return Verdict("clusters", "clusters", value, "not a scene: no limit", None)
   if clusters is None:
@@ -301,7 +315,7 @@ def decide(readings, kind=SMALL):
     verdicts.append(Verdict("call", "call", "no", "no call: no limit", None))
   limit, limit_row = cluster_limit(readings)
   ceiling = ceiling_verdict(readings.get("cluster-ceiling"), readings.get("cluster-banned"))
-  clusters = clusters_verdict(readings.get("clusters"), kind, limit)
+  clusters = clusters_verdict(readings, kind, limit)
   verdicts += [ceiling, limit_row, clusters]
 
   slots = min([target] + [verdict.limit for verdict in verdicts if verdict.limit is not None])
@@ -415,7 +429,7 @@ def judge(code, oom_kills, pause, clusters, ceiling):
   alone, which may be anyone's. A clean run with as many clusters as the ceiling is one at the ceiling.
   """
   if oom_kills:
-    return Outcome("overload", f"{oom_kills} OOM kill{'' if oom_kills == 1 else 's'} in the kernel while {clusters} clusters ran")
+    return Outcome("overload", f"{oom_kills} OOM kill{'' if oom_kills == 1 else 's'} (the kernel's or systemd-oomd's) while {clusters} clusters ran")
   if pause:
     return Outcome("overload", f"{pause} while {clusters} clusters ran")
   if code != 0:
@@ -425,39 +439,43 @@ def judge(code, oom_kills, pause, clusters, ceiling):
   return Outcome("below", f"exit 0 with {clusters} clusters, under the ceiling of {ceiling}")
 
 
-def learn(state, kind, clusters, now):
+def learn(state, kind, clusters, now, granted=None):
   """The ceiling's state after a run of this kind, and the change as (from, to), or None. Pure.
 
-  An overload lowers the ceiling one under the clusters that ran, by one at least (clusters started outside heavy-run,
-  or unknown), never under 1, and starts the wait to climb again; it also counts against the clusters that ran, and the
-  BAN_FAILURES-th overload in a row at a value bans it (one never). A run with no overload (clean or under the ceiling)
-  clears its clusters' count. A clean run at the ceiling counts; after CLIMB_RUNS of them, LOWERED_HOURS or more after
-  the last lowering, the ceiling climbs one step, never above CLUSTERS_MAX nor to a banned value. An ordinary failure
-  changes nothing.
+  `clusters` is the number the run is judged by (for an overload, the clusters when it showed) and `granted` the time
+  the run was granted. An overload lowers the ceiling one step, never under 1, once per incident: a run granted before
+  the last lowering saw the incident that lowering came from, so it changes nothing (TCP's one reduction per loss
+  event). It also counts against the clusters that ran, and the BAN_FAILURES-th overload in a row at a number bans it
+  (one never). A run with no overload (clean or under the ceiling) clears its clusters' count. A clean run at the
+  ceiling counts; after CLIMB_RUNS of them, CLIMB_HOURS or more after the ceiling's last change, it climbs one step,
+  never above CLUSTERS_MAX nor to a banned number. An ordinary failure changes nothing.
   """
   ceiling, clean, lowered_at = state["ceiling"], state["clean"], state["lowered_at"]
+  changed_at = state.get("changed_at", lowered_at)
   failures, banned = dict(state.get("failures") or {}), dict(state.get("banned") or {})
+  kept = {"ceiling": ceiling, "clean": clean, "lowered_at": lowered_at, "changed_at": changed_at, "failures": failures, "banned": banned}
   if kind == "overload":
+    if lowered_at is not None and granted is not None and granted < lowered_at:
+      return kept, None
+    lowered = max(1, ceiling - 1)
     ran = ceiling if clusters is None else clusters
-    lowered = max(1, min(ceiling - 1, ran - 1))
     if 2 <= ran <= CLUSTERS_MAX:
       key = str(ran)
       failures[key] = failures.get(key, 0) + 1
       if failures[key] >= BAN_FAILURES:
         banned[key] = now
         del failures[key]
-    learned = {"ceiling": lowered, "clean": 0, "lowered_at": now, "failures": failures, "banned": banned}
+    learned = {**kept, "ceiling": lowered, "clean": 0, "lowered_at": now, "changed_at": now}
     return learned, (ceiling, lowered) if lowered != ceiling else None
   if kind in ("clean", "below") and clusters is not None:
     failures.pop(str(clusters), None)
-  kept = {"ceiling": ceiling, "clean": clean, "lowered_at": lowered_at, "failures": failures, "banned": banned}
   if kind != "clean":
     return kept, None
   clean += 1
-  waited = lowered_at is None or now - lowered_at >= LOWERED_HOURS * 3600
+  waited = changed_at is None or now - changed_at >= CLIMB_HOURS * 3600
   lowest_ban = banned_from(kept)
   if clean >= CLIMB_RUNS and waited and ceiling < CLUSTERS_MAX and (lowest_ban is None or ceiling + 1 < lowest_ban):
-    return {**kept, "ceiling": ceiling + 1, "clean": 0}, (ceiling, ceiling + 1)
+    return {**kept, "ceiling": ceiling + 1, "clean": 0, "changed_at": now}, (ceiling, ceiling + 1)
   return {**kept, "clean": clean}, None
 
 
@@ -478,7 +496,7 @@ def unban(state, clusters):
 
 
 def climbed(ceiling):
-  return f"{CLIMB_RUNS} clean runs at the ceiling of {ceiling}, {LOWERED_HOURS}h or more after the last lowering"
+  return f"{CLIMB_RUNS} clean runs at the ceiling of {ceiling}, {CLIMB_HOURS}h or more after its last change"
 
 
 def write_ceiling(state):
@@ -497,25 +515,61 @@ def oom_kills():
   return None
 
 
+def oomd_kills(since):
+  """The kills systemd-oomd logged since this epoch (its journal lines that start with "Killed"), which the kernel's
+  oom_kill does not count; 0 without journalctl (no systemd, so no systemd-oomd), None when it fails."""
+  if not shutil.which("journalctl"):
+    return 0
+  try:
+    result = subprocess.run(
+      ["journalctl", "--unit", "systemd-oomd", "--since", f"@{int(since)}", "--quiet", "--no-pager", "--output", "cat"],
+      capture_output=True, text=True, timeout=5,
+    )
+  except (OSError, subprocess.TimeoutExpired):
+    return None
+  if result.returncode != 0:
+    return None
+  return sum(1 for line in result.stdout.splitlines() if line.startswith("Killed "))
+
+
 class Watch:
   """What a scene's run shows while it runs: the most scene clusters (its own counted from its grant), the first memory
-  reading that paused, and the kernel's OOM kills."""
+  reading that paused, the OOM kills (the kernel's and systemd-oomd's) and the clusters when an overload first showed:
+  the larger of that sample's and the one before, since a scene's own cluster may be gone by its last sample."""
 
   def __init__(self, given, granted):
     self.given = given
-    self.clusters = None if granted.get("clusters") is None else granted["clusters"] + 1
+    self.started = time.time()
+    running = scene_clusters(granted)
+    self.clusters = self.last = None if running is None else running + 1
     self.pause = None
+    self.overloaded = None
     self.kills_before = oom_kills()
 
   def sample(self):
     measured = readings(self.given, SAMPLED)
-    if measured.get("clusters") is not None:
-      self.clusters = max(self.clusters or 0, measured["clusters"])
-    self.pause = self.pause or memory_pause(measured)
+    now = measured.get("clusters")
+    if now is not None:
+      self.clusters = max(self.clusters or 0, now)
+    pause = memory_pause(measured)
+    self.pause = self.pause or pause
+    if self.overloaded is None and (pause or self.kills()):
+      counts = [count for count in (now, self.last) if count is not None]
+      self.overloaded = max(counts) if counts else None
+    if now is not None:
+      self.last = now
 
   def kills(self):
-    after = oom_kills()
-    return max(0, after - self.kills_before) if after is not None and self.kills_before is not None else 0
+    """The OOM kills since the grant; None when either count cannot be read."""
+    after, oomd = oom_kills(), oomd_kills(self.started)
+    if after is None or self.kills_before is None or oomd is None:
+      return None
+    return max(0, after - self.kills_before) + oomd
+
+  def blamed(self, kills):
+    """The clusters the run is judged by: those when the overload showed, else the most it saw."""
+    overloaded = kills or self.pause
+    return self.overloaded if overloaded and self.overloaded is not None else self.clusters
 
 
 def table():
@@ -542,14 +596,15 @@ def table():
     ("call", "an audio capture stream running in PipeWire (`pw-dump`): the microphone in use", "yes", allows(CALL_ALLOWS)),
     ("", "", "no", "no limit"),
     ("", "", "unknown", allows(UNKNOWN_ALLOWS)),
-    ("cluster ceiling", f"the most scene clusters the scenes' runs have shown the machine holds, kept in the state folder (`cluster-ceiling.json`): one under the clusters of a run with an OOM kill or a memory pause, one step up after {CLIMB_RUNS} clean runs at it, {LOWERED_HOURS} hours or more after the last lowering", f"1 to {CLUSTERS_MAX}", "the cluster limit's top"),
+    ("cluster ceiling", f"the most scene clusters the scenes' runs have shown the machine holds, kept in the state folder (`cluster-ceiling.json`): one step down per incident with an OOM kill (the kernel's or systemd-oomd's) or a memory pause while a scene ran, one step up after {CLIMB_RUNS} clean runs at it, {CLIMB_HOURS} hours or more after its last change", f"1 to {CLUSTERS_MAX}", "the cluster limit's top"),
     ("", "", f"a number of clusters that overloaded {BAN_FAILURES} times in a row, with no run free of overload at it between (never 1)", "banned: the limit stays under it until `heavy-run --unban <n>`, and `--status` warns"),
     ("", "", "never learned (no file)", f"{CLUSTERS_START}"),
     ("", "", "unknown (a file it cannot read)", f"{UNKNOWN_ALLOWS}"),
     ("cluster limit", f"the lowest of the clusters running plus those the memory over {MEMORY_FLOOR}% of `MemTotal` fits, each the larger of {CLUSTER_GIB:g} GiB and the running ones' average (their containers' cgroups: `memory.current` less `inactive_file`), and the cluster ceiling", "known", "that number, at least 1"),
     ("", "", "memory pressure 60s 5% or more, cpu pressure 40% or more, load per core 1.0 or more, or one of them unknown", "the clusters running, at least 1"),
+    ("", "", "the running clusters' memory unknown", "the clusters running, at least 1"),
     ("", "", "memory or ceiling unknown", f"{UNKNOWN_ALLOWS}"),
-    ("clusters", f"the running k3d clusters named `{CLUSTER_PREFIX}*`, the scenes' throwaway ones (`docker ps`)", "the cluster limit or more", "pause for a scene, no limit for the rest"),
+    ("clusters", f"the running k3d clusters named `{CLUSTER_PREFIX}*`, the scenes' throwaway ones (`docker ps`), or the scenes holding a slot when they are more (a cluster shows only once its scene brings it up)", "the cluster limit or more", "pause for a scene, no limit for the rest"),
     ("", "", "under the cluster limit", "no limit"),
     ("", "", "unknown", f"{allows(UNKNOWN_ALLOWS)} for a scene, no limit for the rest"),
     ("memory reserved", f"`MemAvailable` less the memory reserved by the slots granted in the last {RESERVE_MINUTES} minutes and by the run that asks: a scene {RESERVE_GIB[SCENE]:g} GiB, a suite {RESERVE_GIB[SUITE]:g} GiB, anything else {RESERVE_GIB[SMALL]:g} GiB", f"under {MEMORY_FLOOR}% of `MemTotal`", "no new slot"),
@@ -746,6 +801,8 @@ def parse_ceiling(text):
     "ceiling": min(ceiling, CLUSTERS_MAX),
     "clean": clean if isinstance(clean, int) and not isinstance(clean, bool) and clean >= 0 else 0,
     "lowered_at": float(lowered_at) if is_number(lowered_at) else None,
+    # An older file has no last change: its last lowering is
+    "changed_at": float(saved["changed_at"]) if is_number(saved.get("changed_at")) else float(lowered_at) if is_number(lowered_at) else None,
     # Counts and times of the values a ceiling may take above one; an older file has neither
     "failures": {key: count for key, count in per_value(saved.get("failures")).items() if isinstance(count, int) and not isinstance(count, bool) and count > 0},
     "banned": {key: float(when) for key, when in per_value(saved.get("banned")).items() if is_number(when)},
@@ -766,7 +823,7 @@ def per_value(entries):
 def ceiling_state(text):
   """The state learn starts from: None (no file) is CLUSTERS_START; a text it cannot read starts from 1, since an
   unknown ceiling never raises."""
-  start = {"ceiling": CLUSTERS_START, "clean": 0, "lowered_at": None, "failures": {}, "banned": {}}
+  start = {"ceiling": CLUSTERS_START, "clean": 0, "lowered_at": None, "changed_at": None, "failures": {}, "banned": {}}
   if text is None:
     return start
   return parse_ceiling(text) or {**start, "ceiling": 1}
@@ -934,10 +991,15 @@ def holding(held, record, settle_seconds, memory):
   return Settle(admission.verdict, math.inf) if admission.holds else settling
 
 
-def take_slot(slots, record, settle_seconds, memory):
+def scenes_held(held):
+  """The held slots whose class is a scene."""
+  return sum(1 for record in held.values() if record and record_class(record) == SCENE)
+
+
+def take_slot(slots, record, settle_seconds, memory, held=None):
   """Under the gate: the held slots, what holds a grant back, and the number and the lock of the slot taken, when
   fewer than `slots` are held, the last grant has settled and the memory has room for this run's reservation."""
-  held = held_slots()
+  held = held_slots() if held is None else held
   settling = holding(held, record, settle_seconds, memory)
   number = 0
   while len(held) < slots and not settling.wait:
@@ -1033,8 +1095,8 @@ def history(since=None):
       else:
         spent = f"waited {duration(line.get('waited') or 0)}"
       rows.append((
-        moment.strftime("%Y-%m-%d %H:%M:%S"), shown(line.get("event"), 10), who(line), shown(line.get("class"), 10),
-        str(line.get("slots")), spent, shown(rule, 200),
+        moment.strftime("%Y-%m-%d %H:%M:%S"), shown(line.get("event"), 10), who(line), shown(line.get("class") or "-", 10),
+        "-" if line.get("slots") is None else str(line["slots"]), spent, shown(rule, 200),
       ))
   widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]) - 1)]
   for row in rows:
@@ -1119,12 +1181,13 @@ def banned_since(clusters):
 
 def status(given, settle_seconds, kind=SMALL):
   measured = readings(given)
-  decision = decide(measured, kind)
   held, last_grant = {}, None
   if STATE.is_dir():
     with gate():
       held = held_slots()
       last_grant = since_last_grant(held)
+  measured["scenes"] = scenes_held(held)
+  decision = decide(measured, kind)
   now = time.time()
   settling = settle(len(held), last_grant, settle_seconds)
   admission = admit(kind, measured.get("memory-available"), measured.get("memory-total"), reserved(held, now))
@@ -1164,9 +1227,11 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
   said = None
   while True:
     measured = readings(given)
-    decision = decide(measured, record["class"])
     with gate():
-      held, settling, number, handle = take_slot(decision.slots, record, settle_seconds, measured)
+      held = held_slots()
+      measured["scenes"] = scenes_held(held)  # a scene granted counts before its cluster shows
+      decision = decide(measured, record["class"])
+      held, settling, number, handle = take_slot(decision.slots, record, settle_seconds, measured, held)
       waited = time.monotonic() - started
       fields = decided(record, decision, held, settling, measured)
       settles = len(held) < decision.slots  # a slot is free: the last grant is what makes this run wait
@@ -1368,14 +1433,19 @@ def main():
 def teach(fields, held, watch, code, kills):
   """Under the gate: records the release and, for a scene, what its run taught the cluster ceiling, with a change of
   the ceiling as its own event. A ceiling that cannot be written says so and never stops a run."""
-  if watch is None or kills is None:
+  if watch is None or code is None:
     record_event("release", {**fields, **held})
+    return
+  if kills is None:
+    unknown = {"kind": "unknown", "cause": "the OOM kills could not be counted: nothing learned", "clusters": watch.clusters}
+    record_event("release", {**fields, **held, "outcome": unknown})
     return
   text = read_ceiling()
   state = ceiling_state(text)
-  outcome = judge(code, kills, watch.pause, watch.clusters, state["ceiling"])
-  learned, change = learn(state, outcome.kind, watch.clusters, time.time())
-  record_event("release", {**fields, **held, "outcome": {"kind": outcome.kind, "cause": outcome.cause, "clusters": watch.clusters}})
+  blamed = watch.blamed(kills)
+  outcome = judge(code, kills, watch.pause, blamed, state["ceiling"])
+  learned, change = learn(state, outcome.kind, blamed, time.time(), watch.started)
+  record_event("release", {**fields, **held, "outcome": {"kind": outcome.kind, "cause": outcome.cause, "clusters": blamed}})
   if learned == state and (text is None or parse_ceiling(text) == state):
     return  # nothing learned, and nothing to mend
   try:
@@ -1385,10 +1455,10 @@ def teach(fields, held, watch, code, kills):
     return
   if change:
     cause = outcome.cause if outcome.kind == "overload" else climbed(change[0])
-    record_event("ceiling", {**fields, "slot": held["slot"], "from": change[0], "to": change[1], "cause": cause, "clusters": watch.clusters, "exit": code})
+    record_event("ceiling", {**fields, "slot": held["slot"], "from": change[0], "to": change[1], "cause": cause, "clusters": blamed, "exit": code})
   for key in sorted(set(learned["banned"]) - set(state["banned"]), key=int):
     cause = f"{BAN_FAILURES} overloads in a row with {key} clusters, the last: {outcome.cause}"
-    record_event("ban", {**fields, "slot": held["slot"], "banned": int(key), "cause": cause, "clusters": watch.clusters, "exit": code})
+    record_event("ban", {**fields, "slot": held["slot"], "banned": int(key), "cause": cause, "clusters": blamed, "exit": code})
 
 
 def lift(clusters):

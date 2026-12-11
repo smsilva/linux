@@ -44,6 +44,7 @@ import re
 import shlex
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import time
@@ -138,6 +139,14 @@ BAN_FAILURES = 3
 CLUSTERS_MAX = 5
 CLIMB_RUNS = 3
 CLIMB_HOURS = 6
+# A scene's duration (#355): its usual one is the median of its last SLOW_WINDOW clean runs alone (one cluster, the
+# same command line), once it has SLOW_RUNS of them. At the ceiling, a clean run SLOW_FACTOR times its usual or longer
+# is slow (the climb waits), and a run of SCENE_BUDGET seconds or more is an overload: the owner's budget for a scene.
+# A command line with no usual duration (a gameday's, long by design) is judged by neither.
+SCENE_BUDGET = 5400
+SLOW_FACTOR = 2.0
+SLOW_RUNS = 5
+SLOW_WINDOW = 20
 SAMPLE_SECONDS = 10
 
 Verdict = collections.namedtuple("Verdict", "name label value rule limit")  # limit: the most slots, None for no limit
@@ -419,7 +428,7 @@ def memory_pause(readings):
   return None
 
 
-def judge(code, oom_kills, pause, clusters, ceiling, contained=0):
+def judge(code, oom_kills, pause, clusters, ceiling, contained=0, held=None, usual=None):
   """What a scene's run says about the clusters the machine holds. Pure.
 
   `code` is its exit code, `oom_kills` the machine's OOM kills while it ran (the kernel's less a cgroup's at its own
@@ -429,17 +438,25 @@ def judge(code, oom_kills, pause, clusters, ceiling, contained=0):
   learned ceiling. An OOM kill or a memory pause is an overload whatever the exit: memory ran short with that many
   clusters. A failure with neither is an ordinary one (a test that failed), which teaches nothing; so is a SIGKILL
   alone, which may be anyone's. A clean run with as many clusters as the ceiling is one at the ceiling.
+
+  `held` is the seconds the run took and `usual` its command's usual duration alone (None: not known). At the ceiling,
+  a run past SCENE_BUDGET is an overload whatever its exit, and a clean one SLOW_FACTOR times its usual is slow.
   """
   if oom_kills:
     return Outcome("overload", f"{oom_kills} OOM kill{'' if oom_kills == 1 else 's'} (the kernel's or systemd-oomd's) while {clusters} clusters ran")
   if pause:
     return Outcome("overload", f"{pause} while {clusters} clusters ran")
+  timed = usual is not None and held is not None and clusters is not None and clusters >= ceiling
+  if timed and held >= SCENE_BUDGET:
+    return Outcome("overload", f"ran {duration(held)}, past the budget of {duration(SCENE_BUDGET)} for a scene whose runs alone take {duration(usual)}, while {clusters} clusters ran")
   container = f"{contained} container OOM kill{'' if contained == 1 else 's'} (a cgroup at its own memory.max)"
   if code != 0:
     if contained:
       return Outcome("failed", f"exit {code} with {container} and no machine OOM kill nor memory pause: an ordinary failure")
     return Outcome("failed", f"exit {code} with no OOM kill and no memory pause: an ordinary failure")
   also = f", {container}" if contained else ""
+  if timed and held >= SLOW_FACTOR * usual:
+    return Outcome("slow", f"exit 0 with {clusters} clusters in {duration(held)}, {SLOW_FACTOR:g}x or more the {duration(usual)} of its runs alone: the climb waits{also}")
   if clusters is not None and clusters >= ceiling:
     return Outcome("clean", f"exit 0 with {clusters} clusters, at the ceiling of {ceiling}{also}")
   return Outcome("below", f"exit 0 with {clusters} clusters, under the ceiling of {ceiling}{also}")
@@ -473,7 +490,7 @@ def learn(state, kind, clusters, now, granted=None):
         del failures[key]
     learned = {**kept, "ceiling": lowered, "clean": 0, "lowered_at": now, "changed_at": now}
     return learned, (ceiling, lowered) if lowered != ceiling else None
-  if kind in ("clean", "below") and clusters is not None:
+  if kind in ("clean", "below", "slow") and clusters is not None:
     failures.pop(str(clusters), None)
   if kind != "clean":
     return kept, None
@@ -483,6 +500,28 @@ def learn(state, kind, clusters, now, granted=None):
   if clean >= CLIMB_RUNS and waited and ceiling < CLUSTERS_MAX and (lowest_ban is None or ceiling + 1 < lowest_ban):
     return {**kept, "ceiling": ceiling + 1, "clean": 0, "changed_at": now}, (ceiling, ceiling + 1)
   return {**kept, "clean": clean}, None
+
+
+def usual(durations):
+  """The usual duration of a command: the median of these seconds, None with fewer than SLOW_RUNS. Pure."""
+  return statistics.median(durations) if len(durations) >= SLOW_RUNS else None
+
+
+def runs_alone(command):
+  """The seconds of the last SLOW_WINDOW scene runs of this command line that ended clean with one cluster, from the
+  events log (the rotated generation first)."""
+  seconds = []
+  for path in (EVENTS.with_name(EVENTS.name + ".1"), EVENTS):
+    for text in read_text(path).splitlines():
+      try:
+        line = json.loads(text)
+        outcome = line.get("outcome") or {}
+        if (line.get("event"), line.get("class"), line.get("command"), line.get("exit")) == ("release", SCENE, command, 0) \
+            and outcome.get("kind") in ("clean", "below") and outcome.get("clusters") == 1 and is_number(line.get("held_seconds")):
+          seconds.append(float(line["held_seconds"]))
+      except (ValueError, AttributeError):
+        continue
+  return seconds[-SLOW_WINDOW:]
 
 
 def banned_from(state):
@@ -625,7 +664,7 @@ def table():
     ("call", "an audio capture stream running in PipeWire (`pw-dump`): the microphone in use", "yes", allows(CALL_ALLOWS)),
     ("", "", "no", "no limit"),
     ("", "", "unknown", allows(UNKNOWN_ALLOWS)),
-    ("cluster ceiling", f"the most scene clusters the scenes' runs have shown the machine holds, kept in the state folder (`cluster-ceiling.json`): one step down per incident with an OOM kill of the machine (the kernel's, less a cgroup's at its own memory.max, or systemd-oomd's) or a memory pause while a scene ran, one step up after {CLIMB_RUNS} clean runs at it, {CLIMB_HOURS} hours or more after its last change", f"1 to {CLUSTERS_MAX}", "the cluster limit's top"),
+    ("cluster ceiling", f"the most scene clusters the scenes' runs have shown the machine holds, kept in the state folder (`cluster-ceiling.json`): one step down per incident with an OOM kill of the machine (the kernel's, less a cgroup's at its own memory.max, or systemd-oomd's) or a memory pause while a scene ran, or a scene at it that ran {duration(SCENE_BUDGET)} or more, one step up after {CLIMB_RUNS} clean runs at it, {CLIMB_HOURS} hours or more after its last change; a run at it {SLOW_FACTOR:g}x or more its command's median alone ({SLOW_RUNS} runs or more) is slow and does not count", f"1 to {CLUSTERS_MAX}", "the cluster limit's top"),
     ("", "", f"a number of clusters that overloaded {BAN_FAILURES} times in a row, with no run free of overload at it between (never 1)", "banned: the limit stays under it until `heavy-run --unban <n>`, and `--status` warns"),
     ("", "", "never learned (no file)", f"{CLUSTERS_START}"),
     ("", "", "unknown (a file it cannot read)", f"{UNKNOWN_ALLOWS}"),
@@ -1117,6 +1156,9 @@ def history(since=None):
       rule = line.get("rule")
       if line.get("event") == "release":
         spent = f"held {duration(line.get('held_seconds') or 0)}, exit {line.get('exit')}"
+        outcome = line.get("outcome")
+        if isinstance(outcome, dict) and outcome.get("kind"):
+          rule = f"{outcome['kind']}: {outcome.get('cause')}"
       elif line.get("event") == "ceiling":
         spent, rule = f"ceiling {line.get('from')} -> {line.get('to')}", line.get("cause")
       elif line.get("event") in ("ban", "unban"):
@@ -1472,7 +1514,7 @@ def teach(fields, held, watch, code, kills):
   text = read_ceiling()
   state = ceiling_state(text)
   blamed = watch.blamed(kills)
-  outcome = judge(code, kills, watch.pause, blamed, state["ceiling"], watch.contained())
+  outcome = judge(code, kills, watch.pause, blamed, state["ceiling"], watch.contained(), held["held_seconds"], usual(runs_alone(fields["command"])))
   learned, change = learn(state, outcome.kind, blamed, time.time(), watch.started)
   record_event("release", {**fields, **held, "outcome": {"kind": outcome.kind, "cause": outcome.cause, "clusters": blamed}})
   if learned == state and (text is None or parse_ceiling(text) == state):

@@ -419,10 +419,12 @@ def memory_pause(readings):
   return None
 
 
-def judge(code, oom_kills, pause, clusters, ceiling):
+def judge(code, oom_kills, pause, clusters, ceiling, contained=0):
   """What a scene's run says about the clusters the machine holds. Pure.
 
-  `code` is its exit code, `oom_kills` the kernel's OOM kills while it ran (/proc/vmstat), `pause` the first memory
+  `code` is its exit code, `oom_kills` the machine's OOM kills while it ran (the kernel's less a cgroup's at its own
+  memory.max, and systemd-oomd's), `contained` those of a cgroup at its own memory.max (a pod's limit: not the machine
+  running short, as the kubelet tells a container's OOM from node memory pressure), `pause` the first memory
   reading that paused while it ran, `clusters` the most scene clusters while it ran (None: unknown) and `ceiling` the
   learned ceiling. An OOM kill or a memory pause is an overload whatever the exit: memory ran short with that many
   clusters. A failure with neither is an ordinary one (a test that failed), which teaches nothing; so is a SIGKILL
@@ -432,11 +434,15 @@ def judge(code, oom_kills, pause, clusters, ceiling):
     return Outcome("overload", f"{oom_kills} OOM kill{'' if oom_kills == 1 else 's'} (the kernel's or systemd-oomd's) while {clusters} clusters ran")
   if pause:
     return Outcome("overload", f"{pause} while {clusters} clusters ran")
+  container = f"{contained} container OOM kill{'' if contained == 1 else 's'} (a cgroup at its own memory.max)"
   if code != 0:
+    if contained:
+      return Outcome("failed", f"exit {code} with {container} and no machine OOM kill nor memory pause: an ordinary failure")
     return Outcome("failed", f"exit {code} with no OOM kill and no memory pause: an ordinary failure")
+  also = f", {container}" if contained else ""
   if clusters is not None and clusters >= ceiling:
-    return Outcome("clean", f"exit 0 with {clusters} clusters, at the ceiling of {ceiling}")
-  return Outcome("below", f"exit 0 with {clusters} clusters, under the ceiling of {ceiling}")
+    return Outcome("clean", f"exit 0 with {clusters} clusters, at the ceiling of {ceiling}{also}")
+  return Outcome("below", f"exit 0 with {clusters} clusters, under the ceiling of {ceiling}{also}")
 
 
 def learn(state, kind, clusters, now, granted=None):
@@ -515,6 +521,19 @@ def oom_kills():
   return None
 
 
+def cgroup_ooms():
+  """The times a cgroup reached its own memory.max and the kernel's OOM killer ran in it: `oom` of the hierarchical
+  memory.events of each cgroup under the root (the root has none), so each one counts once; None when none can be
+  read. A global OOM kill (the machine short of memory) moves the kernel's oom_kill and no cgroup's `oom`."""
+  counts = []
+  for child in sorted(CGROUP.iterdir()) if CGROUP.is_dir() else []:
+    for line in read_text(child / "memory.events").splitlines():
+      fields = line.split()
+      if len(fields) == 2 and fields[0] == "oom" and fields[1].isdigit():
+        counts.append(int(fields[1]))
+  return sum(counts) if counts else None
+
+
 def oomd_kills(since):
   """The kills systemd-oomd logged since this epoch (its journal lines that start with "Killed"), which the kernel's
   oom_kill does not count; 0 without journalctl (no systemd, so no systemd-oomd), None when it fails."""
@@ -545,6 +564,7 @@ class Watch:
     self.pause = None
     self.overloaded = None
     self.kills_before = oom_kills()
+    self.ooms_before = cgroup_ooms()
 
   def sample(self):
     measured = readings(self.given, SAMPLED)
@@ -560,11 +580,20 @@ class Watch:
       self.last = now
 
   def kills(self):
-    """The OOM kills since the grant; None when either count cannot be read."""
+    """The machine's OOM kills since the grant: the kernel's less a cgroup's at its own memory.max, and
+    systemd-oomd's; None when the kernel's or systemd-oomd's cannot be read. Cgroups it cannot read count every kernel
+    OOM kill as the machine's; a cgroup's OOM that killed nothing hides one of the machine's (memory pause still shows)."""
     after, oomd = oom_kills(), oomd_kills(self.started)
     if after is None or self.kills_before is None or oomd is None:
       return None
-    return max(0, after - self.kills_before) + oomd
+    return max(0, after - self.kills_before - self.contained()) + oomd
+
+  def contained(self):
+    """The OOM kills of a cgroup at its own memory.max since the grant; 0 when the cgroups cannot be read."""
+    ooms = cgroup_ooms()
+    if ooms is None or self.ooms_before is None:
+      return 0
+    return max(0, ooms - self.ooms_before)
 
   def blamed(self, kills):
     """The clusters the run is judged by: those when the overload showed, else the most it saw."""
@@ -596,7 +625,7 @@ def table():
     ("call", "an audio capture stream running in PipeWire (`pw-dump`): the microphone in use", "yes", allows(CALL_ALLOWS)),
     ("", "", "no", "no limit"),
     ("", "", "unknown", allows(UNKNOWN_ALLOWS)),
-    ("cluster ceiling", f"the most scene clusters the scenes' runs have shown the machine holds, kept in the state folder (`cluster-ceiling.json`): one step down per incident with an OOM kill (the kernel's or systemd-oomd's) or a memory pause while a scene ran, one step up after {CLIMB_RUNS} clean runs at it, {CLIMB_HOURS} hours or more after its last change", f"1 to {CLUSTERS_MAX}", "the cluster limit's top"),
+    ("cluster ceiling", f"the most scene clusters the scenes' runs have shown the machine holds, kept in the state folder (`cluster-ceiling.json`): one step down per incident with an OOM kill of the machine (the kernel's, less a cgroup's at its own memory.max, or systemd-oomd's) or a memory pause while a scene ran, one step up after {CLIMB_RUNS} clean runs at it, {CLIMB_HOURS} hours or more after its last change", f"1 to {CLUSTERS_MAX}", "the cluster limit's top"),
     ("", "", f"a number of clusters that overloaded {BAN_FAILURES} times in a row, with no run free of overload at it between (never 1)", "banned: the limit stays under it until `heavy-run --unban <n>`, and `--status` warns"),
     ("", "", "never learned (no file)", f"{CLUSTERS_START}"),
     ("", "", "unknown (a file it cannot read)", f"{UNKNOWN_ALLOWS}"),
@@ -1443,7 +1472,7 @@ def teach(fields, held, watch, code, kills):
   text = read_ceiling()
   state = ceiling_state(text)
   blamed = watch.blamed(kills)
-  outcome = judge(code, kills, watch.pause, blamed, state["ceiling"])
+  outcome = judge(code, kills, watch.pause, blamed, state["ceiling"], watch.contained())
   learned, change = learn(state, outcome.kind, blamed, time.time(), watch.started)
   record_event("release", {**fields, **held, "outcome": {"kind": outcome.kind, "cause": outcome.cause, "clusters": blamed}})
   if learned == state and (text is None or parse_ceiling(text) == state):

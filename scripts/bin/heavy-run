@@ -6,6 +6,7 @@
   heavy-run --status -- <command...>   the same, for a run of that command's class (scene, suite or small)
   heavy-run --table        the decision table, as claude/heavy-run/README.md shows it
   heavy-run --history [--since <duration>]   the decisions recorded: when the slots were fewer, why, and the waits
+  heavy-run --unban <clusters>   lift a number of scene clusters banned after overloads in a row
 
 How many slots there are is a pure function of the readings (decide): the cores, the forecast of Claude's 5-hour usage
 window, the weekly window's reset and forecast, the load average, the memory available, the kernel's pressure stall information, a call in progress and, for a scene, the scene clusters against a limit that follows the memory and a ceiling learned from the scenes' runs. The
@@ -130,6 +131,9 @@ CLUSTER_HOLDS = (  # a reading at or past its threshold: no new cluster
 # a memory pause while it ran) and climbs one step after CLIMB_RUNS clean runs at it, LOWERED_HOURS or more after the
 # last lowering. A scene's run reads the machine every SAMPLE_SECONDS while it runs.
 CLUSTERS_START = 3
+# A value of the ceiling that overloads BAN_FAILURES times in a row (no run free of overload at it between) is banned:
+# the ceiling never climbs to it again and the limit stays under it until `heavy-run --unban <n>`. One is never banned.
+BAN_FAILURES = 3
 CLUSTERS_MAX = 5
 CLIMB_RUNS = 3
 LOWERED_HOURS = 6
@@ -185,10 +189,11 @@ def classify(command):
   return SMALL
 
 
-def ceiling_verdict(ceiling):
+def ceiling_verdict(ceiling, banned=None):
+  ban = f"; {banned} or more banned" if banned else ""
   if ceiling is None:
-    return Verdict("cluster-ceiling", "cluster ceiling", "unknown", f"unknown: {UNKNOWN_ALLOWS}", None)
-  return Verdict("cluster-ceiling", "cluster ceiling", str(ceiling), f"learned from the scenes' runs, 1 to {CLUSTERS_MAX}", None)
+    return Verdict("cluster-ceiling", "cluster ceiling", "unknown", f"unknown: {UNKNOWN_ALLOWS}{ban}", None)
+  return Verdict("cluster-ceiling", "cluster ceiling", str(ceiling), f"learned from the scenes' runs, 1 to {CLUSTERS_MAX}{ban}", None)
 
 
 def cluster_limit(readings):
@@ -230,6 +235,10 @@ def cluster_limit(readings):
   else:
     candidates.append(ceiling)
     parts.append(f"ceiling {ceiling}")
+  banned = readings.get("cluster-banned")
+  if banned:
+    candidates.append(max(1, banned - 1))
+    parts.append(f"banned from {banned} ({max(1, banned - 1)})")
   lowest = min(candidates)
   limit = max(1, lowest)
   rule = "lowest of " + ", ".join(parts) + (", at least 1" if lowest < 1 else "")
@@ -291,7 +300,7 @@ def decide(readings, kind=SMALL):
   else:
     verdicts.append(Verdict("call", "call", "no", "no call: no limit", None))
   limit, limit_row = cluster_limit(readings)
-  ceiling = ceiling_verdict(readings.get("cluster-ceiling"))
+  ceiling = ceiling_verdict(readings.get("cluster-ceiling"), readings.get("cluster-banned"))
   clusters = clusters_verdict(readings.get("clusters"), kind, limit)
   verdicts += [ceiling, limit_row, clusters]
 
@@ -420,22 +429,52 @@ def learn(state, kind, clusters, now):
   """The ceiling's state after a run of this kind, and the change as (from, to), or None. Pure.
 
   An overload lowers the ceiling one under the clusters that ran, by one at least (clusters started outside heavy-run,
-  or unknown), never under 1, and starts the wait to climb again. A clean run at the ceiling counts; after CLIMB_RUNS of
-  them, LOWERED_HOURS or more after the last lowering, the ceiling climbs one step, never above CLUSTERS_MAX. Anything
-  else changes nothing.
+  or unknown), never under 1, and starts the wait to climb again; it also counts against the clusters that ran, and the
+  BAN_FAILURES-th overload in a row at a value bans it (one never). A run with no overload (clean or under the ceiling)
+  clears its clusters' count. A clean run at the ceiling counts; after CLIMB_RUNS of them, LOWERED_HOURS or more after
+  the last lowering, the ceiling climbs one step, never above CLUSTERS_MAX nor to a banned value. An ordinary failure
+  changes nothing.
   """
   ceiling, clean, lowered_at = state["ceiling"], state["clean"], state["lowered_at"]
+  failures, banned = dict(state.get("failures") or {}), dict(state.get("banned") or {})
   if kind == "overload":
     ran = ceiling if clusters is None else clusters
     lowered = max(1, min(ceiling - 1, ran - 1))
-    return {"ceiling": lowered, "clean": 0, "lowered_at": now}, (ceiling, lowered) if lowered != ceiling else None
+    if 2 <= ran <= CLUSTERS_MAX:
+      key = str(ran)
+      failures[key] = failures.get(key, 0) + 1
+      if failures[key] >= BAN_FAILURES:
+        banned[key] = now
+        del failures[key]
+    learned = {"ceiling": lowered, "clean": 0, "lowered_at": now, "failures": failures, "banned": banned}
+    return learned, (ceiling, lowered) if lowered != ceiling else None
+  if kind in ("clean", "below") and clusters is not None:
+    failures.pop(str(clusters), None)
+  kept = {"ceiling": ceiling, "clean": clean, "lowered_at": lowered_at, "failures": failures, "banned": banned}
   if kind != "clean":
-    return dict(state), None
+    return kept, None
   clean += 1
   waited = lowered_at is None or now - lowered_at >= LOWERED_HOURS * 3600
-  if clean >= CLIMB_RUNS and waited and ceiling < CLUSTERS_MAX:
-    return {"ceiling": ceiling + 1, "clean": 0, "lowered_at": lowered_at}, (ceiling, ceiling + 1)
-  return {"ceiling": ceiling, "clean": clean, "lowered_at": lowered_at}, None
+  lowest_ban = banned_from(kept)
+  if clean >= CLIMB_RUNS and waited and ceiling < CLUSTERS_MAX and (lowest_ban is None or ceiling + 1 < lowest_ban):
+    return {**kept, "ceiling": ceiling + 1, "clean": 0}, (ceiling, ceiling + 1)
+  return {**kept, "clean": clean}, None
+
+
+def banned_from(state):
+  """The lowest banned number of clusters, or None. Pure."""
+  values = [int(key) for key in (state.get("banned") or {})]
+  return min(values) if values else None
+
+
+def unban(state, clusters):
+  """The state with this number of clusters no longer banned, and its count of overloads gone. Pure."""
+  key = str(clusters)
+  return {
+    **state,
+    "failures": {name: count for name, count in (state.get("failures") or {}).items() if name != key},
+    "banned": {name: when for name, when in (state.get("banned") or {}).items() if name != key},
+  }
 
 
 def climbed(ceiling):
@@ -504,6 +543,7 @@ def table():
     ("", "", "no", "no limit"),
     ("", "", "unknown", allows(UNKNOWN_ALLOWS)),
     ("cluster ceiling", f"the most scene clusters the scenes' runs have shown the machine holds, kept in the state folder (`cluster-ceiling.json`): one under the clusters of a run with an OOM kill or a memory pause, one step up after {CLIMB_RUNS} clean runs at it, {LOWERED_HOURS} hours or more after the last lowering", f"1 to {CLUSTERS_MAX}", "the cluster limit's top"),
+    ("", "", f"a number of clusters that overloaded {BAN_FAILURES} times in a row, with no run free of overload at it between (never 1)", "banned: the limit stays under it until `heavy-run --unban <n>`, and `--status` warns"),
     ("", "", "never learned (no file)", f"{CLUSTERS_START}"),
     ("", "", "unknown (a file it cannot read)", f"{UNKNOWN_ALLOWS}"),
     ("cluster limit", f"the lowest of the clusters running plus those the memory over {MEMORY_FLOOR}% of `MemTotal` fits, each the larger of {CLUSTER_GIB:g} GiB and the running ones' average (their containers' cgroups: `memory.current` less `inactive_file`), and the cluster ceiling", "known", "that number, at least 1"),
@@ -705,14 +745,28 @@ def parse_ceiling(text):
   return {
     "ceiling": min(ceiling, CLUSTERS_MAX),
     "clean": clean if isinstance(clean, int) and not isinstance(clean, bool) and clean >= 0 else 0,
-    "lowered_at": float(lowered_at) if isinstance(lowered_at, (int, float)) and not isinstance(lowered_at, bool) else None,
+    "lowered_at": float(lowered_at) if is_number(lowered_at) else None,
+    # Counts and times of the values a ceiling may take above one; an older file has neither
+    "failures": {key: count for key, count in per_value(saved.get("failures")).items() if isinstance(count, int) and not isinstance(count, bool) and count > 0},
+    "banned": {key: float(when) for key, when in per_value(saved.get("banned")).items() if is_number(when)},
   }
+
+
+def is_number(value):
+  return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def per_value(entries):
+  """The entries of a {clusters: value} map whose key is a number of clusters from 2 to CLUSTERS_MAX."""
+  if not isinstance(entries, dict):
+    return {}
+  return {key: value for key, value in entries.items() if isinstance(key, str) and key.isdigit() and 2 <= int(key) <= CLUSTERS_MAX}
 
 
 def ceiling_state(text):
   """The state learn starts from: None (no file) is CLUSTERS_START; a text it cannot read starts from 1, since an
   unknown ceiling never raises."""
-  start = {"ceiling": CLUSTERS_START, "clean": 0, "lowered_at": None}
+  start = {"ceiling": CLUSTERS_START, "clean": 0, "lowered_at": None, "failures": {}, "banned": {}}
   if text is None:
     return start
   return parse_ceiling(text) or {**start, "ceiling": 1}
@@ -737,6 +791,14 @@ def measure_ceiling():
   return state["ceiling"] if state else None
 
 
+def measure_banned():
+  """The lowest banned number of scene clusters, None when none is banned (or the file cannot be read: the ceiling is
+  unknown then, which already allows one)."""
+  text = read_ceiling()
+  state = parse_ceiling(text) if text is not None else None
+  return banned_from(state) if state else None
+
+
 WEEKLY_MAXIMUM_AGE = 600  # seconds: as claude-usage-5h takes the 5-hour reading, which the same render saves
 WEEKLY = ("weekly-forecast", "weekly-reset")  # read together, once per reading of the machine
 K3D = ("clusters", "cluster-memory")  # one docker ps
@@ -758,6 +820,7 @@ MEASURES = {
   "clusters": None,
   "cluster-memory": None,
   "cluster-ceiling": measure_ceiling,
+  "cluster-banned": measure_banned,
 }
 # What a scene's run reads while it runs: the memory readings that may pause and the clusters
 SAMPLED = ("memory-available", "memory-pressure", "memory-full-pressure", "clusters")
@@ -783,11 +846,12 @@ def reading(text):
       raise argparse.ArgumentTypeError(f"{text}: call is yes, no or unknown")
     return name, value == "yes"
   try:
-    number = int(value) if name in ("cores", "clusters", "cluster-ceiling") else float(value)
+    number = int(value) if name in ("cores", "clusters", "cluster-ceiling", "cluster-banned") else float(value)
   except ValueError:
     number = -1
-  if not math.isfinite(number) or number < (1 if name in ("cores", "cluster-ceiling") else 0):
-    raise argparse.ArgumentTypeError(f"{text}: expected a number (cores and cluster-ceiling from 1, clusters a whole one) or unknown")
+  least = {"cores": 1, "cluster-ceiling": 1, "cluster-banned": 2}.get(name, 0)
+  if not math.isfinite(number) or number < least:
+    raise argparse.ArgumentTypeError(f"{text}: expected a number (cores and cluster-ceiling from 1, cluster-banned from 2, clusters a whole one) or unknown")
   return name, number
 
 
@@ -964,6 +1028,8 @@ def history(since=None):
         spent = f"held {duration(line.get('held_seconds') or 0)}, exit {line.get('exit')}"
       elif line.get("event") == "ceiling":
         spent, rule = f"ceiling {line.get('from')} -> {line.get('to')}", line.get("cause")
+      elif line.get("event") in ("ban", "unban"):
+        spent, rule = f"{line['event']}ned {line.get('banned')}", line.get("cause")
       else:
         spent = f"waited {duration(line.get('waited') or 0)}"
       rows.append((
@@ -1043,6 +1109,14 @@ def reserving(record, now):
   return f"{kind}: {amount:.1f} GiB reserved for {duration(left)} more"
 
 
+def banned_since(clusters):
+  """ since <the time it was banned>, from the ceiling's file, or nothing when it is not there."""
+  text = read_ceiling()
+  state = parse_ceiling(text) if text is not None else None
+  when = (state or {}).get("banned", {}).get(str(clusters))
+  return "" if when is None else datetime.datetime.fromtimestamp(when).strftime(" since %Y-%m-%d %H:%M")
+
+
 def status(given, settle_seconds, kind=SMALL):
   measured = readings(given)
   decision = decide(measured, kind)
@@ -1062,6 +1136,10 @@ def status(given, settle_seconds, kind=SMALL):
     [settling.verdict] if settling.wait and free else [admission.verdict] if admission.holds and free else []
   )
   print(f"Slots: {decision.slots} now{' (paused)' if decision.slots == PAUSE else ''}, {len(held)} held")
+  banned = measured.get("cluster-banned")
+  if banned:
+    print(f"Warning: {banned} scene clusters banned{banned_since(banned)} after {BAN_FAILURES} overloads in a row: "
+          f"the cluster limit stays under {banned} (heavy-run --unban {banned} to try it again)")
   for number, record in sorted(held.items()):
     if record:
       name = f"{who(record)}, pid {record.get('pid')}" if record.get("holder") else who(record)
@@ -1229,6 +1307,7 @@ def main():
   parser.add_argument("--status", action="store_true", help="print the slots now, who holds them, and each reading with the rule it triggered")
   parser.add_argument("--table", action="store_true", help="print the decision table in markdown")
   parser.add_argument("--history", action="store_true", help="print the decisions recorded in the events log: when the slots were fewer, why, and how long each run waited and held its slot")
+  parser.add_argument("--unban", type=int, metavar="<clusters>", help="take a banned number of scene clusters off, so the cluster ceiling may climb to it again")
   parser.add_argument("--since", type=seconds_of, metavar="<duration>", help="with --history, only the last <duration> (90s, 30m, 6h, 2d)")
   parser.add_argument("--max-wait", type=float, metavar="<seconds>", help="give up after waiting this long and exit 75 without running (default: wait for as long as it takes; 0: run now or not at all)")
   parser.add_argument("--poll", type=float, default=5.0, metavar="<seconds>", help="how often a waiting run reads the machine again (default: 5)")
@@ -1248,6 +1327,8 @@ def main():
     return 0
   if arguments.history:
     return history(arguments.since)
+  if arguments.unban is not None:
+    return lift(arguments.unban)
   command = arguments.command[1:] if arguments.command[:1] == ["--"] else arguments.command
   if arguments.status:
     return status(given, arguments.settle, classify(command))
@@ -1305,6 +1386,23 @@ def teach(fields, held, watch, code, kills):
   if change:
     cause = outcome.cause if outcome.kind == "overload" else climbed(change[0])
     record_event("ceiling", {**fields, "slot": held["slot"], "from": change[0], "to": change[1], "cause": cause, "clusters": watch.clusters, "exit": code})
+  for key in sorted(set(learned["banned"]) - set(state["banned"]), key=int):
+    cause = f"{BAN_FAILURES} overloads in a row with {key} clusters, the last: {outcome.cause}"
+    record_event("ban", {**fields, "slot": held["slot"], "banned": int(key), "cause": cause, "clusters": watch.clusters, "exit": code})
+
+
+def lift(clusters):
+  """`heavy-run --unban <n>`: under the gate, takes a banned number of clusters off, recorded as an unban event."""
+  with gate():
+    text = read_ceiling()
+    state = parse_ceiling(text) if text is not None else None
+    if not state or str(clusters) not in state["banned"]:
+      say(f"{clusters} scene clusters are not banned")
+      return 1
+    write_ceiling(unban(state, clusters))
+    record_event("unban", {"pid": os.getpid(), "holder": os.environ.get("AGENT_NAME") or None, "banned": clusters, "cause": "heavy-run --unban"})
+  say(f"{clusters} scene clusters no longer banned")
+  return 0
 
 
 if __name__ == "__main__":

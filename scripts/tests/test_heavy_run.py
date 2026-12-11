@@ -44,6 +44,7 @@ CALM = {
   "clusters": 0,
   "cluster-memory": 0.0,
   "cluster-ceiling": 3,
+  "cluster-banned": None,
 }
 OMIT = ...  # a reading left out of --reading, so the run measures it (the learned ceiling, in its own state folder)
 
@@ -256,6 +257,14 @@ class Decision(unittest.TestCase):
         self.assertEqual(self.scene(cluster_ceiling=5, clusters=2, cluster_memory=8.0, **changes).slots, self.heavy_run.PAUSE)
     self.assertEqual(self.limit(cluster_ceiling=5, memory_pressure_60=4.9, cpu_pressure=39.0)[0], 3, "under the thresholds: the memory decides")
 
+  def test_a_banned_value_caps_the_cluster_limit_under_it(self):
+    limit, rule = self.limit(cluster_ceiling=5, cluster_banned=3)
+    self.assertEqual(limit, 2)
+    self.assertTrue(rule.endswith(", ceiling 5, banned from 3 (2)"), rule)
+    rules = {verdict.name: verdict.rule for verdict in self.scene(cluster_ceiling=2, cluster_banned=3).verdicts}
+    self.assertEqual(rules["cluster-ceiling"], "learned from the scenes' runs, 1 to 5; 3 or more banned")
+    self.assertNotIn("banned", self.limit(cluster_ceiling=5)[1], "nothing banned: no part")
+
   def test_an_unknown_cluster_reading_never_raises_the_limit(self):
     self.assertEqual(self.limit(memory_available=None), (1, "lowest of memory unknown (1), ceiling 3"))
     self.assertEqual(self.limit(cluster_ceiling=None)[0], 1)
@@ -450,14 +459,14 @@ class Learning(unittest.TestCase):
     self.assertEqual(self.judge(clusters=2, ceiling=3), ("below", "exit 0 with 2 clusters, under the ceiling of 3"))
     self.assertEqual(self.judge(clusters=None, ceiling=3).kind, "below", "an unknown count never climbs")
 
-  def state(self, ceiling=3, clean=0, lowered_at=None):
-    return {"ceiling": ceiling, "clean": clean, "lowered_at": lowered_at}
+  def state(self, ceiling=3, clean=0, lowered_at=None, failures=None, banned=None):
+    return {"ceiling": ceiling, "clean": clean, "lowered_at": lowered_at, "failures": failures or {}, "banned": banned or {}}
 
   def learn(self, state, kind, clusters=3, now=100000.0):
     return self.heavy_run.learn(state, kind, clusters, now)
 
   def test_an_overload_lowers_the_ceiling_under_the_clusters_that_ran(self):
-    self.assertEqual(self.learn(self.state(4, clean=2), "overload", clusters=3), ({"ceiling": 2, "clean": 0, "lowered_at": 100000.0}, (4, 2)))
+    self.assertEqual(self.learn(self.state(4, clean=2), "overload", clusters=3), (self.state(2, lowered_at=100000.0, failures={"3": 1}), (4, 2)))
     self.assertEqual(self.learn(self.state(3), "overload", clusters=3)[1], (3, 2))
     self.assertEqual(self.learn(self.state(3), "overload", clusters=5)[1], (3, 2), "clusters started outside heavy-run: one less")
     self.assertEqual(self.learn(self.state(3), "overload", clusters=None)[1], (3, 2), "an unknown count: one less")
@@ -476,7 +485,7 @@ class Learning(unittest.TestCase):
       self.assertIsNone(change, "within 6 hours of the lowering")
     self.assertEqual(state["clean"], 3)
     state, change = self.learn(state, "clean", clusters=2, now=100000.0 + 6 * hours)
-    self.assertEqual((state, change), ({"ceiling": 3, "clean": 0, "lowered_at": 100000.0}, (2, 3)))
+    self.assertEqual((state, change), (self.state(3, lowered_at=100000.0), (2, 3)))
     for count in (1, 2):
       state, change = self.learn(state, "clean", clusters=3, now=100000.0 + 7 * hours)
       self.assertIsNone(change, f"{count} of 3 clean runs")
@@ -489,14 +498,49 @@ class Learning(unittest.TestCase):
   def test_an_ordinary_failure_or_a_run_under_the_ceiling_changes_nothing(self):
     for kind in ("failed", "below"):
       with self.subTest(kind=kind):
-        self.assertEqual(self.learn(self.state(3, clean=1), kind), (self.state(3, clean=1), None))
+        self.assertEqual(self.learn(self.state(3, clean=1), kind, clusters=None), (self.state(3, clean=1), None))
 
   def test_a_state_it_cannot_read_starts_from_one_and_a_missing_one_from_three(self):
     self.assertEqual(self.heavy_run.ceiling_state(None)["ceiling"], 3)
     for broken in ("not json", "[]", '{"ceiling": "x"}', '{"ceiling": 0}', '{"ceiling": true}'):
       with self.subTest(broken=broken):
-        self.assertEqual(self.heavy_run.ceiling_state(broken), {"ceiling": 1, "clean": 0, "lowered_at": None})
-    self.assertEqual(self.heavy_run.ceiling_state('{"ceiling": 9, "clean": 1}'), {"ceiling": 5, "clean": 1, "lowered_at": None}, "held to the bounds")
+        self.assertEqual(self.heavy_run.ceiling_state(broken), self.state(1))
+    self.assertEqual(self.heavy_run.ceiling_state('{"ceiling": 9, "clean": 1}'), self.state(5, clean=1), "held to the bounds; an older file has no failures nor bans")
+    self.assertEqual(
+      self.heavy_run.ceiling_state('{"ceiling": 3, "clean": 0, "failures": {"4": 2, "x": 1, "5": -1}, "banned": {"4": 10.0, "1": 5.0, "9": 3.0, "5": "x"}}'),
+      self.state(3, failures={"4": 2}, banned={"4": 10.0}), "only counts and times of values from 2 to 5",
+    )
+
+  def test_three_overloads_in_a_row_at_a_value_ban_it(self):
+    state, change = self.learn(self.state(4), "overload", clusters=4)
+    self.assertEqual((state["ceiling"], state["failures"], state["banned"], change), (3, {"4": 1}, {}, (4, 3)))
+    state = {**state, "ceiling": 4}  # climbed back to 4
+    state, _ = self.learn(state, "overload", clusters=4, now=200000.0)
+    self.assertEqual(state["failures"], {"4": 2})
+    state = {**state, "ceiling": 4}
+    state, change = self.learn(state, "overload", clusters=4, now=300000.0)
+    self.assertEqual((state["ceiling"], state["failures"], state["banned"], change), (3, {}, {"4": 300000.0}, (4, 3)))
+    self.assertEqual(self.heavy_run.banned_from(state), 4)
+    self.assertIsNone(self.heavy_run.banned_from(self.state(3)))
+
+  def test_one_cluster_is_never_banned(self):
+    state = self.state(1, failures={"1": 2})
+    state, _ = self.learn(state, "overload", clusters=1)
+    self.assertEqual((state["ceiling"], state["banned"]), (1, {}))
+
+  def test_a_run_with_no_overload_at_a_value_clears_its_failures_and_an_ordinary_failure_does_not(self):
+    self.assertEqual(self.learn(self.state(4, failures={"4": 2, "5": 1}), "clean", clusters=4)[0]["failures"], {"5": 1})
+    self.assertEqual(self.learn(self.state(5, failures={"4": 2}), "below", clusters=4)[0]["failures"], {})
+    self.assertEqual(self.learn(self.state(4, failures={"4": 2}), "failed", clusters=4)[0]["failures"], {"4": 2})
+
+  def test_the_ceiling_never_climbs_to_a_banned_value(self):
+    state, change = self.learn(self.state(3, clean=2, banned={"4": 1.0}), "clean", clusters=3)
+    self.assertEqual((state["ceiling"], state["clean"], change), (3, 3, None))
+    self.assertEqual(self.learn(self.state(3, clean=2, banned={"5": 1.0}), "clean", clusters=3)[1], (3, 4), "a ban above the next step")
+
+  def test_unban_takes_a_value_off_and_its_failures(self):
+    state = self.state(3, failures={"4": 1}, banned={"4": 1.0, "5": 2.0})
+    self.assertEqual(self.heavy_run.unban(state, 4), self.state(3, banned={"5": 2.0}))
 
   def test_a_memory_pause_is_the_first_memory_reading_that_pauses(self):
     calm = with_changes({})
@@ -922,7 +966,7 @@ class Runs(unittest.TestCase):
     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "inner\n", ""))
 
   def test_an_unknown_reading_name_or_value_is_refused(self):
-    for reading in ("cluster-ceiling=0", "cluster-ceiling=1.5", "cluster-memory=-1", "temperature=40", "load=high", "load=nan", "load=-1", "call=maybe", "cores=0", "load", "clusters=1.5", "clusters=-1"):
+    for reading in ("cluster-banned=1", "cluster-ceiling=0", "cluster-ceiling=1.5", "cluster-memory=-1", "temperature=40", "load=high", "load=nan", "load=-1", "call=maybe", "cores=0", "load", "clusters=1.5", "clusters=-1"):
       with self.subTest(reading=reading):
         result = subprocess.run([SCRIPT, "--reading", reading, "--status"], capture_output=True, text=True, env=self.environment)
         self.assertEqual(result.returncode, 2)
@@ -936,7 +980,7 @@ class Runs(unittest.TestCase):
   # --- The readings it measures when they are not given ---
 
   def status_without(self, missing, environment=None):
-    readings = [f"{name}={'yes' if value is True else 'no' if value is False else value}" for name, value in CALM.items() if name != missing]
+    readings = [f"{name}={'yes' if value is True else 'no' if value is False else 'unknown' if value is None else value}" for name, value in CALM.items() if name != missing]
     arguments = [argument for reading in readings for argument in ("--reading", reading)]
     result = subprocess.run([SCRIPT, *arguments, "--status"], capture_output=True, text=True, env={**self.environment, **(environment or {})})
     self.assertEqual(result.returncode, 0)
@@ -1174,6 +1218,32 @@ class Runs(unittest.TestCase):
     self.assertEqual(self.heavy_run("--", "make", "checks", environment=environment, cluster_ceiling=OMIT).returncode, 1)
     self.assertFalse(self.ceiling_file().exists())
     self.assertNotIn("outcome", self.events()[-1])
+
+  def test_a_third_overload_in_a_row_bans_the_value_warns_in_status_and_unban_lifts_it(self):
+    self.ceiling_file().parent.mkdir()
+    self.ceiling_file().write_text(json.dumps({"ceiling": 4, "clean": 0, "lowered_at": None, "failures": {"4": 2}, "banned": {}}))
+    environment = {**self.fake_proc(), "AGENT_NAME": "tester"}
+    self.scene(f"echo 'oom_kill 1' > {self.work}/proc/vmstat; exit 1", environment, clusters=3)
+    saved = json.loads(self.ceiling_file().read_text())
+    self.assertEqual((saved["ceiling"], list(saved["banned"]), saved["failures"]), (3, ["4"], {}))
+    ceiling, banned = self.events()[-2:]
+    self.assertEqual((ceiling["event"], ceiling["from"], ceiling["to"]), ("ceiling", 4, 3))
+    self.assertEqual((banned["event"], banned["banned"], banned["cause"]),
+                     ("ban", 4, "3 overloads in a row with 4 clusters, the last: 1 OOM kill in the kernel while 4 clusters ran"))
+    history = subprocess.run([SCRIPT, "--history"], capture_output=True, text=True, env=self.environment).stdout
+    self.assertRegex(history.splitlines()[-1], r"ban\s+tester\s+scene\s+\d\s+banned 4\s+3 overloads in a row with 4 clusters")
+    status = self.heavy_run("--status", cluster_ceiling=OMIT, cluster_banned=OMIT).stdout.splitlines()
+    self.assertRegex(status[1], r"^Warning: 4 scene clusters banned since \d{4}-\d\d-\d\d \d\d:\d\d after 3 overloads in a row: "
+                                r"the cluster limit stays under 4 \(heavy-run --unban 4 to try it again\)$")
+    self.assertEqual(self.row("\n".join(status), "cluster ceiling")[2], "learned from the scenes' runs, 1 to 5; 4 or more banned")
+    result = self.heavy_run("--unban", "4", environment={"AGENT_NAME": "tester"})
+    self.assertEqual((result.returncode, result.stderr), (0, "heavy-run: 4 scene clusters no longer banned\n"))
+    self.assertEqual(json.loads(self.ceiling_file().read_text())["banned"], {})
+    self.assertEqual((self.events()[-1]["event"], self.events()[-1]["banned"], self.events()[-1]["holder"]), ("unban", 4, "tester"))
+    status = self.heavy_run("--status", cluster_ceiling=OMIT, cluster_banned=OMIT).stdout
+    self.assertNotIn("Warning", status)
+    result = self.heavy_run("--unban", "4")
+    self.assertEqual((result.returncode, result.stderr), (1, "heavy-run: 4 scene clusters are not banned\n"))
 
   def test_status_reads_the_learned_ceiling_and_an_unreadable_one_is_unknown(self):
     self.ceiling_file().parent.mkdir()

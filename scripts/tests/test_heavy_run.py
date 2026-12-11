@@ -419,6 +419,91 @@ class Reservations(unittest.TestCase):
     self.assertEqual(self.heavy_run.reserved({}, now), 0.0)
 
 
+class Learning(unittest.TestCase):
+  """The cluster ceiling: what a scene's run says about the clusters the machine holds (judge), and the ceiling that
+  follows (learn). Both pure: the tests give them the run and the state and check the outcome."""
+
+  @classmethod
+  def setUpClass(cls):
+    cls.heavy_run = load()
+
+  def judge(self, code=0, oom_kills=0, pause=None, clusters=3, ceiling=3):
+    return self.heavy_run.judge(code, oom_kills, pause, clusters, ceiling)
+
+  def test_the_bounds(self):
+    self.assertEqual((self.heavy_run.CLUSTERS_START, self.heavy_run.CLUSTERS_MAX, self.heavy_run.CLIMB_RUNS, self.heavy_run.LOWERED_HOURS), (3, 5, 3, 6))
+
+  def test_an_oom_kill_or_a_memory_pause_during_the_run_is_an_overload_whatever_the_exit(self):
+    self.assertEqual(self.judge(code=2, oom_kills=1), ("overload", "1 OOM kill in the kernel while 3 clusters ran"))
+    self.assertEqual(self.judge(code=0, oom_kills=2).kind, "overload")
+    self.assertEqual(self.judge(code=1, pause="memory full pressure 8.0% (5% or more: pause)"),
+                     ("overload", "memory full pressure 8.0% (5% or more: pause) while 3 clusters ran"))
+
+  def test_a_failure_with_no_sign_of_memory_overload_is_an_ordinary_one(self):
+    self.assertEqual(self.judge(code=1), ("failed", "exit 1 with no OOM kill and no memory pause: an ordinary failure"))
+    self.assertEqual(self.judge(code=137).kind, "failed", "a SIGKILL alone may be anyone's")
+
+  def test_a_run_at_the_ceiling_is_clean_and_one_under_it_says_nothing(self):
+    self.assertEqual(self.judge(clusters=3, ceiling=3), ("clean", "exit 0 with 3 clusters, at the ceiling of 3"))
+    self.assertEqual(self.judge(clusters=2, ceiling=3), ("below", "exit 0 with 2 clusters, under the ceiling of 3"))
+    self.assertEqual(self.judge(clusters=None, ceiling=3).kind, "below", "an unknown count never climbs")
+
+  def state(self, ceiling=3, clean=0, lowered_at=None):
+    return {"ceiling": ceiling, "clean": clean, "lowered_at": lowered_at}
+
+  def learn(self, state, kind, clusters=3, now=100000.0):
+    return self.heavy_run.learn(state, kind, clusters, now)
+
+  def test_an_overload_lowers_the_ceiling_under_the_clusters_that_ran(self):
+    self.assertEqual(self.learn(self.state(4, clean=2), "overload", clusters=3), ({"ceiling": 2, "clean": 0, "lowered_at": 100000.0}, (4, 2)))
+    self.assertEqual(self.learn(self.state(3), "overload", clusters=3)[1], (3, 2))
+    self.assertEqual(self.learn(self.state(3), "overload", clusters=5)[1], (3, 2), "clusters started outside heavy-run: one less")
+    self.assertEqual(self.learn(self.state(3), "overload", clusters=None)[1], (3, 2), "an unknown count: one less")
+
+  def test_the_ceiling_never_goes_under_one(self):
+    self.assertEqual(self.learn(self.state(2), "overload", clusters=1)[1], (2, 1))
+    state, change = self.learn(self.state(1), "overload", clusters=1)
+    self.assertEqual((state["ceiling"], change), (1, None))
+    self.assertEqual(state["lowered_at"], 100000.0, "the wait to climb starts again")
+
+  def test_clean_runs_at_the_ceiling_climb_one_step_after_the_wait(self):
+    hours = 3600
+    state = self.state(2, lowered_at=100000.0)
+    for _ in range(3):
+      state, change = self.learn(state, "clean", clusters=2, now=100000.0 + 5 * hours)
+      self.assertIsNone(change, "within 6 hours of the lowering")
+    self.assertEqual(state["clean"], 3)
+    state, change = self.learn(state, "clean", clusters=2, now=100000.0 + 6 * hours)
+    self.assertEqual((state, change), ({"ceiling": 3, "clean": 0, "lowered_at": 100000.0}, (2, 3)))
+    for count in (1, 2):
+      state, change = self.learn(state, "clean", clusters=3, now=100000.0 + 7 * hours)
+      self.assertIsNone(change, f"{count} of 3 clean runs")
+    self.assertEqual(self.learn(state, "clean", clusters=3, now=100000.0 + 7 * hours)[1], (3, 4))
+
+  def test_the_ceiling_never_goes_above_the_maximum(self):
+    state, change = self.learn(self.state(5, clean=2), "clean", clusters=5)
+    self.assertEqual((state["ceiling"], change), (5, None))
+
+  def test_an_ordinary_failure_or_a_run_under_the_ceiling_changes_nothing(self):
+    for kind in ("failed", "below"):
+      with self.subTest(kind=kind):
+        self.assertEqual(self.learn(self.state(3, clean=1), kind), (self.state(3, clean=1), None))
+
+  def test_a_state_it_cannot_read_starts_from_one_and_a_missing_one_from_three(self):
+    self.assertEqual(self.heavy_run.ceiling_state(None)["ceiling"], 3)
+    for broken in ("not json", "[]", '{"ceiling": "x"}', '{"ceiling": 0}', '{"ceiling": true}'):
+      with self.subTest(broken=broken):
+        self.assertEqual(self.heavy_run.ceiling_state(broken), {"ceiling": 1, "clean": 0, "lowered_at": None})
+    self.assertEqual(self.heavy_run.ceiling_state('{"ceiling": 9, "clean": 1}'), {"ceiling": 5, "clean": 1, "lowered_at": None}, "held to the bounds")
+
+  def test_a_memory_pause_is_the_first_memory_reading_that_pauses(self):
+    calm = with_changes({})
+    self.assertIsNone(self.heavy_run.memory_pause(calm))
+    self.assertEqual(self.heavy_run.memory_pause(with_changes({"memory_full_pressure": 8.0})), "memory full pressure 8.0% (5% or more: pause)")
+    self.assertEqual(self.heavy_run.memory_pause(with_changes({"memory_available": 9.0})), "memory available 9.0% (under 10%: pause)")
+    self.assertIsNone(self.heavy_run.memory_pause(with_changes({"memory_pressure": None, "cpu_pressure": 99.0})), "unknown or not memory: no pause")
+
+
 class Signals(unittest.TestCase):
   def test_a_signal_that_arrives_while_the_command_starts_is_passed_on_to_it(self):
     heavy_run = load()
@@ -1035,10 +1120,58 @@ class Runs(unittest.TestCase):
     status = self.heavy_run("--status", memory_available=40.0).stdout
     self.assertEqual(self.row(status, "memory reserved")[2], "12.8 GiB available - 4.0 reserved - 0.5 for a small command = 8.3 GiB, the floor of 6.4 or more: no limit")
 
-  # --- The cluster ceiling ---
+  # --- The cluster ceiling, learned from the scenes' runs ---
 
   def ceiling_file(self):
     return self.state / "heavy-run" / "cluster-ceiling.json"
+
+  def fake_proc(self, oom_kills=0):
+    proc = self.work / "proc"
+    proc.mkdir(exist_ok=True)
+    (proc / "vmstat").write_text(f"pgfault 1\noom_kill {oom_kills}\n")
+    return {"HEAVY_RUN_PROC": str(proc)}
+
+  def scene(self, script, environment=None, **changes):
+    return self.heavy_run("--", "sh", "-c", script, "test/scene-x", environment=environment, cluster_ceiling=OMIT, **changes)
+
+  def test_a_scene_with_an_oom_kill_lowers_the_ceiling_records_why_and_the_next_scene_sees_it(self):
+    environment = {**self.fake_proc(), "AGENT_NAME": "tester"}
+    # The command itself moves the kernel's counter, as the OOM killer would while it runs
+    result = self.scene(f"echo 'oom_kill 1' > {self.work}/proc/vmstat; exit 1", environment, clusters=2)
+    self.assertEqual(result.returncode, 1)
+    self.assertEqual(json.loads(self.ceiling_file().read_text())["ceiling"], 2)
+    grant, released, ceiling = self.events()
+    self.assertEqual((grant["event"], released["event"], ceiling["event"]), ("grant", "release", "ceiling"))
+    self.assertEqual(released["outcome"], {"kind": "overload", "cause": "1 OOM kill in the kernel while 3 clusters ran", "clusters": 3})
+    self.assertEqual({name: ceiling[name] for name in ("from", "to", "cause", "exit", "class", "holder")},
+                     {"from": 3, "to": 2, "cause": "1 OOM kill in the kernel while 3 clusters ran", "exit": 1, "class": "scene", "holder": "tester"})
+    history = subprocess.run([SCRIPT, "--history"], capture_output=True, text=True, env=self.environment).stdout
+    self.assertRegex(history.splitlines()[-1], r"ceiling\s+tester\s+scene\s+2\s+ceiling 3 -> 2\s+1 OOM kill in the kernel while 3 clusters ran$")
+    status = self.heavy_run("--status", "--", "make", "scene-y", clusters=2, cluster_ceiling=OMIT).stdout
+    self.assertEqual(self.row(status, "cluster ceiling")[:2], ["cluster ceiling", "2"])
+    self.assertEqual(self.row(status, "clusters"), ["clusters", "2", "2 or more, a scene: pause", "<- decides"])
+
+  def test_an_ordinary_failure_changes_nothing_and_its_release_says_why(self):
+    result = self.scene("exit 1", self.fake_proc(), clusters=2)
+    self.assertEqual(result.returncode, 1)
+    self.assertFalse(self.ceiling_file().exists())
+    self.assertEqual([line["event"] for line in self.events()], ["grant", "release"])
+    self.assertEqual(self.events()[-1]["outcome"]["kind"], "failed")
+
+  def test_clean_scenes_at_the_ceiling_climb_it_after_the_wait(self):
+    self.ceiling_file().parent.mkdir()
+    self.ceiling_file().write_text(json.dumps({"ceiling": 2, "clean": 2, "lowered_at": time.time() - 7 * 3600}))
+    self.assertEqual(self.scene("exit 0", self.fake_proc(), clusters=1).returncode, 0)
+    self.assertEqual(json.loads(self.ceiling_file().read_text())["ceiling"], 3)
+    ceiling = self.events()[-1]
+    self.assertEqual((ceiling["event"], ceiling["from"], ceiling["to"]), ("ceiling", 2, 3))
+    self.assertEqual(ceiling["cause"], "3 clean runs at the ceiling of 2, 6h or more after the last lowering")
+
+  def test_a_suite_never_teaches_the_ceiling(self):
+    environment = {**self.fake_proc(), **self.fake_tool("make", "echo 'oom_kill 1' > $HEAVY_RUN_PROC/vmstat; exit 1")}
+    self.assertEqual(self.heavy_run("--", "make", "checks", environment=environment, cluster_ceiling=OMIT).returncode, 1)
+    self.assertFalse(self.ceiling_file().exists())
+    self.assertNotIn("outcome", self.events()[-1])
 
   def test_status_reads_the_learned_ceiling_and_an_unreadable_one_is_unknown(self):
     self.ceiling_file().parent.mkdir()

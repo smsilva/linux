@@ -381,6 +381,104 @@ def reserved(held, now):
   return float(sum(reservation(record, now) for record in held.values()))
 
 
+# --- The cluster ceiling, learned from the scenes' runs ---
+
+Outcome = collections.namedtuple("Outcome", "kind cause")  # kind: overload, failed, clean or below
+
+
+def memory_pause(readings):
+  """The first memory reading that pauses, as `label value (rule)`, or None. Pure."""
+  for name, label, unit, _, high_is_bad, rows in LIMITS:
+    if name.startswith("memory") and any(limit == PAUSE for _, limit in rows):
+      verdict = limit_verdict(name, label, unit, high_is_bad, rows, readings.get(name))
+      if verdict.limit == PAUSE:
+        return f"{label} {verdict.value} ({verdict.rule})"
+  return None
+
+
+def judge(code, oom_kills, pause, clusters, ceiling):
+  """What a scene's run says about the clusters the machine holds. Pure.
+
+  `code` is its exit code, `oom_kills` the kernel's OOM kills while it ran (/proc/vmstat), `pause` the first memory
+  reading that paused while it ran, `clusters` the most scene clusters while it ran (None: unknown) and `ceiling` the
+  learned ceiling. An OOM kill or a memory pause is an overload whatever the exit: memory ran short with that many
+  clusters. A failure with neither is an ordinary one (a test that failed), which teaches nothing; so is a SIGKILL
+  alone, which may be anyone's. A clean run with as many clusters as the ceiling is one at the ceiling.
+  """
+  if oom_kills:
+    return Outcome("overload", f"{oom_kills} OOM kill{'' if oom_kills == 1 else 's'} in the kernel while {clusters} clusters ran")
+  if pause:
+    return Outcome("overload", f"{pause} while {clusters} clusters ran")
+  if code != 0:
+    return Outcome("failed", f"exit {code} with no OOM kill and no memory pause: an ordinary failure")
+  if clusters is not None and clusters >= ceiling:
+    return Outcome("clean", f"exit 0 with {clusters} clusters, at the ceiling of {ceiling}")
+  return Outcome("below", f"exit 0 with {clusters} clusters, under the ceiling of {ceiling}")
+
+
+def learn(state, kind, clusters, now):
+  """The ceiling's state after a run of this kind, and the change as (from, to), or None. Pure.
+
+  An overload lowers the ceiling one under the clusters that ran, by one at least (clusters started outside heavy-run,
+  or unknown), never under 1, and starts the wait to climb again. A clean run at the ceiling counts; after CLIMB_RUNS of
+  them, LOWERED_HOURS or more after the last lowering, the ceiling climbs one step, never above CLUSTERS_MAX. Anything
+  else changes nothing.
+  """
+  ceiling, clean, lowered_at = state["ceiling"], state["clean"], state["lowered_at"]
+  if kind == "overload":
+    ran = ceiling if clusters is None else clusters
+    lowered = max(1, min(ceiling - 1, ran - 1))
+    return {"ceiling": lowered, "clean": 0, "lowered_at": now}, (ceiling, lowered) if lowered != ceiling else None
+  if kind != "clean":
+    return dict(state), None
+  clean += 1
+  waited = lowered_at is None or now - lowered_at >= LOWERED_HOURS * 3600
+  if clean >= CLIMB_RUNS and waited and ceiling < CLUSTERS_MAX:
+    return {"ceiling": ceiling + 1, "clean": 0, "lowered_at": lowered_at}, (ceiling, ceiling + 1)
+  return {"ceiling": ceiling, "clean": clean, "lowered_at": lowered_at}, None
+
+
+def climbed(ceiling):
+  return f"{CLIMB_RUNS} clean runs at the ceiling of {ceiling}, {LOWERED_HOURS}h or more after the last lowering"
+
+
+def write_ceiling(state):
+  """Under the gate: the ceiling's state, written whole (a file beside it, then moved over it)."""
+  partial = CEILING.with_name(CEILING.name + ".partial")
+  partial.write_text(json.dumps(state) + "\n")
+  os.replace(partial, CEILING)
+
+
+def oom_kills():
+  """The kernel's OOM kills since boot (`oom_kill` of /proc/vmstat, a cgroup's OOM kills included); None unknown."""
+  for line in read_text(PROC / "vmstat").splitlines():
+    fields = line.split()
+    if len(fields) == 2 and fields[0] == "oom_kill" and fields[1].isdigit():
+      return int(fields[1])
+  return None
+
+
+class Watch:
+  """What a scene's run shows while it runs: the most scene clusters (its own counted from its grant), the first memory
+  reading that paused, and the kernel's OOM kills."""
+
+  def __init__(self, given, granted):
+    self.given = given
+    self.clusters = None if granted.get("clusters") is None else granted["clusters"] + 1
+    self.pause = None
+    self.kills_before = oom_kills()
+
+  def sample(self):
+    measured = readings(self.given, SAMPLED)
+    if measured.get("clusters") is not None:
+      self.clusters = max(self.clusters or 0, measured["clusters"])
+    self.pause = self.pause or memory_pause(measured)
+
+  def kills(self):
+    after = oom_kills()
+    return max(0, after - self.kills_before) if after is not None and self.kills_before is not None else 0
+
+
 def table():
   """The decision table in markdown, from the same constants decide and settle use."""
   rows = [
@@ -861,13 +959,16 @@ def history(since=None):
         continue
       if oldest and moment < oldest:
         continue
+      rule = line.get("rule")
       if line.get("event") == "release":
         spent = f"held {duration(line.get('held_seconds') or 0)}, exit {line.get('exit')}"
+      elif line.get("event") == "ceiling":
+        spent, rule = f"ceiling {line.get('from')} -> {line.get('to')}", line.get("cause")
       else:
         spent = f"waited {duration(line.get('waited') or 0)}"
       rows.append((
         moment.strftime("%Y-%m-%d %H:%M:%S"), shown(line.get("event"), 10), who(line), shown(line.get("class"), 10),
-        str(line.get("slots")), spent, shown(line.get("rule"), 200),
+        str(line.get("slots")), spent, shown(rule, 200),
       ))
   widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]) - 1)]
   for row in rows:
@@ -1030,13 +1131,14 @@ def die_with(parent):
   return before_exec
 
 
-def run(command, environment=None):
+def run(command, environment=None, sample=None):
   """Runs the command under a leader (lead, this same script), which does not inherit the lock: a process the command
   leaves behind never keeps the slot. The leader starts a session and a process group of its own and dies with
   heavy-run, so a SIGKILL of heavy-run, which no handler sees, still ends the command (pdeathsig reaches only the
   direct child, which is why the leader is there: it passes the signal on to the whole group). SIGINT, SIGTERM and
   SIGHUP are passed on to it, one that arrives while it starts included: handled only once the child is there, such a
-  signal would end heavy-run and leave the command running with no slot."""
+  signal would end heavy-run and leave the command running with no slot. `sample`, when given, is called every
+  SAMPLE_SECONDS while the command runs (a scene's Watch)."""
   child = None
   early = []
 
@@ -1056,7 +1158,15 @@ def run(command, environment=None):
     return 126
   for received in early:
     child.send_signal(received)
-  code = child.wait()
+  while True:
+    try:
+      code = child.wait(timeout=SAMPLE_SECONDS) if sample else child.wait()
+      break
+    except subprocess.TimeoutExpired:
+      try:
+        sample()
+      except (OSError, ValueError):
+        pass
   return 128 - code if code < 0 else code
 
 
@@ -1156,13 +1266,45 @@ def main():
     return GAVE_UP
   number, handle, fields = slot
   granted, code = time.monotonic(), None
+  watch = Watch(given, fields["readings"]) if record["class"] == SCENE else None
   try:
-    code = run(command, {**os.environ, INSIDE: str(number)})
+    code = run(command, {**os.environ, INSIDE: str(number)}, watch.sample if watch else None)
     return code
   finally:
     release(handle)
+    held = {"slot": number, "held_seconds": round(time.monotonic() - granted, 1), "exit": code}
+    kills = None
+    if watch and code is not None:
+      try:
+        watch.sample()  # the end of the run, outside the gate: a docker ps may take seconds
+        kills = watch.kills()
+      except (OSError, ValueError):
+        kills = None
     with gate():
-      record_event("release", {**fields, "slot": number, "held_seconds": round(time.monotonic() - granted, 1), "exit": code})
+      teach(fields, held, watch, code, kills)
+
+
+def teach(fields, held, watch, code, kills):
+  """Under the gate: records the release and, for a scene, what its run taught the cluster ceiling, with a change of
+  the ceiling as its own event. A ceiling that cannot be written says so and never stops a run."""
+  if watch is None or kills is None:
+    record_event("release", {**fields, **held})
+    return
+  text = read_ceiling()
+  state = ceiling_state(text)
+  outcome = judge(code, kills, watch.pause, watch.clusters, state["ceiling"])
+  learned, change = learn(state, outcome.kind, watch.clusters, time.time())
+  record_event("release", {**fields, **held, "outcome": {"kind": outcome.kind, "cause": outcome.cause, "clusters": watch.clusters}})
+  if learned == state and (text is None or parse_ceiling(text) == state):
+    return  # nothing learned, and nothing to mend
+  try:
+    write_ceiling(learned)
+  except OSError as error:
+    say(f"cannot keep the cluster ceiling in {CEILING}: {error.strerror}")
+    return
+  if change:
+    cause = outcome.cause if outcome.kind == "overload" else climbed(change[0])
+    record_event("ceiling", {**fields, "slot": held["slot"], "from": change[0], "to": change[1], "cause": cause, "clusters": watch.clusters, "exit": code})
 
 
 if __name__ == "__main__":

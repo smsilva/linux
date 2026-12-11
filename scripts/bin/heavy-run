@@ -111,7 +111,7 @@ MEMORY_FLOOR = 20
 
 # The throwaway clusters of the scenes: with CLUSTERS_LIMIT of them running, no new scene is granted (#344)
 CLUSTER_PREFIX = "nereus-scn-"
-CLUSTERS_LIMIT = 2
+CLUSTERS_LIMIT = 3
 
 Verdict = collections.namedtuple("Verdict", "name label value rule limit")  # limit: the most slots, None for no limit
 Decision = collections.namedtuple("Decision", "slots verdicts deciding")

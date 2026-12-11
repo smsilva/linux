@@ -198,12 +198,12 @@ class Decision(unittest.TestCase):
     self.assertEqual(self.slots(window_forecast=20.0, call=None), 1, "an unknown machine reading allows one")
     self.assertEqual(self.slots(window_forecast=20.0, cores=None), 1, "unknown cores give the base of one")
 
-  def test_two_scene_clusters_pause_a_scene_and_nothing_else(self):
+  def test_three_scene_clusters_pause_a_scene_and_nothing_else(self):
     scene = self.heavy_run.SCENE
-    self.assertEqual(self.heavy_run.decide(with_changes({"clusters": 1}), scene).slots, 2)
-    decision = self.heavy_run.decide(with_changes({"clusters": 2}), scene)
+    self.assertEqual(self.heavy_run.decide(with_changes({"clusters": 2}), scene).slots, 2)
+    decision = self.heavy_run.decide(with_changes({"clusters": 3}), scene)
     self.assertEqual(decision.slots, 0)
-    self.assertEqual([(verdict.name, verdict.value, verdict.rule) for verdict in decision.deciding], [("clusters", "2", "2 or more, a scene: pause")])
+    self.assertEqual([(verdict.name, verdict.value, verdict.rule) for verdict in decision.deciding], [("clusters", "3", "3 or more, a scene: pause")])
     self.assertEqual(self.heavy_run.decide(with_changes({"clusters": 5}), self.heavy_run.SUITE).slots, 2)
     self.assertEqual(self.slots(clusters=5), 2, "a small command")
     rules = {verdict.name: verdict.rule for verdict in self.decide(clusters=5).verdicts}
@@ -897,15 +897,15 @@ class Runs(unittest.TestCase):
         status = self.status_without("clusters", self.fake_tool("docker", script))
         self.assertEqual(self.row(status, "clusters")[:2], ["clusters", "unknown"])
 
-  def test_two_scene_clusters_refuse_a_scene_and_grant_make_checks(self):
+  def test_three_scene_clusters_refuse_a_scene_and_grant_make_checks(self):
     environment = self.fake_tool("make", "echo make $*")
-    result = self.heavy_run("--max-wait", "0", "--", "make", "scene-presentations", environment=environment, clusters=2)
+    result = self.heavy_run("--max-wait", "0", "--", "make", "scene-presentations", environment=environment, clusters=3)
     self.assertEqual((result.returncode, result.stdout), (GAVE_UP, ""))
-    self.assertEqual(result.stderr.splitlines()[0], "heavy-run: paused: clusters 2 (2 or more, a scene: pause)")
-    result = self.heavy_run("--max-wait", "0", "--", "make", "checks", environment=environment, clusters=2)
+    self.assertEqual(result.stderr.splitlines()[0], "heavy-run: paused: clusters 3 (3 or more, a scene: pause)")
+    result = self.heavy_run("--max-wait", "0", "--", "make", "checks", environment=environment, clusters=3)
     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "make checks\n", ""))
-    result = self.heavy_run("--max-wait", "0", "--", "make", "scene-presentations", environment=environment, clusters=1)
-    self.assertEqual((result.returncode, result.stdout), (0, "make scene-presentations\n"), "one cluster lets a scene run")
+    result = self.heavy_run("--max-wait", "0", "--", "make", "scene-presentations", environment=environment, clusters=2)
+    self.assertEqual((result.returncode, result.stdout), (0, "make scene-presentations\n"), "two clusters let a scene run")
 
   def test_a_scene_granted_minutes_ago_holds_its_memory_for_the_next_scene_and_not_for_a_suite(self):
     environment = self.fake_tool("make", "echo make $*")

@@ -19,6 +19,9 @@ heavy-run --status --reading load=62 --reading call=yes
 
 # The decisions of the last 6 hours: when the slots were fewer, why, and how long each run waited
 heavy-run --history --since 6h
+
+# Let the cluster ceiling climb to 4 scene clusters again, after 3 overloads in a row banned it
+heavy-run --unban 4
 ```
 
 A run that gets a slot at once prints nothing of its own. A run that waits says why on stderr, in one line, and again only when the reason changes:
@@ -63,7 +66,7 @@ Readings:
 
 ## The history
 
-`heavy-run` records every decision it makes, so one can answer later when and why the slots were fewer and how long each run waited (smsilva/linux#347). Each event is one JSON line of `events.jsonl` in the state folder, appended under the gate: `grant` (the slot, the slots held and the seconds waited since the run first asked), `wait` and `pause` (once, and again only when the reason changes, as the line on stderr), `release` (the seconds the slot was held and the command's exit code; a scene's also carries its `outcome`, [what its run taught the cluster ceiling](#the-cluster-ceiling)), `timeout` (`--max-wait` passed) and `ceiling` (the cluster ceiling moved: `from`, `to` and its `cause`). Every line has the time with its offset, the pid, the session's name (`AGENT_NAME`, as `--status` shows the holder), the command's class and its command line, the slots the decision gave, the rule that decided (the rows `--status` marks with `<- decides`, joined by `; `) and every reading. Past 5 MiB the file moves to `events.jsonl.1`, one generation kept (`EVENTS_BYTES`). A log that cannot be written says so on stderr and never stops a run.
+`heavy-run` records every decision it makes, so one can answer later when and why the slots were fewer and how long each run waited (smsilva/linux#347). Each event is one JSON line of `events.jsonl` in the state folder, appended under the gate: `grant` (the slot, the slots held and the seconds waited since the run first asked), `wait` and `pause` (once, and again only when the reason changes, as the line on stderr), `release` (the seconds the slot was held and the command's exit code; a scene's also carries its `outcome`, [what its run taught the cluster ceiling](#the-cluster-ceiling)), `timeout` (`--max-wait` passed) `ceiling` (the cluster ceiling moved: `from`, `to` and its `cause`), `ban` and `unban` (a number of clusters banned or lifted, [the cluster ceiling](#the-cluster-ceiling)). Every line has the time with its offset, the pid, the session's name (`AGENT_NAME`, as `--status` shows the holder), the command's class and its command line, the slots the decision gave, the rule that decided (the rows `--status` marks with `<- decides`, joined by `; `) and every reading. Past 5 MiB the file moves to `events.jsonl.1`, one generation kept (`EVENTS_BYTES`). A log that cannot be written says so on stderr and never stops a run.
 
 `heavy-run --history` prints the log as a table, the older generation first; `--since <duration>` (`90s`, `30m`, `6h`, `2d`) keeps the last part of it. It reads only:
 
@@ -123,6 +126,7 @@ The number of slots is a pure function of the readings (`decide` in the script):
 |  |  | no | no limit |
 |  |  | unknown | at most 1 |
 | cluster ceiling | the most scene clusters the scenes' runs have shown the machine holds, kept in the state folder (`cluster-ceiling.json`): one under the clusters of a run with an OOM kill or a memory pause, one step up after 3 clean runs at it, 6 hours or more after the last lowering | 1 to 5 | the cluster limit's top |
+|  |  | a number of clusters that overloaded 3 times in a row, with no run free of overload at it between (never 1) | banned: the limit stays under it until `heavy-run --unban <n>`, and `--status` warns |
 |  |  | never learned (no file) | 3 |
 |  |  | unknown (a file it cannot read) | 1 |
 | cluster limit | the lowest of the clusters running plus those the memory over 20% of `MemTotal` fits, each the larger of 4 GiB and the running ones' average (their containers' cgroups: `memory.current` less `inactive_file`), and the cluster ceiling | known | that number, at least 1 |
@@ -179,6 +183,13 @@ The memory says how many clusters fit now, not how many the machine holds once t
 - **An ordinary failure** is a non-zero exit with neither: a test that failed, which says nothing about the machine and teaches nothing. A `137` (SIGKILL) alone is one too, since anyone may send it. The exit code alone could not tell the two apart; the kernel's counter and the pressure can, and neither needs root (`journalctl -k` would, in its grep, and the cluster's containers are gone by the time a scene's trap has deleted them, so `docker inspect` cannot see their `OOMKilled`).
 - **A clean run at the ceiling** (exit 0, with as many clusters as the ceiling) counts. After 3 of them (`CLIMB_RUNS`), 6 hours or more after the last lowering (`LOWERED_HOURS`), the ceiling climbs one step, up to 5 (`CLUSTERS_MAX`), and a `ceiling` event records it. A clean run under the ceiling says nothing: the ceiling was not tried.
 - **Never learned** (no file), the ceiling is 3, the owner's fixed limit until then. A file it cannot read is unknown: the limit is 1 for as long as it lasts, and the next scene's release writes a valid one, starting from 1. A ceiling out of bounds is held to them.
+- **A number of clusters that overloads 3 times in a row is banned** (`BAN_FAILURES`): in a row means with no run free of overload at that number between (a clean run, or one exiting 0 under the ceiling, clears its count; an ordinary failure does not). The ceiling never climbs to a banned number again, and the cluster limit stays under the lowest one (`banned from 4 (3)` in its row, `4 or more banned` in the ceiling's), whatever the memory. A `ban` event records it with the last overload, and `--status` warns on its second line until the owner lifts it:
+
+  ```text
+  Warning: 4 scene clusters banned since 2026-12-11 14:03 after 3 overloads in a row: the cluster limit stays under 4 (heavy-run --unban 4 to try it again)
+  ```
+
+  `heavy-run --unban 4` takes it off, with its count, and records an `unban` event; the ceiling then climbs to it by the usual rule. One cluster is never banned, as the limit is never under 1.
 - **A suite or a small command** never teaches it: only a scene brings up a cluster.
 
 ## The settle time

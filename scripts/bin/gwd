@@ -11,8 +11,14 @@ show_usage() {
 
   A commit is on the trunk under its own SHA, or under another one with the same change (a cherry-pick,
   a rebase merge): git cherry finds its patch there ("-"), or applying it to the trunk changes nothing
-  ("=", a cherry-pick whose surrounding lines changed). These are listed under "Matched:"; any other
-  commit ("+") keeps the worktree, and so does an empty commit.
+  ("=", a cherry-pick whose surrounding lines changed), or a trunk commit changes the very same lines at the same
+  place, "+"/"-" lines of the same files ("~ <commit> = <trunk commit>", a copy that landed amid other work, or
+  reworded; each trunk commit stands for one commit only, and none that git cherry already matched). Like "-", "~"
+  is about the trunk's history: a later trunk commit may have edited or reverted those lines. "~" trusts git diff's
+  alignment: when the changed lines (or the lines around a pure addition) repeat in the file, a trunk commit that
+  made the same change to another copy of them can pass for the twin; check a "~" next to repeated lines by hand.
+  So "~" never removes on its own: with a "~" match and no "+", gwd lists the pairs and stops; read them, then run
+  again with --twins. These are listed under "Matched:"; any other commit ("+") keeps the worktree, and so does an empty commit.
 
     Options:
 
@@ -27,6 +33,9 @@ show_usage() {
                           the removal waits, recorded, for the SessionEnd hook (default: false)
            --hook         Claude Code SessionEnd hook: remove the worktree the session recorded with
                           --after-exit, once no program runs inside it; reads the hook's JSON on stdin
+      -t,  --twins        Count the "~" matches (a trunk commit with the same changed lines) as on the trunk, and
+                          remove; without it a worktree with a "~" match is kept, listing the pairs. A person's
+                          option: --hook and --after-exit never pass it (default: false)
       -dr, --dry-run      Only show what would be removed (default: false)
 
     A tmux pane whose shell sits idle inside the worktree is moved to the main clone first;
@@ -49,10 +58,16 @@ show_usage() {
       # a detached worktree a test left behind, at a commit that never reached the trunk
       ${this_script_name} --detached repo-test-b
 
+      # every commit is matched, some only by "~": read the pairs gwd lists, then remove
+      ${this_script_name} --twins repo-topic
+
       # a session removes its own worktree after its PR merged, once it exits
       ${this_script_name} --after-exit
 EOF
 }
+
+# Only --twins lets a "~" match remove: a variable of the same name in the environment never stands in for it.
+allow_twins=false
 
 while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
   case "${1}" in
@@ -75,6 +90,10 @@ while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
 
     -d | --detached )
       detached=true
+      ;;
+
+    -t | --twins )
+      allow_twins=true
       ;;
 
     -ae | --after-exit )
@@ -119,6 +138,7 @@ closed="${closed:-false}"
 detached="${detached:-false}"
 after_exit="${after_exit:-false}"
 hook="${hook:-false}"
+
 
 state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/gwd"
 pending_dir="${state_dir}/pending"
@@ -320,12 +340,217 @@ if ! trunk_tree="$(git rev-parse --verify "${trunk}^{tree}")"; then
   exit 1
 fi
 
+# The options of every git diff/show that feeds the "~" comparison, pinned so no user configuration changes its
+# output: no color, external diff or textconv, no rename detection, no context, hunks never merged, git's default
+# algorithm and indent heuristic, the standard a/ b/ prefixes and paths from the top of the repository
+diff_options=(
+  --no-color
+  --no-ext-diff
+  --no-textconv
+  --no-renames
+  --no-relative
+  --unified=0
+  --inter-hunk-context=0
+  --diff-algorithm=myers
+  --indent-heuristic
+  --src-prefix=a/
+  --dst-prefix=b/
+)
+
+# The lines a commit changes, file by file: each file's "diff --git" line, then its headers that say what happened
+# to it (new, deleted, mode), its "@@ -start,count +start,count" lines (with --unified=0, no context) and its
+# "+"/"-"/"\" lines ("\ No newline at end of file" included), each after the file's line so the same lines in another
+# file differ. Left out: the index line, the "---"/"+++" file headers, the function name after "@@" and the context,
+# which change with whatever landed around the commit. Fails on a binary change (no lines to compare) and on a git
+# error.
+#
+# Positions: given <from> and <to>, each hunk's start is moved from <from> to <to> through the hunks of
+# "git diff --unified=0 <from> <to>" on the same files, the way a line number moves when lines are added or removed
+# above it. A hunk of that diff that overlaps the commit's lines, or adds lines at the very point where the commit
+# adds its own, leaves the position unknown and the function fails: closed, never a guess. <from> is the commit's
+# parent: what moves is the lines it removes as they stood there (for a pure addition, the point after a line)
+changed_lines() {
+  local commit="${1}"
+  local from="${2}"
+  local to="${3}"
+  local patch
+  local shifts=""
+  local path
+  local paths=()
+
+  patch="$(git show \
+    --format= \
+    --no-show-signature \
+    "${diff_options[@]}" \
+    "${commit}")" || return 1
+
+  grep --quiet '^Binary files ' <<< "${patch}" && return 1
+
+  if [[ -n "${from}" ]]; then
+    while IFS= read -r -d '' path; do
+      paths+=(":(literal)${path}")
+    done < <(git show --format= --no-show-signature --name-only --no-renames --no-relative -z "${commit}")
+
+    [[ "${#paths[@]}" -gt 0 ]] || return 1
+
+    shifts="$(git diff \
+      "${diff_options[@]}" \
+      "${from}" \
+      "${to}" \
+      -- "${paths[@]}")" || return 1
+
+    grep --quiet '^Binary files ' <<< "${shifts}" && return 1
+  fi
+
+  awk '
+    # "@@ -5,2 +7 @@ name" sets start[1], count[1] (old side) and start[2], count[2] (new side); a missing count is 1
+    function hunk(line, start, count,   field, parts, i) {
+      split(line, field, " ")
+      for (i = 1; i <= 2; i++) {
+        split(substr(field[i + 1], 2), parts, ",")
+        start[i] = parts[1] + 0
+        count[i] = (2 in parts) ? parts[2] + 0 : 1
+      }
+    }
+
+    # How far the lines first..first+size-1 (size 0: the point after line first) move from <from> to <to>;
+    # "unknown" when a hunk of that diff touches them
+    function shift(file, first, size,   k, s, n, delta, last, offset) {
+      offset = 0
+      last = first + size - 1
+      for (k = 1; k <= hunks[file]; k++) {
+        s = from_start[file, k]
+        n = from_count[file, k]
+        delta = to_count[file, k] - n
+        if (size > 0 && n > 0) {
+          if (s + n - 1 < first) offset += delta
+          else if (s <= last) return "unknown"
+        } else if (size > 0) {
+          if (s < first) offset += delta
+          else if (s < last) return "unknown"
+        } else if (n > 0) {
+          if (s + n - 1 <= first) offset += delta
+          else if (s <= first) return "unknown"
+        } else {
+          if (s < first) offset += delta
+          else if (s == first) return "unknown"
+        }
+      }
+      return offset
+    }
+
+    FILENAME == ARGV[1] {
+      if (/^diff --git /) file = $0
+      else if (/^@@ /) {
+        hunk($0, start, count)
+        k = ++hunks[file]
+        from_start[file, k] = start[1]
+        from_count[file, k] = count[1]
+        to_count[file, k] = count[2]
+      }
+      next
+    }
+
+    /^diff --git / { file = $0; header = 1; print; next }
+    header && /^(index |--- |\+\+\+ )/ { next }
+    header && !/^@@ / { print file "\t" $0; next }
+    /^@@ / {
+      header = 0
+      hunk($0, start, count)
+      moved = shift(file, start[1], count[1])
+      if (moved == "unknown") { unknown = 1; exit }
+      print "@@ -" (start[1] + moved) "," count[1] " +" (start[2] + moved) "," count[2]
+      next
+    }
+    /^[-+\\]/ { print file "\t" $0 }
+    END { if (unknown) exit 1 }
+  ' <(printf '%s\n' "${shifts}") <(printf '%s\n' "${patch}")
+}
+
+# The trunk commit, not in the worktree's history, that changes the same lines as the commit at the same place:
+# its SHA. Only trunk commits that touch the commit's files can be its twin, so git log narrows to them (at most
+# GWD_TWIN_LIMIT, 1000 by default), and a twin already given to an earlier commit of the worktree (in the global
+# twins) is skipped, so two commits never share one. Those with the same subject are compared first, since a copy
+# usually keeps it, but the subject is only the order: the evidence is the changed lines. A candidate passes two
+# checks, the cheap one first:
+#   1. the same "+"/"-"/"\" lines in the same files, positions aside;
+#   2. the same positions, the commit's hunks moved from its parent to the twin's parent (changed_lines above): the
+#      same line changed elsewhere in the file is another change.
+# Like git cherry's "-", the twin is looked for in the trunk's history: later trunk commits may edit or revert its
+# lines (a follow-up of the same work usually does), so what it wrote need not be in the trunk's tree today.
+# The trunk commits git cherry matched ("-" of "git cherry <head> <trunk>") start in twins: each stands for its own
+# commit already.
+# Residual risk, by design: the positions come from how git diff aligns lines. When the lines a commit removes, or
+# the line just above or below a pure addition, occur more than once in the file, another copy of them changed the
+# same way can pass for the twin. Refusing "~" then was tried and dropped: real copies need it (one landed in a
+# batch merge touched repeated blank lines, YAML keys and f-string lines in four of its files)
+trunk_twin() {
+  local commit="${1}"
+  local subject="${2}"
+  local limit="${GWD_TWIN_LIMIT:-1000}"
+  local lines
+  local path
+  local paths=()
+  local candidates
+  local candidate
+  local at
+  local moved
+
+  [[ "${limit}" =~ ^[1-9][0-9]*$ ]] || return 1
+
+  lines="$(changed_lines "${commit}")" || return 1
+  lines="$(grep --invert-match '^@@ ' <<< "${lines}")" && [[ -n "${lines}" ]] || return 1
+
+  while IFS= read -r -d '' path; do
+    paths+=(":(literal)${path}")
+  done < <(git show --format= --no-show-signature --name-only --no-renames --no-relative -z "${commit}")
+
+  [[ "${#paths[@]}" -gt 0 ]] || return 1
+
+  candidates="$(git log \
+    --no-merges \
+    --max-count "${limit}" \
+    --format='%H%x09%s' \
+    "${trunk}" \
+    "^${head}" \
+    -- "${paths[@]}")" || return 1
+
+  while read -r candidate; do
+    [[ -z "${candidate}" ]] && continue
+    grep --quiet --fixed-strings --line-regexp "${candidate}" <<< "${twins}" && continue
+    at="$(changed_lines "${candidate}")" || continue
+    [[ "$(grep --invert-match '^@@ ' <<< "${at}")" == "${lines}" ]] || continue
+    moved="$(changed_lines "${commit}" "${commit}^" "${candidate}^")" || continue
+    [[ "${moved}" == "${at}" ]] || continue
+    echo "${candidate}"
+    return 0
+  done < <(SUBJECT="${subject}" awk -F '\t' '
+    { if (substr($0, index($0, "\t") + 1) == ENVIRON["SUBJECT"]) print $1; else rest = rest $1 "\n" }
+    END { printf "%s", rest }
+  ' <<< "${candidates}")
+
+  return 1
+}
+
 # A "-" is a commit whose patch is on the trunk under another SHA (a cherry-pick, a rebase merge).
 # A cherry-pick onto a trunk that changed the lines around it gets another patch-id, so git cherry marks it "+":
 # such a commit is on the trunk too when applying it there (a three-way git merge-tree) leaves the trunk's tree as
-# it is; an empty commit carries no change to compare and stays missing
+# it is ("="). When later trunk commits changed lines next to it, that apply conflicts: the commit is on the trunk
+# still when a trunk commit changes the very same lines at the same place ("~", its twin named, never the twin of
+# an earlier commit), as a batch merge by hand leaves it.
+# An empty commit carries no change to compare and stays missing
 matched=""
 missing=""
+
+# The trunk commits whose patch git cherry finds on the worktree's branch already stand for a "-": none of them may
+# also be the twin of a "~"
+if ! twins="$(git cherry "${head}" "${trunk}")"; then
+  echo "git cherry failed for ${head} and ${trunk}"
+  exit 1
+fi
+
+twins="$(awk '$1 == "-" { print $2 }' <<< "${twins}")"
+[[ -n "${twins}" ]] && twins+=$'\n'
 
 while read -r mark commit subject; do
   [[ -z "${mark}" ]] && continue
@@ -336,6 +561,9 @@ while read -r mark commit subject; do
     && tree="$(git merge-tree --write-tree --merge-base "${commit}^" "${trunk}" "${commit}" 2> /dev/null)" \
     && [[ "${tree}" == "${trunk_tree}" ]]; then
     matched+="= ${commit} ${subject}"$'\n'
+  elif twin="$(trunk_twin "${commit}" "${subject}")"; then
+    matched+="~ ${commit} = ${twin} ${subject}"$'\n'
+    twins+="${twin}"$'\n'
   else
     missing+="+ ${commit} ${subject}"$'\n'
   fi
@@ -345,7 +573,7 @@ matched="${matched%$'\n'}"
 missing="${missing%$'\n'}"
 commits="all on ${trunk}"
 
-# The commits on the trunk under other SHAs, "-" by patch-id, "=" by applying them to the trunk
+# The commits on the trunk under other SHAs, "-" by patch-id, "=" by applying them to the trunk, "~" by their changed lines
 show_matched() {
   [[ -z "${matched}" ]] && return 0
   echo "Matched:  commits matched by content, under other SHAs on ${trunk}:"
@@ -404,6 +632,20 @@ if [[ -n "${missing}" ]]; then
     echo "--detached is for a worktree with no branch: this one is on ${branch}"
   elif [[ "${closed}" == "false" ]]; then
     echo "Its pull request closed without merging? Pass --closed"
+  fi
+  exit 1
+fi
+
+# "~" trusts git diff's alignment, so it never removes on its own: a person reads the pairs and passes --twins
+if [[ "${commits}" == "all on ${trunk}" && "${allow_twins}" == "false" ]] && grep --quiet '^~ ' <<< "${matched}"; then
+  echo "Worktree: ${worktree_path}"
+  echo "Branch:   ${branch}"
+  echo "Commits:  all on ${trunk}, some only by \"~\" (the same changed lines in a trunk commit)"
+  show_matched
+  if [[ "${dry_run}" == "true" ]]; then
+    echo "Dry run: nothing removed; --twins would remove this worktree once you read the \"~\" pairs"
+  else
+    echo "Kept: read the \"~\" pairs above, and run again with --twins to remove"
   fi
   exit 1
 fi

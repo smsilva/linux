@@ -8,7 +8,7 @@
   heavy-run --history [--since <duration>]   the decisions recorded: when the slots were fewer, why, and the waits
 
 How many slots there are is a pure function of the readings (decide): the cores, the forecast of Claude's 5-hour usage
-window, the weekly window's reset and forecast, the load average, the memory available, the kernel's pressure stall information and a call in progress. The
+window, the weekly window's reset and forecast, the load average, the memory available, the kernel's pressure stall information, a call in progress and, for a scene, the scene clusters against a limit that follows the memory and a ceiling learned from the scenes' runs. The
 same readings always give the same number, and no model takes part. After a grant, no other slot is granted for the
 settle time while a slot is held (settle, pure as well), since the readings take that long to show a run that has just
 started. The reasons are in claude/heavy-run/README.md.
@@ -50,6 +50,12 @@ import time
 DIRECTORY = pathlib.Path(__file__).resolve().parent
 STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state") / "heavy-run"
 LAST_GRANT = STATE / "last-grant"  # the time a slot was last granted, in epoch seconds
+# The cluster ceiling the scenes' runs taught: {"ceiling", "clean", "lowered_at"}, written under the gate at a scene's
+# release; missing until a scene's run first teaches it (README.md, "The cluster ceiling")
+CEILING = STATE / "cluster-ceiling.json"
+# Where the kernel's files are read: /proc and the cgroups. HEAVY_RUN_PROC and HEAVY_RUN_CGROUP change them, for tests.
+PROC = pathlib.Path(os.environ.get("HEAVY_RUN_PROC") or "/proc")
+CGROUP = pathlib.Path(os.environ.get("HEAVY_RUN_CGROUP") or "/sys/fs/cgroup")
 # Every decision, one JSON line each (grant, wait, pause, release, timeout), read by --history; past EVENTS_BYTES it
 # moves to events.jsonl.1, one generation kept
 EVENTS = STATE / "events.jsonl"
@@ -109,9 +115,25 @@ RESERVE_GIB = {SCENE: 4.0, SUITE: 2.0, SMALL: 0.5}
 RESERVE_MINUTES = 10
 MEMORY_FLOOR = 20
 
-# The throwaway clusters of the scenes: with CLUSTERS_LIMIT of them running, no new scene is granted (#344)
+# The throwaway clusters of the scenes: with the cluster limit of them running, no new scene is granted (#344). The limit
+# is the lowest of what the memory over MEMORY_FLOOR fits on top of the clusters running, each counted at the larger of
+# CLUSTER_GIB and their average, and the cluster ceiling; CLUSTER_HOLDS keep it at the clusters running; never under 1.
 CLUSTER_PREFIX = "nereus-scn-"
-CLUSTERS_LIMIT = 3
+CLUSTER_GIB = RESERVE_GIB["scene"]
+CLUSTER_HOLDS = (  # a reading at or past its threshold: no new cluster
+  ("memory-pressure-60", "memory pressure 60s", "%", 5),
+  ("cpu-pressure", "cpu pressure", "%", 40),
+  ("load", "load per core", "", 1.0),
+)
+# The cluster ceiling, learned from the scenes' runs: it starts at CLUSTERS_START (the owner's fixed limit until
+# 2026-12-11), stays within 1 and CLUSTERS_MAX, drops under the clusters of a run that overloaded memory (an OOM kill or
+# a memory pause while it ran) and climbs one step after CLIMB_RUNS clean runs at it, LOWERED_HOURS or more after the
+# last lowering. A scene's run reads the machine every SAMPLE_SECONDS while it runs.
+CLUSTERS_START = 3
+CLUSTERS_MAX = 5
+CLIMB_RUNS = 3
+LOWERED_HOURS = 6
+SAMPLE_SECONDS = 10
 
 Verdict = collections.namedtuple("Verdict", "name label value rule limit")  # limit: the most slots, None for no limit
 Decision = collections.namedtuple("Decision", "slots verdicts deciding")
@@ -163,16 +185,67 @@ def classify(command):
   return SMALL
 
 
-def clusters_verdict(clusters, kind):
-  """What the running scene clusters say to a run of this class: only a scene waits for them."""
+def ceiling_verdict(ceiling):
+  if ceiling is None:
+    return Verdict("cluster-ceiling", "cluster ceiling", "unknown", f"unknown: {UNKNOWN_ALLOWS}", None)
+  return Verdict("cluster-ceiling", "cluster ceiling", str(ceiling), f"learned from the scenes' runs, 1 to {CLUSTERS_MAX}", None)
+
+
+def cluster_limit(readings):
+  """The most scene clusters a new scene may join, and the verdict that says why. Pure, as decide is.
+
+  The lowest of: the running clusters plus what the memory over the floor fits (each cluster counted at the larger of
+  CLUSTER_GIB and the running ones' average), the running clusters while a CLUSTER_HOLDS reading is at or past its
+  threshold or unknown, and the learned ceiling; never under 1. An unknown memory or ceiling allows one.
+  """
+  running = readings.get("clusters") or 0
+  candidates, parts = [], []
+  available, total = readings.get("memory-available"), readings.get("memory-total")
+  if available is None or total is None:
+    candidates.append(UNKNOWN_ALLOWS)
+    parts.append(f"memory unknown ({UNKNOWN_ALLOWS})")
+  else:
+    held = readings.get("cluster-memory")
+    size = max(CLUSTER_GIB, held / running) if running and held is not None else CLUSTER_GIB
+    over = available * total / 100 - total * MEMORY_FLOOR / 100
+    fit = max(0, math.floor(round(over / size, 6)))
+    candidates.append(running + fit)
+    parts.append(f"memory {running + fit} ({over:.1f} GiB over the floor at {size:.1f} GiB a cluster: {fit} more than {running} running)")
+  cores = readings.get("cores")
+  for name, label, unit, threshold in CLUSTER_HOLDS:
+    value = readings.get(name)
+    if name == "load" and value is not None:
+      value = value / cores if cores else None
+    if value is None:
+      candidates.append(running)
+      parts.append(f"{label} unknown ({running} running)")
+    elif value >= threshold:
+      candidates.append(running)
+      text = f"{value:.1f}%" if unit else f"{value:.2f}"
+      parts.append(f"{label} {text} ({threshold}{unit} or more: {running} running)")
+  ceiling = readings.get("cluster-ceiling")
+  if ceiling is None:
+    candidates.append(UNKNOWN_ALLOWS)
+    parts.append(f"ceiling unknown ({UNKNOWN_ALLOWS})")
+  else:
+    candidates.append(ceiling)
+    parts.append(f"ceiling {ceiling}")
+  lowest = min(candidates)
+  limit = max(1, lowest)
+  rule = "lowest of " + ", ".join(parts) + (", at least 1" if lowest < 1 else "")
+  return limit, Verdict("cluster-limit", "cluster limit", str(limit), rule, None)
+
+
+def clusters_verdict(clusters, kind, limit):
+  """What the running scene clusters say to a run of this class, against the cluster limit: only a scene waits."""
   value = "unknown" if clusters is None else str(clusters)
   if kind != SCENE:
     return Verdict("clusters", "clusters", value, "not a scene: no limit", None)
   if clusters is None:
     return Verdict("clusters", "clusters", value, f"unknown, a scene: {allows(UNKNOWN_ALLOWS)}", UNKNOWN_ALLOWS)
-  if clusters >= CLUSTERS_LIMIT:
-    return Verdict("clusters", "clusters", value, f"{CLUSTERS_LIMIT} or more, a scene: {allows(PAUSE)}", PAUSE)
-  return Verdict("clusters", "clusters", value, f"under {CLUSTERS_LIMIT}: no limit", None)
+  if clusters >= limit:
+    return Verdict("clusters", "clusters", value, f"{limit} or more, a scene: {allows(PAUSE)}", PAUSE)
+  return Verdict("clusters", "clusters", value, f"under {limit}: no limit", None)
 
 
 def decide(readings, kind=SMALL):
@@ -217,10 +290,18 @@ def decide(readings, kind=SMALL):
     verdicts.append(Verdict("call", "call", "yes", f"a call in progress: {allows(CALL_ALLOWS)}", CALL_ALLOWS))
   else:
     verdicts.append(Verdict("call", "call", "no", "no call: no limit", None))
-  verdicts.append(clusters_verdict(readings.get("clusters"), kind))
+  limit, limit_row = cluster_limit(readings)
+  ceiling = ceiling_verdict(readings.get("cluster-ceiling"))
+  clusters = clusters_verdict(readings.get("clusters"), kind, limit)
+  verdicts += [ceiling, limit_row, clusters]
 
   slots = min([target] + [verdict.limit for verdict in verdicts if verdict.limit is not None])
   deciding = (window_deciding if slots == target else []) + [verdict for verdict in verdicts if verdict.limit == slots]
+  if clusters in deciding and clusters.limit == PAUSE:
+    # The limit decides with the clusters, and the ceiling when it is what gave the limit
+    shown_with = ([ceiling] if readings.get("cluster-ceiling") == limit else []) + [limit_row]
+    at = deciding.index(clusters)
+    deciding[at:at] = shown_with
   return Decision(slots, verdicts, deciding)
 
 
@@ -324,8 +405,14 @@ def table():
     ("call", "an audio capture stream running in PipeWire (`pw-dump`): the microphone in use", "yes", allows(CALL_ALLOWS)),
     ("", "", "no", "no limit"),
     ("", "", "unknown", allows(UNKNOWN_ALLOWS)),
-    ("clusters", f"the running k3d clusters named `{CLUSTER_PREFIX}*`, the scenes' throwaway ones (`docker ps`)", f"{CLUSTERS_LIMIT} or more", "pause for a scene, no limit for the rest"),
-    ("", "", f"under {CLUSTERS_LIMIT}", "no limit"),
+    ("cluster ceiling", f"the most scene clusters the scenes' runs have shown the machine holds, kept in the state folder (`cluster-ceiling.json`): one under the clusters of a run with an OOM kill or a memory pause, one step up after {CLIMB_RUNS} clean runs at it, {LOWERED_HOURS} hours or more after the last lowering", f"1 to {CLUSTERS_MAX}", "the cluster limit's top"),
+    ("", "", "never learned (no file)", f"{CLUSTERS_START}"),
+    ("", "", "unknown (a file it cannot read)", f"{UNKNOWN_ALLOWS}"),
+    ("cluster limit", f"the lowest of the clusters running plus those the memory over {MEMORY_FLOOR}% of `MemTotal` fits, each the larger of {CLUSTER_GIB:g} GiB and the running ones' average (their containers' cgroups: `memory.current` less `inactive_file`), and the cluster ceiling", "known", "that number, at least 1"),
+    ("", "", "memory pressure 60s 5% or more, cpu pressure 40% or more, load per core 1.0 or more, or one of them unknown", "the clusters running, at least 1"),
+    ("", "", "memory or ceiling unknown", f"{UNKNOWN_ALLOWS}"),
+    ("clusters", f"the running k3d clusters named `{CLUSTER_PREFIX}*`, the scenes' throwaway ones (`docker ps`)", "the cluster limit or more", "pause for a scene, no limit for the rest"),
+    ("", "", "under the cluster limit", "no limit"),
     ("", "", "unknown", f"{allows(UNKNOWN_ALLOWS)} for a scene, no limit for the rest"),
     ("memory reserved", f"`MemAvailable` less the memory reserved by the slots granted in the last {RESERVE_MINUTES} minutes and by the run that asks: a scene {RESERVE_GIB[SCENE]:g} GiB, a suite {RESERVE_GIB[SUITE]:g} GiB, anything else {RESERVE_GIB[SMALL]:g} GiB", f"under {MEMORY_FLOOR}% of `MemTotal`", "no new slot"),
     ("", "", f"{MEMORY_FLOOR}% of `MemTotal` or more", "no limit"),
@@ -350,14 +437,14 @@ def read_text(path):
 
 def measure_load():
   try:
-    return float(read_text("/proc/loadavg").split()[0])
+    return float(read_text(PROC / "loadavg").split()[0])
   except (IndexError, ValueError):
     return None
 
 
 def measure_memory_available():
   fields = {}
-  for line in read_text("/proc/meminfo").splitlines():
+  for line in read_text(PROC / "meminfo").splitlines():
     key, _, rest = line.partition(":")
     fields[key] = rest.split()[:1]
   try:
@@ -368,7 +455,7 @@ def measure_memory_available():
 
 def measure_memory_total():
   """MemTotal of /proc/meminfo, in GiB."""
-  for line in read_text("/proc/meminfo").splitlines():
+  for line in read_text(PROC / "meminfo").splitlines():
     if line.startswith("MemTotal:"):
       try:
         return int(line.split()[1]) / 1024 ** 2
@@ -380,7 +467,7 @@ def measure_memory_total():
 def measure_pressure(resource, kind="some", average="avg10"):
   """The share of the last 10 seconds (avg60: 60) in which some task (full: every task) waited for the resource
   (pressure stall information)."""
-  for line in read_text(f"/proc/pressure/{resource}").splitlines():
+  for line in read_text(PROC / "pressure" / resource).splitlines():
     if line.startswith(f"{kind} "):
       for field in line.split():
         if field.startswith(f"{average}="):
@@ -472,25 +559,89 @@ def measure_weekly():
   return {"weekly-forecast": forecast, "weekly-reset": (resets_at - now) / 3600}
 
 
-def measure_clusters():
-  """The running k3d clusters named CLUSTER_PREFIX*, by their server containers' labels; None when docker is missing,
-  fails or takes over 5 seconds."""
-  if not shutil.which("docker"):
+def container_memory(container):
+  """The GiB a container holds, as docker stats counts it: memory.current of its cgroup less inactive_file (cache the
+  kernel takes back first); None when its cgroup cannot be read."""
+  scope = CGROUP / "system.slice" / f"docker-{container}.scope"
+  try:
+    current = int(read_text(scope / "memory.current").split()[0])
+    stat = dict(line.split()[:2] for line in read_text(scope / "memory.stat").splitlines() if len(line.split()) >= 2)
+    return max(0, current - int(stat.get("inactive_file", 0))) / 1024 ** 3
+  except (IndexError, ValueError):
     return None
+
+
+def measure_k3d():
+  """The running k3d clusters named CLUSTER_PREFIX*, by their server containers' labels, and the GiB all their
+  containers hold. The count is None when docker is missing, fails or takes over 5 seconds; the memory is None then and
+  when a container's cgroup cannot be read."""
+  unknown = {"clusters": None, "cluster-memory": None}
+  if not shutil.which("docker"):
+    return unknown
   try:
     result = subprocess.run(
-      ["docker", "ps", "--filter", "label=app=k3d", "--filter", "label=k3d.role=server", "--format", '{{.Label "k3d.cluster"}}'],
+      ["docker", "ps", "--no-trunc", "--filter", "label=app=k3d", "--format", '{{.ID}} {{.Label "k3d.cluster"}} {{.Label "k3d.role"}}'],
       capture_output=True, text=True, timeout=5,
     )
   except (OSError, subprocess.TimeoutExpired):
-    return None
+    return unknown
   if result.returncode != 0:
+    return unknown
+  containers = [line.split() for line in result.stdout.splitlines()]
+  ours = [fields for fields in containers if len(fields) == 3 and fields[1].startswith(CLUSTER_PREFIX)]
+  clusters = len({cluster for _, cluster, role in ours if role == "server"})
+  sizes = [container_memory(container) for container, _, _ in ours]
+  return {"clusters": clusters, "cluster-memory": None if None in sizes else float(sum(sizes))}
+
+
+def parse_ceiling(text):
+  """The cluster ceiling's state from the text of its file, the ceiling held to its bounds; None when it cannot be read."""
+  try:
+    saved = json.loads(text)
+    ceiling = saved["ceiling"]
+  except (ValueError, TypeError, KeyError):
     return None
-  return len({name for name in result.stdout.split() if name.startswith(CLUSTER_PREFIX)})
+  if isinstance(ceiling, bool) or not isinstance(ceiling, int) or ceiling < 1:
+    return None
+  clean, lowered_at = saved.get("clean"), saved.get("lowered_at")
+  return {
+    "ceiling": min(ceiling, CLUSTERS_MAX),
+    "clean": clean if isinstance(clean, int) and not isinstance(clean, bool) and clean >= 0 else 0,
+    "lowered_at": float(lowered_at) if isinstance(lowered_at, (int, float)) and not isinstance(lowered_at, bool) else None,
+  }
+
+
+def ceiling_state(text):
+  """The state learn starts from: None (no file) is CLUSTERS_START; a text it cannot read starts from 1, since an
+  unknown ceiling never raises."""
+  start = {"ceiling": CLUSTERS_START, "clean": 0, "lowered_at": None}
+  if text is None:
+    return start
+  return parse_ceiling(text) or {**start, "ceiling": 1}
+
+
+def read_ceiling():
+  """The text of the cluster ceiling's file, None when there is none ("" when it cannot be read)."""
+  try:
+    return CEILING.read_text()
+  except FileNotFoundError:
+    return None
+  except OSError:
+    return ""
+
+
+def measure_ceiling():
+  """The learned cluster ceiling: CLUSTERS_START when never learned, None (unknown) when its file cannot be read."""
+  text = read_ceiling()
+  if text is None:
+    return CLUSTERS_START
+  state = parse_ceiling(text)
+  return state["ceiling"] if state else None
 
 
 WEEKLY_MAXIMUM_AGE = 600  # seconds: as claude-usage-5h takes the 5-hour reading, which the same render saves
 WEEKLY = ("weekly-forecast", "weekly-reset")  # read together, once per reading of the machine
+K3D = ("clusters", "cluster-memory")  # one docker ps
 
 MEASURES = {
   "cores": os.cpu_count,
@@ -506,13 +657,20 @@ MEASURES = {
   "memory-pressure-60": lambda: measure_pressure("memory", "some", "avg60"),
   "io-pressure": lambda: measure_pressure("io"),
   "call": measure_call,
-  "clusters": measure_clusters,
+  "clusters": None,
+  "cluster-memory": None,
+  "cluster-ceiling": measure_ceiling,
 }
+# What a scene's run reads while it runs: the memory readings that may pause and the clusters
+SAMPLED = ("memory-available", "memory-pressure", "memory-full-pressure", "clusters")
 
 
-def readings(given):
-  weekly = measure_weekly() if any(name not in given for name in WEEKLY) else {}
-  return {name: given[name] if name in given else weekly[name] if name in WEEKLY else measure() for name, measure in MEASURES.items()}
+def readings(given, names=None):
+  names = list(MEASURES) if names is None else names
+  weekly = measure_weekly() if any(name not in given for name in WEEKLY if name in names) else {}
+  k3d = measure_k3d() if any(name not in given for name in K3D if name in names) else {}
+  together = {**weekly, **k3d}
+  return {name: given[name] if name in given else together[name] if name in together else MEASURES[name]() for name in names}
 
 
 def reading(text):
@@ -527,11 +685,11 @@ def reading(text):
       raise argparse.ArgumentTypeError(f"{text}: call is yes, no or unknown")
     return name, value == "yes"
   try:
-    number = int(value) if name in ("cores", "clusters") else float(value)
+    number = int(value) if name in ("cores", "clusters", "cluster-ceiling") else float(value)
   except ValueError:
     number = -1
-  if not math.isfinite(number) or number < (1 if name == "cores" else 0):
-    raise argparse.ArgumentTypeError(f"{text}: expected a number (cores from 1, clusters a whole one) or unknown")
+  if not math.isfinite(number) or number < (1 if name in ("cores", "cluster-ceiling") else 0):
+    raise argparse.ArgumentTypeError(f"{text}: expected a number (cores and cluster-ceiling from 1, clusters a whole one) or unknown")
   return name, number
 
 

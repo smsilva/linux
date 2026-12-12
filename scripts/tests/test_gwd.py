@@ -615,6 +615,87 @@ class Gwd(unittest.TestCase):
     self.assertEqual(self.pending(), [])
     self.assertTrue(self.worktree.exists())
 
+  def test_after_exit_with_twins_and_dry_run_still_exits_1_and_records_nothing(self):
+    self.a_twin_only_worktree()
+    self.a_program_runs_inside()
+    result = self.gwd("--after-exit", "--twins", "--dry-run", str(self.worktree))
+    self.assertEqual(result.returncode, 1, result.stdout)
+    self.assertIn("Not recorded", result.stdout)
+    self.assertEqual(self.pending(), [])
+
+  def test_after_exit_with_closed_records_nothing_and_prints_the_command_with_the_option(self):
+    self.work_not_on_the_trunk("#7 CLOSED\n")
+    self.a_program_runs_inside()
+    result = self.gwd("--after-exit", "--closed", str(self.worktree))
+    self.assertEqual(result.returncode, 1, result.stdout)
+    self.assertIn("pull request #7 CLOSED closed without merging", result.stdout)
+    self.assertIn(f"run by hand, from inside the repository (any worktree): gwd --closed '{self.worktree}'", result.stdout)
+    self.assertNotIn("removed once", result.stdout)
+    self.assertEqual(self.pending(), [])
+    self.assertTrue(self.worktree.exists())
+
+  def test_after_exit_with_detached_records_nothing_and_prints_the_command_with_the_option(self):
+    detached, commit = self.a_detached_worktree(off_the_trunk=True)
+    self.panes.write_text(f"%1\t{os.getpid()}\t{detached}\n")
+    result = self.gwd("--after-exit", "--detached", str(detached))
+    self.assertEqual(result.returncode, 1, result.stdout)
+    self.assertIn(f"+ {commit} test(repo): an older version", result.stdout)
+    self.assertIn(f"run by hand, from inside the repository (any worktree): gwd --detached '{detached}'", result.stdout)
+    self.assertNotIn("removed once", result.stdout)
+    self.assertEqual(self.pending(), [])
+    self.assertTrue(detached.exists())
+
+  def test_after_exit_with_closed_and_a_twin_match_suggests_only_closed(self):
+    self.a_twin_only_worktree()
+    git("commit", "--quiet", "--allow-empty", "--message", "fix(repo): superseded", cwd=self.worktree)
+    self.pull_requests.write_text("#7 CLOSED\n")
+    self.a_program_runs_inside()
+    result = self.gwd("--after-exit", "--closed", "--twins", str(self.worktree))
+    self.assertEqual(result.returncode, 1, result.stdout)
+    self.assertNotIn("--twins '", result.stdout)
+    self.assertIn(f"run by hand, from inside the repository (any worktree): gwd --closed '{self.worktree}'", result.stdout)
+    self.assertEqual(self.pending(), [])
+
+  def test_after_exit_prints_a_path_with_a_space_quoted(self):
+    spaced = self.clone.parent / "repo topic two"
+    git("worktree", "add", "--quiet", str(spaced), "-b", "feat/spaced", "origin/main", cwd=self.clone)
+    git("commit", "--quiet", "--allow-empty", "--message", "fix(repo): superseded", cwd=spaced)
+    self.pull_requests.write_text("#7 CLOSED\n")
+    self.panes.write_text(f"%1\t{os.getpid()}\t{spaced}\n")
+    result = self.gwd("--after-exit", "--closed", str(spaced))
+    self.assertEqual(result.returncode, 1, result.stdout)
+    self.assertIn(f"run by hand, from inside the repository (any worktree): gwd --closed '{spaced}'", result.stdout)
+
+  def test_after_exit_without_an_option_the_hook_lacks_still_records_a_removal_with_dry_run_off(self):
+    self.a_program_runs_inside()
+    result = self.gwd("--after-exit", str(self.worktree))
+    self.assertEqual(result.returncode, 0, result.stdout)
+    self.assertEqual(len(self.pending()), 1)
+
+  def test_after_exit_with_keep_branch_records_nothing_and_prints_the_command_with_the_option(self):
+    self.a_program_runs_inside()
+    result = self.gwd("--after-exit", "--keep-branch", str(self.worktree))
+    self.assertEqual(result.returncode, 1, result.stdout)
+    self.assertIn("Not recorded", result.stdout)
+    self.assertIn(f"gwd --keep-branch '{self.worktree}'", result.stdout)
+    self.assertEqual(self.pending(), [])
+
+  def test_after_exit_with_closed_and_dry_run_and_a_busy_pane_exits_1_not_recorded(self):
+    self.work_not_on_the_trunk("#7 CLOSED\n")
+    self.a_program_runs_inside()
+    result = self.gwd("--after-exit", "--closed", "--dry-run", str(self.worktree))
+    self.assertEqual(result.returncode, 1, result.stdout)
+    self.assertIn("Not recorded", result.stdout)
+    self.assertEqual(self.pending(), [])
+
+  def test_after_exit_with_detached_and_dry_run_and_a_busy_pane_exits_1_not_recorded(self):
+    detached, _ = self.a_detached_worktree(off_the_trunk=True)
+    self.panes.write_text(f"%1\t{os.getpid()}\t{detached}\n")
+    result = self.gwd("--after-exit", "--detached", "--dry-run", str(detached))
+    self.assertEqual(result.returncode, 1, result.stdout)
+    self.assertIn("Not recorded", result.stdout)
+    self.assertEqual(self.pending(), [])
+
 
 if __name__ == "__main__":
   unittest.main()

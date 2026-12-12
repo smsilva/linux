@@ -66,8 +66,17 @@ show_usage() {
 EOF
 }
 
-# Only --twins lets a "~" match remove: a variable of the same name in the environment never stands in for it.
+# Every option has its default before the loop reads the command line: a variable of the same name in the
+# environment (a session's, a hook's) never stands in for an option, and --twins is the only way a "~" match removes.
+dry_run=false
+keep_branch=false
+force=false
+closed=false
+detached=false
 allow_twins=false
+after_exit=false
+hook=false
+remove_pending=''
 
 while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
   case "${1}" in
@@ -131,14 +140,6 @@ done
 if [[ "${1}" == '--' ]]; then shift; fi
 
 worktree_name="${1}"
-dry_run="${dry_run:-false}"
-keep_branch="${keep_branch:-false}"
-force="${force:-false}"
-closed="${closed:-false}"
-detached="${detached:-false}"
-after_exit="${after_exit:-false}"
-hook="${hook:-false}"
-
 
 state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/gwd"
 pending_dir="${state_dir}/pending"
@@ -672,6 +673,13 @@ if [[ "${#busy_panes[@]}" -gt 0 && "${force}" == "false" && "${after_exit}" == "
   show_dropped
   echo "Panes:    run a program inside:"
   printf '            %s\n' "${busy_panes[@]}"
+  # The SessionEnd hook never passes --twins, so it could never carry out a removal that rests on a "~" match
+  if grep --quiet '^~ ' <<< "${matched}"; then
+    echo ""
+    echo "Not recorded: the hook never passes --twins, so it would never remove this worktree."
+    echo "Once the session ends, read the \"~\" pairs above and run by hand: ${this_script_name} --twins ${worktree_path}"
+    exit 1
+  fi
   if [[ "${dry_run}" == "true" ]]; then
     echo ""
     echo "Dry run: nothing recorded"

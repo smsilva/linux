@@ -537,6 +537,84 @@ class Gwd(unittest.TestCase):
     self.assertTrue(self.branch_exists())
     self.assertEqual(len(self.pending()), 1)
 
+  def the_environment_holds(self, **variables):
+    """The variables a caller's environment holds, with the option itself left off the command line."""
+    self.environment = {**self.environment, **variables}
+
+  def test_a_closed_variable_in_the_environment_does_not_stand_in_for_the_option(self):
+    self.work_not_on_the_trunk("#7 CLOSED\n")
+    self.the_environment_holds(closed="true")
+    result = self.gwd("feat/topic")
+    self.assertEqual(result.returncode, 1, result.stdout)
+    self.assertIn("Pass --closed", result.stdout)
+    self.assertTrue(self.worktree.exists())
+    self.assertTrue(self.branch_exists())
+
+  def test_a_force_variable_in_the_environment_does_not_stand_in_for_the_option(self):
+    self.a_program_runs_inside()
+    self.the_environment_holds(force="true")
+    result = self.gwd(str(self.worktree))
+    self.assertEqual(result.returncode, 1, result.stdout)
+    self.assertIn("tmux panes run a program inside", result.stdout)
+    self.assertTrue(self.worktree.exists())
+
+  def test_a_detached_variable_in_the_environment_does_not_stand_in_for_the_option(self):
+    detached, commit = self.a_detached_worktree(off_the_trunk=True)
+    self.the_environment_holds(detached="true")
+    result = self.gwd(str(detached))
+    self.assertEqual(result.returncode, 1, result.stdout)
+    self.assertIn("Pass --detached", result.stdout)
+    self.assertTrue(detached.exists())
+
+  def test_a_dry_run_variable_in_the_environment_does_not_stand_in_for_the_option(self):
+    self.the_environment_holds(dry_run="true")
+    result = self.gwd("feat/topic")
+    self.assertEqual(result.returncode, 0, result.stdout)
+    self.assertNotIn("Dry run", result.stdout)
+    self.assertFalse(self.worktree.exists())
+
+  def test_a_keep_branch_variable_in_the_environment_does_not_stand_in_for_the_option(self):
+    self.the_environment_holds(keep_branch="true")
+    result = self.gwd("feat/topic")
+    self.assertEqual(result.returncode, 0, result.stdout)
+    self.assertFalse(self.worktree.exists())
+    self.assertFalse(self.branch_exists())
+
+  def test_an_after_exit_variable_in_the_environment_does_not_stand_in_for_the_option(self):
+    self.a_program_runs_inside()
+    self.the_environment_holds(after_exit="true")
+    result = self.gwd(str(self.worktree))
+    self.assertEqual(result.returncode, 1, result.stdout)
+    self.assertTrue(self.worktree.exists())
+    self.assertEqual(self.pending(), [])
+
+  def test_a_hook_variable_in_the_environment_does_not_stand_in_for_the_option(self):
+    self.the_environment_holds(hook="true")
+    result = self.gwd("feat/topic")
+    self.assertEqual(result.returncode, 0, result.stdout)
+    self.assertFalse(self.worktree.exists())
+
+  def test_a_remove_pending_variable_in_the_environment_does_not_stand_in_for_the_option(self):
+    entry = self.state / "entry"
+    self.state.mkdir()
+    entry.write_text(f"{self.clone}\n{self.clone.parent / 'gone'}\n")
+    self.the_environment_holds(remove_pending=str(entry))
+    result = self.gwd("feat/topic")
+    self.assertEqual(result.returncode, 0, result.stdout)
+    self.assertFalse(self.worktree.exists())
+    self.assertTrue(entry.exists())
+
+  def test_after_exit_with_twins_records_nothing_when_a_commit_is_matched_only_by_a_twin(self):
+    commit, copy = self.a_twin_only_worktree()
+    self.a_program_runs_inside()
+    result = self.gwd("--after-exit", "--twins", str(self.worktree))
+    self.assertEqual(result.returncode, 1, result.stdout)
+    self.assertIn(f"~ {commit} = {copy} feat(repo): five", result.stdout)
+    self.assertIn("gwd --twins", result.stdout)
+    self.assertNotIn("removed once", result.stdout)
+    self.assertEqual(self.pending(), [])
+    self.assertTrue(self.worktree.exists())
+
 
 if __name__ == "__main__":
   unittest.main()

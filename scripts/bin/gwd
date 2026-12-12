@@ -583,6 +583,10 @@ show_matched() {
   done <<< "${matched}"
 }
 
+# The options the removal rests on: the SessionEnd hook passes none of them, so --after-exit cannot record it
+needs_closed=false
+needs_detached=false
+
 # With --closed, commits not on the trunk are let go only when the branch's pull request was closed without
 # merging: at least one CLOSED on GitHub and none OPEN; a gh error, or no pull request, keeps the worktree
 if [[ -n "${missing}" && "${closed}" == "true" && "${branch}" != "(detached)" ]]; then
@@ -600,6 +604,7 @@ if [[ -n "${missing}" && "${closed}" == "true" && "${branch}" != "(detached)" ]]
     echo "--closed needs one closed without merging and none open"
   else
     commits="not on ${trunk}, pull request $(grep ' CLOSED$' <<< "${pull_requests}" | paste --serial --delimiters ',') closed without merging"
+    needs_closed=true
     missing=""
   fi
 fi
@@ -611,6 +616,7 @@ dropped=""
 if [[ -n "${missing}" && "${detached}" == "true" && "${branch}" == "(detached)" ]]; then
   commits="not on ${trunk}, dropped (--detached)"
   dropped="${missing}"
+  needs_detached=true
   missing=""
 fi
 
@@ -673,11 +679,19 @@ if [[ "${#busy_panes[@]}" -gt 0 && "${force}" == "false" && "${after_exit}" == "
   show_dropped
   echo "Panes:    run a program inside:"
   printf '            %s\n' "${busy_panes[@]}"
-  # The SessionEnd hook never passes --twins, so it could never carry out a removal that rests on a "~" match
-  if grep --quiet '^~ ' <<< "${matched}"; then
+  # The SessionEnd hook passes no option, so it could never carry out a removal that rests on one
+  needs_options=()
+  [[ "${needs_closed}" == "true" ]] && needs_options+=(--closed)
+  [[ "${needs_detached}" == "true" ]] && needs_options+=(--detached)
+  # "~" pairs only gate a removal when every commit is on the trunk, so --closed or --detached already covers them
+  if [[ "${needs_closed}" == "false" && "${needs_detached}" == "false" ]] && grep --quiet '^~ ' <<< "${matched}"; then
+    needs_options+=(--twins)
+  fi
+  [[ "${keep_branch}" == "true" && "${branch}" != "(detached)" ]] && needs_options+=(--keep-branch)
+  if [[ "${#needs_options[@]}" -gt 0 ]]; then
     echo ""
-    echo "Not recorded: the hook never passes --twins, so it would never remove this worktree."
-    echo "Once the session ends, read the \"~\" pairs above and run by hand: ${this_script_name} --twins ${worktree_path}"
+    echo "Not recorded: the hook never passes ${needs_options[*]}, so it would never remove this worktree."
+    echo "Once the session ends, check what is listed above and run by hand, from inside the repository (any worktree): ${this_script_name} ${needs_options[*]} ${worktree_path@Q}"
     exit 1
   fi
   if [[ "${dry_run}" == "true" ]]; then

@@ -72,7 +72,8 @@ class AgentName(unittest.TestCase):
     return process.pid
 
   def run_script(self, *args, stdin=None, env=None, check=True):
-    environment = {key: value for key, value in os.environ.items() if not key.startswith("AGENT_NAME")}
+    # Never the real tmux window of the session that runs the tests
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("AGENT_NAME") and key not in ("TMUX", "TMUX_PANE")}
     # A slow machine running 12 acquires at once waits longer than the 5 s default for the lock
     environment.update({
       "AGENT_NAME_STATE_DIR": self.state.name,
@@ -251,7 +252,8 @@ class AgentName(unittest.TestCase):
     old.mkdir()
     (old / "alfa").write_text(f"session_id=old-session\npid={os.getpid()}\n")
     (old / ".last").write_text("alfa\n")
-    environment = {key: value for key, value in os.environ.items() if not key.startswith("AGENT_NAME")}
+    # Never the real tmux window of the session that runs the tests
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("AGENT_NAME") and key not in ("TMUX", "TMUX_PANE")}
     environment.update({"XDG_STATE_HOME": str(home), "AGENT_NAME_CONFIG": str(self.config)})
     result = subprocess.run([str(SCRIPT), "whoami", "--session-id", "old-session"], env=environment, capture_output=True, text=True)
     self.assertEqual(result.stdout.strip(), "alfa")
@@ -369,9 +371,72 @@ class AgentName(unittest.TestCase):
     self.assertIn("alfa", output)
     self.assertIn("stale", output)
 
-  def hook(self, event, session_id, pid, **extra):
+  def hook(self, event, session_id, pid, env=None, **extra):
     payload = json.dumps({"hook_event_name": event, "session_id": session_id, **extra})
-    return self.run_script("hook", stdin=payload, env={"AGENT_NAME_PID": str(pid)}).stdout
+    return self.run_script("hook", stdin=payload, env={"AGENT_NAME_PID": str(pid), **(env or {})}).stdout
+
+  def tmux_window(self, name, automatic):
+    """A fake tmux with one window: its name and automatic-rename live in two files, as rename-window and set-option change them."""
+    folder = pathlib.Path(self.home.name) / "tmux"
+    (folder / "bin").mkdir(parents=True, exist_ok=True)
+    (folder / "name").write_text(name)
+    (folder / "automatic").write_text("1" if automatic else "0")
+    (folder / "bin" / "tmux").write_text(
+      "#!/bin/sh\n"
+      f'state="{folder}"\n'
+      'case "$1" in\n'
+      '  display-message) case "$5" in\n'
+      "    '#{automatic-rename}') cat \"$state/automatic\" ;;\n"
+      "    *) printf '%s|%s' \"$(cat \"$state/automatic\")\" \"$(cat \"$state/name\")\" ;;\n"
+      '  esac ;;\n'
+      '  rename-window) printf "%s" "$4" > "$state/name"; echo 0 > "$state/automatic" ;;\n'
+      '  set-option) echo 1 > "$state/automatic"; echo bash > "$state/name" ;;\n'
+      'esac\n')
+    (folder / "bin" / "tmux").chmod(0o755)
+    self.tmux_env = {"TMUX_PANE": "%1", "PATH": f"{folder / 'bin'}:{os.environ['PATH']}"}
+    return folder
+
+  def window(self, folder):
+    return (folder / "name").read_text().strip(), (folder / "automatic").read_text().strip() == "1"
+
+  def test_the_session_start_hook_names_a_window_tmux_names(self):
+    folder = self.tmux_window("bash", automatic=True)
+    self.hook("SessionStart", "s1", self.live_pid(), env=self.tmux_env, source="startup")
+    self.assertEqual(self.window(folder), ("alfa", False))
+
+  def test_a_resumed_session_names_its_window_again(self):
+    folder = self.tmux_window("claude", automatic=True)
+    self.hook("SessionStart", "s1", self.live_pid(), env=self.tmux_env, source="resume", transcript_path=self.transcript("lima"))
+    self.assertEqual(self.window(folder), ("lima", False))
+
+  def test_a_window_named_by_hand_keeps_its_name(self):
+    folder = self.tmux_window("work", automatic=False)
+    pid = self.live_pid()
+    self.hook("SessionStart", "s1", pid, env=self.tmux_env, source="startup")
+    self.hook("SessionEnd", "s1", pid, env=self.tmux_env, reason="logout")
+    self.assertEqual(self.window(folder), ("work", False))
+
+  def test_the_session_end_hook_gives_the_window_back_to_tmux(self):
+    folder = self.tmux_window("bash", automatic=True)
+    pid = self.live_pid()
+    self.hook("SessionStart", "s1", pid, env=self.tmux_env, source="startup")
+    self.hook("SessionEnd", "s1", pid, env=self.tmux_env, reason="prompt_input_exit")
+    self.assertEqual(self.window(folder), ("bash", True))
+
+  def test_clear_keeps_the_window_named(self):
+    folder = self.tmux_window("bash", automatic=True)
+    pid = self.live_pid()
+    self.hook("SessionStart", "s1", pid, env=self.tmux_env, source="startup")
+    self.hook("SessionEnd", "s1", pid, env=self.tmux_env, reason="clear")
+    self.assertEqual(self.window(folder), ("alfa", False))
+
+  def test_a_session_inside_another_leaves_the_window_to_it(self):
+    folder = self.tmux_window("bash", automatic=True)
+    self.hook("SessionStart", "outer", self.live_pid(), env=self.tmux_env, source="startup")
+    inner = self.live_pid()
+    self.hook("SessionStart", "inner", inner, env=self.tmux_env, source="startup")
+    self.hook("SessionEnd", "inner", inner, env=self.tmux_env, reason="other")
+    self.assertEqual(self.window(folder), ("alfa", False))
 
   def test_the_session_start_hook_tells_the_agent_its_name(self):
     output = json.loads(self.hook("SessionStart", "s1", self.live_pid(), source="startup"))

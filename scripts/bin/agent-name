@@ -452,6 +452,24 @@ transcript_name() {
   jq --raw-output 'select(.type == "agent-name") | .agentName // empty' "${transcript}" 2>/dev/null | tail --lines 1
 }
 
+name_window() {
+  # The tmux window takes the session's name, unless it was named by hand or by another session (rename-window
+  # turns automatic-rename off): at every SessionStart, so a session resumed with a bare `claude --resume` names it too.
+  local name="${1}"
+  [[ -n "${TMUX_PANE:-}" ]] && command -v tmux > /dev/null || return 0
+  [[ "$(tmux display-message -p -t "${TMUX_PANE}" '#{automatic-rename}' 2> /dev/null)" == "1" ]] || return 0
+  tmux rename-window -t "${TMUX_PANE}" "${name}" 2> /dev/null || true
+}
+
+free_window() {
+  # The name freed: the window goes back to tmux's own, so the next agent in it can name it again.
+  # Only a window that still bears this session's name: one named by hand or by another session stays.
+  local name="${1}"
+  [[ -n "${name}" && -n "${TMUX_PANE:-}" ]] && command -v tmux > /dev/null || return 0
+  [[ "$(tmux display-message -p -t "${TMUX_PANE}" '#{automatic-rename}|#{window_name}' 2> /dev/null)" == "0|${name}" ]] || return 0
+  tmux set-option -w -t "${TMUX_PANE}" automatic-rename on 2> /dev/null || true
+}
+
 hook() {
   local input
   local event
@@ -468,6 +486,7 @@ hook() {
       preferred="${AGENT_NAME:-}"
       [[ -n "${preferred}" ]] || preferred="$(transcript_name "$(jq --raw-output '.transcript_path // empty' <<< "${input}")")"
       name="$(locked acquire "${session_id}" "${AGENT_NAME_PID:-$(claude_pid)}" "${preferred}")" || exit 0
+      name_window "${name}"
       jq --null-input --arg name "${name}" '{
         hookSpecificOutput: {
           hookEventName: "SessionStart",
@@ -479,6 +498,7 @@ hook() {
     SessionEnd )
       # After /clear the same process goes on with a new session id: keep its name for the next SessionStart.
       [[ "$(jq --raw-output '.reason // empty' <<< "${input}")" == "clear" ]] && exit 0
+      free_window "$(whoami_of "${session_id}")"
       locked release "${session_id}"
       ;;
   esac

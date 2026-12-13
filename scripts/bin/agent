@@ -81,7 +81,6 @@ fi
 # SessionStart hook takes the reservation over. A name given with -n is taken as is, or the run stops.
 PATH="${this_script_path%/*}:${PATH}"
 name_options=()
-window_renamed=""
 acquire_options=()
 if [[ -n "${requested_name}" ]]; then
   acquire_options=(--name "${requested_name}" --exact)
@@ -93,11 +92,7 @@ if command -v agent-name > /dev/null; then
     export AGENT_NAME
     name_options=(--name "${AGENT_NAME}")
     session_name="${AGENT_NAME}"
-
-    # The tmux window takes the session's name, unless it was named by hand (rename-window turns automatic-rename off).
-    if [[ -n "${TMUX_PANE}" && "$(tmux display-message -p -t "${TMUX_PANE}" '#{automatic-rename}')" == "1" ]]; then
-      tmux rename-window -t "${TMUX_PANE}" "${AGENT_NAME}" && window_renamed="true"
-    fi
+    # The tmux window takes the name at SessionStart (agent-name hook), so a bare `claude --resume` names it too
   elif [[ -n "${requested_name}" ]]; then
     exit 1
   fi
@@ -116,8 +111,10 @@ claude \
   "${remote_options[@]}"
 exit_code="${?}"
 
-# The name freed: the window goes back to tmux's own, so the next agent in it can name it again
-if [[ "${window_renamed}" == "true" ]]; then
+# The SessionEnd hook frees the window; a claude that died without it leaves the window named: free it here,
+# when it still bears this session's name
+if [[ -n "${AGENT_NAME:-}" && -n "${TMUX_PANE:-}" ]] \
+  && [[ "$(tmux display-message -p -t "${TMUX_PANE}" '#{automatic-rename}|#{window_name}' 2> /dev/null)" == "0|${AGENT_NAME}" ]]; then
   tmux set-option -w -t "${TMUX_PANE}" automatic-rename on
 fi
 

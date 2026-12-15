@@ -1,0 +1,24 @@
+#!/bin/bash
+# Link this repository's WirePlumber rules into ~/.config/wireplumber and restart WirePlumber to load them.
+set -e
+
+this_script_path="$(realpath "${0}")"
+this_script_directory="${this_script_path%/*}"
+
+config_source="${this_script_directory}/config"
+config_target="${HOME}/.config/wireplumber"
+
+for rule_file in "${config_source}"/*/*.lua; do
+  rule_directory="${rule_file%/*}"
+  target_directory="${config_target}/${rule_directory##*/}"
+  target_file="${target_directory}/${rule_file##*/}"
+
+  mkdir --parents "${target_directory}"
+  ln --symbolic --force "${rule_file}" "${target_file}"
+
+  echo "Linked ${target_file} -> ${rule_file}"
+done
+
+systemctl --user restart wireplumber
+
+echo "WirePlumber restarted"

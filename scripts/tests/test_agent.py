@@ -1,0 +1,72 @@
+"""agent: --title shows the session as "<agent name>: <title>" in the Claude app (the --remote-control name), while
+--name, the address other sessions use, stays the agent name alone; without --title the app shows the name."""
+
+import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+BIN = pathlib.Path(__file__).resolve().parents[1] / "bin"
+SCRIPT = BIN / "agent"
+
+
+class Agent(unittest.TestCase):
+  def setUp(self):
+    folder = tempfile.TemporaryDirectory()
+    self.addCleanup(folder.cleanup)
+    root = pathlib.Path(folder.name)
+    self.calls = root / "calls"
+    fake = root / "fake-bin"
+    fake.mkdir()
+    # A fake claude records its arguments, one per line.
+    (fake / "claude").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{self.calls}"\n')
+    (fake / "claude").chmod(0o755)
+    environment = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE", "AGENT_REMOTE")}
+    self.environment = {**environment, "PATH": f"{fake}:{os.environ['PATH']}", "AGENT_TIP_CHANCE": "0",
+                        "AGENT_NAME_STATE_DIR": str(root / "agent-names")}
+
+  def run_agent(self, *arguments):
+    return subprocess.run([str(SCRIPT), *arguments], env=self.environment, capture_output=True, text=True, timeout=30)
+
+  def arguments(self):
+    return self.calls.read_text().splitlines()
+
+  def test_title_goes_to_the_remote_name_and_not_to_the_agent_name(self):
+    result = self.run_agent("--name", "ishtar", "--title", "user onboarding")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    arguments = self.arguments()
+    self.assertEqual(arguments[arguments.index("--name") + 1], "ishtar")
+    self.assertEqual(arguments[-2:], ["--remote-control", "ishtar: user onboarding"])
+    self.assertNotIn("--title", arguments)
+
+  def test_title_with_equals_sign(self):
+    result = self.run_agent("--name", "ishtar", "--title=nereids install")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.arguments()[-1], "ishtar: nereids install")
+
+  def test_without_title_the_remote_name_is_the_agent_name(self):
+    result = self.run_agent("--name", "ishtar")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.arguments()[-2:], ["--remote-control", "ishtar"])
+
+  def test_title_without_value_fails(self):
+    result = self.run_agent("--name", "ishtar", "--title")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("--title needs a few words", result.stderr)
+    self.assertFalse(self.calls.exists())
+
+  def test_long_title_fails_before_claude(self):
+    result = self.run_agent("--name", "ishtar", "--title", "a title far longer than two or three words can be")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("at most 40 characters", result.stderr)
+    self.assertFalse(self.calls.exists())
+
+  def test_local_run_ignores_the_title(self):
+    result = self.run_agent("--name", "ishtar", "--title", "user onboarding", "--local")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertNotIn("--remote-control", self.arguments())
+
+
+if __name__ == "__main__":
+  unittest.main()

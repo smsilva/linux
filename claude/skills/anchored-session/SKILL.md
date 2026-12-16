@@ -10,7 +10,7 @@ An **anchored session** runs on the owner's machine in a tmux window and is stee
 ```bash
 claude-anchored-session \
   --directory "<folder>" \
-  --name "<window name>"
+  --title "<two or three words>"
 ```
 
 It opens a new tmux window in that folder, runs `agent` (Claude Code with bypass permissions and Remote Control on), waits for "remote-control is active" and prints:
@@ -23,6 +23,8 @@ url: https://claude.ai/code/session_<id>
 ## Steps
 
 1. **Folder:** the one the owner names; otherwise the repository the session's work is in (the checkout of the issue, branch or worktree in hand), never the session's home checkout when the work is elsewhere. When that is not clear, ask. `--name` only when the owner gives one: never derive it from the task (an issue number, a slug). Without it, the window takes the session's name, the one the Claude app shows, so the owner sees one name everywhere.
+
+   **Title:** always `--title` with two or three lowercase English words on what the session will do (`user onboarding`, `nereids install`), taken from the owner's request; ask when it is not clear. The Claude app shows the session as `<agent>: <title>`, while the agent name, the address other sessions use, stays one word: never `/rename` a session for a title, since a rename changes that address too (`SendMessage` to the bare name then fails).
 
    **Agent name:** `--agent <name>` when the owner names the agent ("um agente ancorado chamado ishtar"): the session starts under that name (`agent --name`), and the window and the Claude app show it too; the script refuses a name another live session holds (`agent-name list`). A session that takes over another's work gets that work's session prompt first: `session-prompt save --agent <name> --file <draft>`, then `--prompt "Follow your session prompt: run session-prompt show and do what it says."`.
 2. **Run** the script and read what it prints.

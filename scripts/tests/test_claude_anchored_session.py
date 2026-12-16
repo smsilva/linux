@@ -1,5 +1,6 @@
 """claude-anchored-session: --agent starts the session under that agent name (agent --name), and refuses a name
-another live session holds before opening any window; the first prompt is --prompt's text, even when it names a file, or
+another live session holds before opening any window; --title travels to agent --title, and a title longer than a line
+of two or three words opens no window; the first prompt is --prompt's text, even when it names a file, or
 the content of the file --prompt-file gives."""
 
 import os
@@ -44,6 +45,19 @@ class ClaudeAnchoredSession(unittest.TestCase):
     arguments = self.calls.read_text().splitlines()
     self.assertIn("AGENT_REQUESTED_NAME=ishtar", arguments)
     self.assertIn("${AGENT_REQUESTED_NAME:+--name", arguments[-1])
+
+  def test_title_passes_to_agent(self):
+    result = self.run_script("--title", "user onboarding")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    arguments = self.calls.read_text().splitlines()
+    self.assertIn("AGENT_TITLE=user onboarding", arguments)
+    self.assertIn("${AGENT_TITLE:+--title", arguments[-1])
+
+  def test_a_long_title_opens_no_window(self):
+    result = self.run_script("--title", "a title far longer than two or three words can be")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("at most 40 characters", result.stderr)
+    self.assertFalse(self.calls.exists())
 
   def test_without_agent_no_name_is_requested(self):
     result = self.run_script()

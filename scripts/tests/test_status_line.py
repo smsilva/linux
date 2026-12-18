@@ -187,5 +187,29 @@ class StatusLineFiveHourSave(unittest.TestCase):
     self.assertIn("28%", line)
 
 
+def model_segment(effort=None):
+  """The raw line for a reading with effort.level set to effort (absent when None)."""
+  reading = {"workspace": {"current_dir": "/tmp"}, "model": {"display_name": "Opus 5.5"}, "context_window": {"total_input_tokens": 1000}}
+  if effort is not None:
+    reading["effort"] = {"level": effort}
+  with tempfile.TemporaryDirectory() as home:
+    result = subprocess.run(
+      [SCRIPT], input=json.dumps(reading), capture_output=True, text=True,
+      env={"PATH": "/usr/bin:/bin", "HOME": home, "XDG_STATE_HOME": home, "XDG_CONFIG_HOME": home},
+    )
+  return result.stdout
+
+
+class StatusLineEffort(unittest.TestCase):
+  # The icon before the model gains points and a warmer color as the session's effort rises
+  def test_each_effort_level_has_its_icon_and_color(self):
+    for effort, icon, color in [("low", "✦", 75), ("medium", "★", 114), ("high", "✶", 214), ("xhigh", "✷", 203), ("max", "✹", 177)]:
+      with self.subTest(effort=effort):
+        self.assertIn(f"\x1b[38;5;{color}m{icon}\x1b[38;5;247m Opus 5.5", model_segment(effort))
+
+  def test_a_model_without_effort_keeps_the_gray_star(self):
+    self.assertIn("\x1b[38;5;247m✦\x1b[38;5;247m Opus 5.5", model_segment())
+
+
 if __name__ == "__main__":
   unittest.main()

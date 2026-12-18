@@ -42,6 +42,28 @@ context_tokens_reference=${CLAUDE_CONTEXT_TOKENS_REFERENCE:-300000}
 context_threshold_critical=${CLAUDE_CONTEXT_THRESHOLD_CRITICAL:-80}
 context_threshold_warning=${CLAUDE_CONTEXT_THRESHOLD_WARNING:-60}
 
+# --- Temp files of the saved readings ---
+
+# Each save writes <name>.json.<pid> and renames it; this render's temp files go away however it ends (a failed step,
+# or Claude Code stopping a slow render with SIGTERM or SIGINT)
+status_line_state_directory="${XDG_STATE_HOME:-${HOME}/.local/state}/claude-status-line"
+remove_temp_files() {
+  rm --force \
+    "${status_line_state_directory}/five-hour.json.$$" \
+    "${status_line_state_directory}/weekly.json.$$" 2>/dev/null
+  return 0
+}
+trap remove_temp_files EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+# A SIGKILL skips the trap: temp files older than 10 minutes are swept, with find started only when one exists
+if compgen -G "${status_line_state_directory}/*.json.*" > /dev/null; then
+  find "${status_line_state_directory}" -maxdepth 1 -type f \
+    \( -name 'weekly.json.*' -o -name 'five-hour.json.*' \) \
+    -mmin +10 -delete 2>/dev/null
+fi
+
 # --- Git: repo name, folder, branch, status indicators ---
 current_directory=$(echo "${json_input}" | jq --raw-output '.workspace.current_dir // ""')
 project_directory=$(echo "${json_input}" | jq --raw-output '.workspace.project_dir // ""')
@@ -182,7 +204,7 @@ window_verdict() {
 # Save the 5-hour reading for claude-usage-5h, so agents can read its forecast without the status bar; never fails the render
 save_five_hour() {
   local used="${1?}" resets_at="${2?}" projection="${3:-}" icon="${4:-}" verdict="" directory
-  directory="${XDG_STATE_HOME:-${HOME}/.local/state}/claude-status-line"
+  directory="${status_line_state_directory}"
 
   if [ -n "${projection}" ]; then
     case "${icon}" in
@@ -256,15 +278,17 @@ weekly_used=$(echo "${json_input}" | jq --raw-output '.rate_limits.seven_day.use
 weekly_resets_at=$(echo "${json_input}" | jq --raw-output '.rate_limits.seven_day.resets_at // empty')
 
 if [ -n "${weekly_used}" ] && [ -n "${weekly_resets_at}" ]; then
-  weekly_cache_directory="${XDG_STATE_HOME:-${HOME}/.local/state}/claude-status-line"
+  weekly_cache_directory="${status_line_state_directory}"
   mkdir --parents "${weekly_cache_directory}"
-  jq --null-input \
-    --argjson used "${weekly_used}" \
-    --argjson resets_at "${weekly_resets_at}" \
-    --argjson saved_at "$(date +%s)" \
-    '{used_percentage: $used, resets_at: $resets_at, saved_at: $saved_at}' \
-    > "${weekly_cache_directory}/weekly.json.$$" \
-  && mv "${weekly_cache_directory}/weekly.json.$$" "${weekly_cache_directory}/weekly.json"
+  {
+    jq --null-input \
+      --argjson used "${weekly_used}" \
+      --argjson resets_at "${weekly_resets_at}" \
+      --argjson saved_at "$(date +%s)" \
+      '{used_percentage: $used, resets_at: $resets_at, saved_at: $saved_at}' \
+      > "${weekly_cache_directory}/weekly.json.$$" \
+    && mv "${weekly_cache_directory}/weekly.json.$$" "${weekly_cache_directory}/weekly.json"
+  } 2>/dev/null || rm --force "${weekly_cache_directory}/weekly.json.$$" 2>/dev/null
 
   # The first reading of each day is that day's starting point; noclobber keeps it when several sessions race
   weekly_history_directory="${weekly_cache_directory}/weekly-history"

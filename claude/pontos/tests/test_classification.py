@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -312,6 +313,132 @@ class RunLog(unittest.TestCase):
       logs = sorted(folder.glob("*.log"))
       self.assertEqual(len(logs), 30)
       self.assertNotIn("20260101-053000.log", [log.name for log in logs])
+
+
+class State(unittest.TestCase):
+  """The state of the last run (silver/classification/check-state.json): unchanged classifications are not checked again."""
+  SIZES = {PATH: ["2026-11-08T13:00:00Z", 500], "2026-11-08/0912-voice-tide.md": ["2026-11-08T12:12:00Z", 900]}
+  STAMP = {"schema": 1, "rules_version": 1, "topics_sha256": "t", "extractor_sha256": "e"}
+
+  def entry(self, sizes=None, raw=None, html_notes=None):
+    result = check.check_classification(PATH, GOOD, RAW, TOPICS)
+    return {**check.fingerprint(PATH, sizes or self.SIZES, RAW if raw is None else raw, html_notes or {}, result.get("source_path")),
+            "source_path": result.get("source_path"), "result": result}
+
+  def test_the_check_names_the_source_it_looked_up(self):
+    self.assertEqual(check.check_classification(PATH, GOOD, RAW, TOPICS)["source_path"], "2026-11-08/0912-voice-tide.md")
+
+  def test_the_fingerprint_is_the_file_its_html_note_and_the_notes_looked_up(self):
+    html = "2026-11-08/0000-voice-old.html"
+    sizes = {**self.SIZES, html: ["2026-11-08T03:00:00Z", 40]}
+    found = check.fingerprint(PATH, sizes, RAW, {PATH: html}, "2026-11-08/0912-voice-tide.md")
+    self.assertEqual(found, {"file": ["2026-11-08T13:00:00Z", 500], "note_html": ["2026-11-08T03:00:00Z", 40],
+                             "sources": {"2026-11-08/0912-voice-tide.md": True, "2026-11-08/0912-voice.tide": False}})
+
+  def test_an_unchanged_entry_is_reused(self):
+    self.assertTrue(check.still_valid(PATH, self.entry(), self.SIZES, RAW, {}))
+
+  def test_a_changed_file_html_note_or_source_is_checked_again(self):
+    entry = self.entry()
+    self.assertFalse(check.still_valid(PATH, entry, {**self.SIZES, PATH: ["2026-11-09T00:00:00Z", 500]}, RAW, {}))
+    self.assertFalse(check.still_valid(PATH, entry, {**self.SIZES, PATH: ["2026-11-08T13:00:00Z", 501]}, RAW, {}))
+    self.assertFalse(check.still_valid(PATH, entry, self.SIZES, RAW - {"2026-11-08/0912-voice-tide.md"}, {}))
+    html = "2026-11-08/0000-voice-old.html"
+    self.assertFalse(check.still_valid(PATH, entry, {**self.SIZES, html: ["x", 1]}, RAW, {PATH: html}))
+
+  def test_the_state_is_dropped_when_its_stamp_differs_or_it_cannot_be_read(self):
+    state = json.dumps({**self.STAMP, "entries": {PATH: self.entry()}})
+    self.assertEqual(list(check.load_state(state, self.STAMP)[0]), [PATH])
+    for changed in ({"topics_sha256": "t2"}, {"extractor_sha256": "e2"}, {"rules_version": 2}, {"schema": 9}):
+      entries, reason = check.load_state(state, {**self.STAMP, **changed})
+      self.assertEqual(entries, {})
+      self.assertIn(next(iter(changed)), reason)
+    self.assertEqual(check.load_state("{not json", self.STAMP)[0], {})
+    self.assertEqual(check.load_state(None, self.STAMP), ({}, "no state"))
+
+  def test_the_stamp_hashes_topics_and_extractor(self):
+    stamp = check.stamp("topics: []\n", "code")
+    self.assertEqual((stamp["schema"], stamp["rules_version"]), (check.STATE_SCHEMA, check.RULES_VERSION))
+    self.assertNotEqual(stamp["topics_sha256"], check.stamp("topics: [x]\n", "code")["topics_sha256"])
+    self.assertNotEqual(stamp["extractor_sha256"], check.stamp("topics: []\n", "code2")["extractor_sha256"])
+
+
+@unittest.skipUnless(shutil.which("rclone"), "rclone is not installed")
+class IncrementalRun(unittest.TestCase):
+  """The whole run against a local folder as the remote: the second run reuses the state and writes the same report."""
+
+  def setUp(self):
+    self.folder = tempfile.TemporaryDirectory()
+    self.root = pathlib.Path(self.folder.name)
+    self.remote = self.root / "remote"
+    self.day = self.remote / "raw/2026-11-08"
+    self.day.mkdir(parents=True)
+    (self.day / "0912-voice-tide.md").write_text("Close #462.\n")
+    (self.day / "0912-voice-tide-classification.md").write_text(GOOD)
+    (self.day / "0913-voice-page.html").write_text(HTML_NOTE)
+    (self.day / "0913-voice-page-html-classification.md").write_text(
+      GOOD.replace("0912-voice-tide.md", "0913-voice-page.html").replace('"09:12"', '"09:13"'))
+    silver = self.remote / "silver/classification"
+    silver.mkdir(parents=True)
+    (silver / "topics.yaml").write_text("topics:\n  - slug: tide\n    project: other\n")
+
+  def tearDown(self):
+    self.folder.cleanup()
+
+  def run_check(self, *arguments):
+    environment = {"PATH": "/usr/bin:/bin", "HOME": str(self.root), "PONTOS_STATE": str(self.root / "state")}
+    done = subprocess.run([sys.executable, str(BIN / "pontos-classification-check"), "--remote", str(self.remote), *arguments],
+                          capture_output=True, text=True, env=environment)
+    log = sorted((self.root / "state/classification-check").glob("*.log"))[-1].read_text()
+    (self.root / "state/classification-check").joinpath("last.txt").write_text(log)
+    for old in (self.root / "state/classification-check").glob("*.log"):
+      old.unlink()
+    return done, log
+
+  def report(self, number):
+    found = sorted((self.remote / "silver/classification").glob(f"*/{number}-check-report.md"))
+    return found[0].read_text().split("\n", 1)[1]
+
+  def state(self):
+    path = self.remote / "silver/classification/check-state.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+  def test_the_second_run_reuses_the_state_and_writes_the_same_report(self):
+    done, log = self.run_check()
+    self.assertEqual(done.returncode, 0, done.stderr)
+    self.assertIn("checked 2, reused 0", log)
+    self.assertEqual(sorted(self.state()["entries"]), ["2026-11-08/0912-voice-tide-classification.md",
+                                                       "2026-11-08/0913-voice-page-html-classification.md"])
+    done, log = self.run_check()
+    self.assertIn("checked 0, reused 2", log)
+    self.assertEqual(self.report("01"), self.report("02"))
+
+  def test_a_changed_classification_or_html_note_is_checked_again(self):
+    self.run_check()
+    (self.day / "0912-voice-tide-classification.md").write_text(GOOD.replace('["#462"]', "[#462]"))
+    done, log = self.run_check()
+    self.assertIn("checked 1, reused 1", log)
+    self.assertEqual(done.returncode, 1)
+    (self.day / "0913-voice-page.html").write_text(HTML_NOTE + "<p>more</p>\n")
+    done, log = self.run_check()
+    self.assertIn("checked 1, reused 1", log)
+
+  def test_full_and_a_new_topics_file_check_everything(self):
+    self.run_check()
+    _, log = self.run_check("--full")
+    self.assertIn("checked 2, reused 0", log)
+    (self.remote / "silver/classification/topics.yaml").write_text("topics:\n  - slug: tide\n    project: Nereus\n")
+    _, log = self.run_check()
+    self.assertIn("checked 2, reused 0", log)
+    self.assertIn("topics_sha256", log)
+
+  def test_a_dry_run_writes_no_state_and_a_removed_classification_leaves_it(self):
+    self.run_check("--dry-run")
+    self.assertIsNone(self.state())
+    self.run_check()
+    (self.day / "0913-voice-page-html-classification.md").unlink()
+    self.run_check()
+    self.assertEqual(list(self.state()["entries"]), ["2026-11-08/0912-voice-tide-classification.md"])
 
 
 RAW_PREFIX = "#pontos/raw/"

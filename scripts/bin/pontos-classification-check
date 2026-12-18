@@ -4,7 +4,8 @@
 The classification (a cloud routine, a model following `classification-rules.md`) writes, next to each voice note
 `#pontos/raw/<day>/HHMM-voice-<slug>.<ext>`, a sibling `<prefix>-classification.md` (`<prefix>-<ext>-classification.md`
 for any other extension than .md) with a YAML front matter. This check lists `#pontos/raw` and `#pontos/silver` once
-each, downloads only the classification files (and the .html notes, for the CSS colours), and checks:
+each, downloads only the classification files (and the .html notes, for the CSS colours) that changed since the last
+run, and checks:
 
 - errors: the YAML parses (a `#462` left unquoted is a comment); the exact key set; the enums; topics in topics.yaml;
   source is the existing raw note; day and time follow the file name; issue_refs are `#123` or github.com URLs and no CSS
@@ -23,11 +24,19 @@ Every run also writes its own log, for diagnosis, to ~/.local/state/pontos/class
 (env PONTOS_STATE): each rclone call with its exit code and time, the whole stderr of a failed one, and the outcome; the
 newest LOGS_KEPT logs are kept.
 
+The run is incremental: `#pontos/silver/classification/check-state.json` keeps, per classification, its ModTime and
+size, those of its .html note, which raw notes the check looked up and whether they existed, and the check's result. A
+classification whose fingerprint is unchanged is not downloaded again: its result comes from the state, so the report
+stays whole. Coverage, orphans and duplicates come from the listing on every run. The whole state is dropped when
+topics.yaml, pontos-extract-refs or RULES_VERSION (raise it with any change to the checks) changes; `--full` ignores it.
+The state is written only after the report uploads; a dry run writes none.
+
 A systemd user timer runs it daily (scripts/utilities/pontos/). Rule: ~/.claude/rules/pontos.md.
 """
 import argparse
 import collections
 import datetime
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -48,6 +57,10 @@ LOGS = STATE / "classification-check"
 LOGS_KEPT = 30
 RAW_PREFIX = "#pontos/raw/"
 SILVER = "silver/classification"
+STATE_FILE = f"{SILVER}/check-state.json"
+STATE_SCHEMA = 1
+RULES_VERSION = 1  # raise it with any change to check_classification(): the state's results are dropped
+EXTRACTOR = pathlib.Path(__file__).resolve().parent / "pontos-extract-refs"
 KEYS = ["source", "source_modified_at", "classified_by", "classified_at", "rules_version", "day", "time", "topics",
         "topics_proposed", "project", "type", "tone", "confidence", "to_refs", "issue_refs"]
 LISTS = ("topics", "topics_proposed", "to_refs", "issue_refs")
@@ -80,8 +93,7 @@ ERROR_KINDS = ["yaml-parse", "yaml-unquoted-hash", "keys", "type", "enum", "topi
 
 def load_extractor():
   """pontos-extract-refs, the sibling script: the same rules the classification uses for issue_refs."""
-  path = pathlib.Path(__file__).resolve().parent / "pontos-extract-refs"
-  loader = importlib.machinery.SourceFileLoader("pontos_extract_refs", str(path))
+  loader = importlib.machinery.SourceFileLoader("pontos_extract_refs", str(EXTRACTOR))
   module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
   loader.exec_module(module)
   return module
@@ -368,6 +380,7 @@ def check_classification(path, text, raw_files, topics, note_text=None, extracto
     return {"errors": errors, "flags": flags, "info": info}
 
   source = str(data.get("source") or "")
+  source_path = None
   classified = str(data.get("classified_at") or data.get("day") or "")[:10]
   legacy = "source" in data and not source.startswith(RAW_PREFIX) and bool(classified) and classified < NEW_PATHS_SINCE
   missing = [key for key in KEYS if key not in data]
@@ -390,7 +403,7 @@ def check_classification(path, text, raw_files, topics, note_text=None, extracto
   # source: the raw note itself; an old path (dump-mental-prompts/...) only before NEW_PATHS_SINCE
   expected = [note for note in notes_of(path) if note in raw_files]
   if source.startswith(RAW_PREFIX):
-    relative = source[len(RAW_PREFIX):]
+    relative = source_path = source[len(RAW_PREFIX):]
     if relative not in raw_files:
       errors.append(("source", f"{source} does not exist"))
     elif expected and relative not in expected:
@@ -437,7 +450,45 @@ def check_classification(path, text, raw_files, topics, note_text=None, extracto
     errors = [(kind, detail) for kind, detail in errors if kind in ("yaml-parse", "yaml-unquoted-hash")]
     if old:
       info.append(("legacy-schema", "; ".join(old)))
-  return {"errors": errors, "flags": flags, "info": info, "classified_at": moment(data.get("classified_at"))}
+  return {"errors": errors, "flags": flags, "info": info, "classified_at": moment(data.get("classified_at")),
+          "source_path": source_path}
+
+
+# --- the state of the last run ---------------------------------------------------------------------------------------
+
+
+def stamp(topics_text, extractor_text):
+  """What every result in the state depends on: a change to any of it drops the whole state."""
+  digest = lambda text: hashlib.sha256(text.encode()).hexdigest()
+  return {"schema": STATE_SCHEMA, "rules_version": RULES_VERSION, "topics_sha256": digest(topics_text),
+          "extractor_sha256": digest(extractor_text)}
+
+
+def fingerprint(path, sizes, raw_files, html_notes, source_path):
+  """What one result depends on: the classification's [ModTime, Size], its .html note's, the raw notes it looked up."""
+  looked_up = set(notes_of(path)) | ({source_path} if source_path else set())
+  note = html_notes.get(path)
+  return {"file": sizes.get(path), "note_html": sizes.get(note) if note else None,
+          "sources": {name: name in raw_files for name in sorted(looked_up)}}
+
+
+def still_valid(path, entry, sizes, raw_files, html_notes):
+  now = fingerprint(path, sizes, raw_files, html_notes, entry.get("source_path"))
+  return all(entry.get(key) == value for key, value in now.items())
+
+
+def load_state(text, current):
+  """The state's entries when its stamp matches the current one: (entries, reason when dropped)."""
+  if text is None:
+    return {}, "no state"
+  try:
+    state = json.loads(text)
+  except ValueError as error:
+    return {}, f"unreadable state: {error}"
+  changed = [key for key, value in current.items() if state.get(key) != value]
+  if changed:
+    return {}, "state dropped, changed: " + ", ".join(changed)
+  return state.get("entries") or {}, None
 
 
 # --- the report ------------------------------------------------------------------------------------------------------
@@ -535,25 +586,40 @@ def render(results, extra_errors, missing, pending, orphans, counts, generated_a
 # --- the run ---------------------------------------------------------------------------------------------------------
 
 
-def run(remote, dry_run):
+def run(remote, dry_run, full=False):
   raw_entries = listing(remote, "raw")
   silver_entries = listing(remote, "silver")
   notes, classifications = split_raw(raw_entries)
   raw_files = {entry["Path"] for entry in raw_entries if not entry.get("IsDir")}
+  sizes = {entry["Path"]: [entry.get("ModTime"), entry.get("Size")] for entry in raw_entries if not entry.get("IsDir")}
   html_notes = {sibling(path): path for path in notes if path.lower().endswith((".html", ".htm"))}
-  topics = topics_index(rclone("cat", f"{remote}/{SILVER}/topics.yaml"))
+  topics_text = rclone("cat", f"{remote}/{SILVER}/topics.yaml")
+  topics = topics_index(topics_text)
+  current = stamp(topics_text, EXTRACTOR.read_text(encoding="utf-8"))
+  has_state = any(entry["Path"] == STATE_FILE[len("silver/"):] for entry in silver_entries)
+  if full:
+    entries, reason = {}, "--full"
+  else:
+    entries, reason = load_state(rclone("cat", f"{remote}/{STATE_FILE}") if has_state else None, current)
+  if reason:
+    LOG.write(f"state: {reason}")
+  reused = {path: entries[path] for path in classifications
+            if path in entries and still_valid(path, entries[path], sizes, raw_files, html_notes)}
+  to_check = [path for path in classifications if path not in reused]
+  LOG.write(f"classifications: checked {len(to_check)}, reused {len(reused)}")
   watermark_name = latest_watermark(silver_entries)
   watermark = watermark_time(rclone("cat", f"{remote}/{SILVER}/{watermark_name}")) if watermark_name else None
 
   extractor = load_extractor()
-  results = {}
+  results = {path: entry["result"] for path, entry in reused.items()}
   with tempfile.TemporaryDirectory(prefix="pontos-check-") as directory:
     folder = pathlib.Path(directory)
     wanted = folder / "files-from.txt"
-    wanted.write_text("\n".join(classifications + sorted(html_notes.values())) + "\n")
-    rclone("copy", f"{remote}/raw", str(folder / "raw"), "--files-from", str(wanted), "--no-traverse",
-           "--transfers", "16", "--checkers", "16")
-    for path in classifications:
+    wanted.write_text("\n".join(to_check + sorted(html_notes[path] for path in to_check if path in html_notes)) + "\n")
+    if to_check:
+      rclone("copy", f"{remote}/raw", str(folder / "raw"), "--files-from", str(wanted), "--no-traverse",
+             "--transfers", "16", "--checkers", "16")
+    for path in to_check:
       local = folder / "raw" / path
       if not local.exists():
         results[path] = {"errors": [("yaml-parse", "could not download the file")], "flags": [], "info": []}
@@ -589,6 +655,7 @@ def run(remote, dry_run):
     finally:
       os.unlink(handle.name)
     print(f"report....: {target}")
+    write_state(remote, current, results, sizes, raw_files, html_notes)
   print(f"accuracy..: {scores['accuracy']:.1%}" if scores["accuracy"] is not None else "accuracy..: none")
   print(f"errors....: {errors}\nflagged...: {flagged}\nmissing...: {len(missing)}\npending...: {len(pending)}")
   LOG.write(f"report {target}{' (dry run)' if dry_run else ''}: errors {errors}, flagged {flagged}, "
@@ -596,15 +663,32 @@ def run(remote, dry_run):
   return 1 if errors else 0
 
 
+def write_state(remote, current, results, sizes, raw_files, html_notes):
+  """The state for the next run, after the report is on Drive; a result that could not be downloaded is not kept."""
+  entries = {}
+  for path, result in sorted(results.items()):
+    if result["errors"] == [("yaml-parse", "could not download the file")]:
+      continue
+    entries[path] = {**fingerprint(path, sizes, raw_files, html_notes, result.get("source_path")),
+                     "source_path": result.get("source_path"), "result": result}
+  with tempfile.NamedTemporaryFile("w", suffix=".json", prefix="pontos-state-", delete=False) as handle:
+    json.dump({**current, "entries": entries}, handle, separators=(",", ":"))
+  try:
+    rclone("copyto", handle.name, f"{remote}/{STATE_FILE}")
+  finally:
+    os.unlink(handle.name)
+
+
 def main(argv=None):
   parser = argparse.ArgumentParser(description="Check the voice notes' classification on Drive and write a report to silver.")
   parser.add_argument("--remote", default=REMOTE, help="the Pontos rclone remote (default: %(default)s, env PONTOS_REMOTE)")
-  parser.add_argument("--dry-run", action="store_true", help="print the report instead of uploading it")
+  parser.add_argument("--dry-run", action="store_true", help="print the report instead of uploading it; write no state")
+  parser.add_argument("--full", action="store_true", help="check every classification again, ignoring the state")
   arguments = parser.parse_args(argv)
   LOG.open()
-  LOG.write(f"started: remote {arguments.remote}, dry run {arguments.dry_run}")
+  LOG.write(f"started: remote {arguments.remote}, dry run {arguments.dry_run}, full {arguments.full}")
   try:
-    code = run(arguments.remote, arguments.dry_run)
+    code = run(arguments.remote, arguments.dry_run, arguments.full)
   except RuntimeError as error:
     print(f"pontos-classification-check: {error}", file=sys.stderr)
     code = 2

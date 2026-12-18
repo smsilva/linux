@@ -3,8 +3,10 @@
 Run: python3 -m unittest discover -s scripts/tests
 """
 import json
+import os
 import pathlib
 import re
+import signal
 import subprocess
 import tempfile
 import time
@@ -209,6 +211,96 @@ class StatusLineEffort(unittest.TestCase):
 
   def test_a_model_without_effort_keeps_the_gray_star(self):
     self.assertIn("\x1b[38;5;247m✦\x1b[38;5;247m Opus 5.5", model_segment())
+
+
+TEMP_FILE = re.compile(r"^(weekly|five-hour)\.json\.\d+$")
+
+
+def render_reading():
+  now = int(time.time())
+  return {
+    "workspace": {"current_dir": "/tmp"}, "model": {"display_name": "Opus 5.5"}, "context_window": {"total_input_tokens": 1000},
+    "rate_limits": {
+      "five_hour": {"used_percentage": 27.5, "resets_at": now + 2 * HOUR},
+      "seven_day": {"used_percentage": 59, "resets_at": now + 2 * DAY},
+    },
+  }
+
+
+def fake_mv(home, body):
+  """A bin directory, first on the PATH, whose mv runs body (a failing or a hanging rename of the saved readings)."""
+  bin_dir = pathlib.Path(home) / "fake-bin"
+  bin_dir.mkdir()
+  (bin_dir / "mv").write_text(f"#!/bin/sh\n{body}\n")
+  (bin_dir / "mv").chmod(0o755)
+  return f"{bin_dir}:/usr/bin:/bin"
+
+
+def render(home, path="/usr/bin:/bin"):
+  return subprocess.run(
+    [SCRIPT], input=json.dumps(render_reading()), capture_output=True, text=True,
+    env={"PATH": path, "HOME": home, "XDG_STATE_HOME": home, "XDG_CONFIG_HOME": home},
+  )
+
+
+def temp_files(state):
+  return sorted(entry.name for entry in state.iterdir() if TEMP_FILE.match(entry.name))
+
+
+class StatusLineTempFiles(unittest.TestCase):
+  # Each save writes <name>.json.<pid> and renames it: no render may leave one behind, and old leftovers are swept
+  def setUp(self):
+    self.home = tempfile.TemporaryDirectory()
+    self.addCleanup(self.home.cleanup)
+    self.state = pathlib.Path(self.home.name) / "claude-status-line"
+    self.state.mkdir()
+
+  def leftover(self, name, minutes_old):
+    path = self.state / name
+    path.write_text("{}")
+    mtime = time.time() - minutes_old * 60
+    os.utime(path, (mtime, mtime))
+    return path
+
+  def test_a_temp_file_older_than_10_minutes_is_swept(self):
+    self.leftover("weekly.json.12345", 11)
+    self.leftover("five-hour.json.12346", 30)
+    self.assertEqual(render(self.home.name).returncode, 0)
+    self.assertEqual(temp_files(self.state), [])
+
+  def test_a_fresh_temp_file_of_another_render_is_kept(self):
+    self.leftover("weekly.json.12345", 2)
+    self.assertEqual(render(self.home.name).returncode, 0)
+    self.assertEqual(temp_files(self.state), ["weekly.json.12345"])
+
+  def test_a_normal_render_saves_both_readings_and_leaves_no_temp_file(self):
+    self.assertEqual(render(self.home.name).returncode, 0)
+    self.assertEqual(json.loads((self.state / "weekly.json").read_text())["used_percentage"], 59)
+    self.assertEqual(json.loads((self.state / "five-hour.json").read_text())["used_percentage"], 27.5)
+    self.assertEqual(temp_files(self.state), [])
+
+  def test_a_failed_rename_leaves_no_temp_file_and_the_render_still_prints(self):
+    result = render(self.home.name, fake_mv(self.home.name, "exit 1"))
+    self.assertEqual(result.returncode, 0)
+    self.assertIn("Opus 5.5", result.stdout)
+    self.assertEqual(temp_files(self.state), [])
+
+  def test_a_render_stopped_with_sigterm_leaves_no_temp_file(self):
+    # The rename hangs, so the render is stopped between writing the temp file and renaming it, as a slow render is
+    process = subprocess.Popen(
+      [SCRIPT], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, start_new_session=True,
+      env={"PATH": fake_mv(self.home.name, "exec sleep 30"), "HOME": self.home.name, "XDG_STATE_HOME": self.home.name, "XDG_CONFIG_HOME": self.home.name},
+    )
+    process.stdin.write(json.dumps(render_reading()))
+    process.stdin.close()
+    for _ in range(100):
+      if temp_files(self.state):
+        break
+      time.sleep(0.05)
+    self.assertEqual(len(temp_files(self.state)), 1)
+    os.killpg(process.pid, signal.SIGTERM)
+    self.assertEqual(process.wait(timeout=10), 143)
+    self.assertEqual(temp_files(self.state), [])
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Layout: [ ⚠ pontos ] ▶ [ location ] ▶ [ branch  git-status ] ▶ [ ✦ model ] ▶ [ context tokens % of reference ] ▶ [ session left % ↻ verdict % ] ▶ [ week left % ↻ verdict % ]
+# Layout: [ ⚠ pontos ] ▶ [ location ] ▶ [ branch  git-status ] ▶ [ effort-icon model ] ▶ [ context tokens % of reference ] ▶ [ session left % ↻ verdict % ] ▶ [ week left % ↻ verdict % ]
 
 this_script_path="$(realpath "${0}")"
 PATH="${this_script_path%/*}:${PATH}"
@@ -105,6 +105,19 @@ context_str=$(printf "\033[38;5;247m%s \033[38;5;${context_color}m%s%%" "${conte
 
 # --- Model ---
 model=$(echo "${json_input}" | jq --raw-output '.model.display_name // "N/A"')
+
+# The icon before the model shows the session's effort: more points and a warmer color as it rises; the gray ✦ when
+# the model has no effort parameter (effort.level absent)
+model_effort=$(echo "${json_input}" | jq --raw-output '.effort.level // empty')
+
+case "${model_effort}" in
+  low)    model_icon="✦" model_icon_color=75  ;; # 4 points, blue
+  medium) model_icon="★" model_icon_color=114 ;; # 5 points, green: the default
+  high)   model_icon="✶" model_icon_color=214 ;; # 6 points, orange
+  xhigh)  model_icon="✷" model_icon_color=203 ;; # 8 points, salmon
+  max)    model_icon="✹" model_icon_color=177 ;; # 12 points, magenta
+  *)      model_icon="✦" model_icon_color=247 ;;
+esac
 
 # --- Account usage limits (5-hour session window, 7-day window) ---
 # Absent for API-key accounts; the segment is omitted then.
@@ -363,7 +376,7 @@ if [ -n "${git_branch}" ]; then
   add_segment --text "${git_indicators} " --background "${section_branch_background_color}"
 fi
 
-add_segment --text " ✦ ${model} " --background "${section_model_background_color}" --foreground 247
+add_segment --text " $(printf '\033[38;5;%sm%s\033[38;5;247m' "${model_icon_color}" "${model_icon}") ${model} " --background "${section_model_background_color}" --foreground 247
 add_segment --text " ${context_str} " --background "${section_tokens_background_color}"
 [ -n "${limits_five_hour}" ] && \
 add_segment --text " ${limits_five_hour} "   --background "${section_limits_five_hour_background_color}"

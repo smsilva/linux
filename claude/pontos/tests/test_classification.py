@@ -276,6 +276,44 @@ class Accuracy(unittest.TestCase):
                                                   "classification/grades/run-a.jsonl", "classification/grades/run-b.jsonl"])
 
 
+class RunLog(unittest.TestCase):
+  """Every run writes its own log to ~/.local/state/pontos/classification-check/ (env PONTOS_STATE)."""
+
+  def run_with_failing_rclone(self, state):
+    fake = pathlib.Path(state) / "bin"
+    fake.mkdir()
+    (fake / "rclone").write_text("#!/bin/sh\necho 'line one of the error' >&2\necho 'RATE_LIMIT_EXCEEDED, rateLimitExceeded' >&2\nexit 7\n")
+    (fake / "rclone").chmod(0o755)
+    environment = {"PATH": f"{fake}:/usr/bin:/bin", "PONTOS_STATE": str(pathlib.Path(state) / "state")}
+    return subprocess.run([sys.executable, str(BIN / "pontos-classification-check")], capture_output=True, text=True,
+                          env=environment)
+
+  def test_a_failed_rclone_call_is_logged_whole_with_its_exit_code(self):
+    with tempfile.TemporaryDirectory() as state:
+      done = self.run_with_failing_rclone(state)
+      self.assertEqual(done.returncode, 2)
+      logs = sorted((pathlib.Path(state) / "state/classification-check").glob("*.log"))
+      self.assertEqual(len(logs), 1)
+      text = logs[0].read_text()
+      self.assertIn("rclone lsjson --recursive gdrive:#pontos/raw", text)
+      self.assertIn("exit 7", text)
+      self.assertIn("line one of the error", text)
+      self.assertIn("RATE_LIMIT_EXCEEDED", text)
+      self.assertIn("finished: exit 2", text)
+      self.assertIn(str(logs[0]), done.stderr)
+
+  def test_old_logs_are_pruned(self):
+    with tempfile.TemporaryDirectory() as state:
+      folder = pathlib.Path(state) / "state/classification-check"
+      folder.mkdir(parents=True)
+      for day in range(1, 41):
+        (folder / f"202601{day:02d}-053000.log" if day <= 31 else folder / f"202602{day - 31:02d}-053000.log").write_text("old")
+      self.run_with_failing_rclone(state)
+      logs = sorted(folder.glob("*.log"))
+      self.assertEqual(len(logs), 30)
+      self.assertNotIn("20260101-053000.log", [log.name for log in logs])
+
+
 RAW_PREFIX = "#pontos/raw/"
 
 

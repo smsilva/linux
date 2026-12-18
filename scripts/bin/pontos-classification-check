@@ -19,6 +19,10 @@ the grade files for the same classified_at are left out, unless their latest gra
 accuracy and the review's sample rate (the rules' "Accuracy" section, last 4 watermarks), so the run only reads them.
 Grade files: classification-grades.jsonl plus one file per run, grades/<run_id>.jsonl. Exit 1 when there are errors.
 
+Every run also writes its own log, for diagnosis, to ~/.local/state/pontos/classification-check/<YYYYMMDD-HHMMSS>.log
+(env PONTOS_STATE): each rclone call with its exit code and time, the whole stderr of a failed one, and the outcome; the
+newest LOGS_KEPT logs are kept.
+
 A systemd user timer runs it daily (scripts/utilities/pontos/). Rule: ~/.claude/rules/pontos.md.
 """
 import argparse
@@ -33,10 +37,15 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
+import traceback
 
 import yaml
 
 REMOTE = os.environ.get("PONTOS_REMOTE", "gdrive:#pontos")
+STATE = pathlib.Path(os.environ.get("PONTOS_STATE", pathlib.Path.home() / ".local/state/pontos"))
+LOGS = STATE / "classification-check"
+LOGS_KEPT = 30
 RAW_PREFIX = "#pontos/raw/"
 SILVER = "silver/classification"
 KEYS = ["source", "source_modified_at", "classified_by", "classified_at", "rules_version", "day", "time", "topics",
@@ -78,9 +87,43 @@ def load_extractor():
   return module
 
 
+class RunLog:
+  """The run's own log file; a run that cannot open it still runs, without a log."""
+
+  def __init__(self):
+    self.path = None
+    self.handle = None
+
+  def open(self):
+    try:
+      LOGS.mkdir(parents=True, exist_ok=True)
+      self.path = LOGS / f"{datetime.datetime.now():%Y%m%d-%H%M%S}.log"
+      self.handle = open(self.path, "a", encoding="utf-8")
+      for old in sorted(LOGS.glob("*.log"))[:-LOGS_KEPT]:
+        old.unlink()
+    except OSError as error:
+      print(f"pontos-classification-check: no run log: {error}", file=sys.stderr)
+      self.path = self.handle = None
+
+  def write(self, text):
+    if self.handle:
+      self.handle.write(f"{datetime.datetime.now().astimezone():%Y-%m-%dT%H:%M:%S%z} {text}\n")
+      self.handle.flush()
+
+  def close(self):
+    if self.handle:
+      self.handle.close()
+
+
+LOG = RunLog()
+
+
 def rclone(*arguments):
+  started = time.monotonic()
   done = subprocess.run(["rclone", *arguments], capture_output=True, text=True)
+  LOG.write(f"rclone {' '.join(arguments)}: exit {done.returncode} in {time.monotonic() - started:.1f}s")
   if done.returncode != 0:
+    LOG.write("rclone stderr:\n" + done.stderr.rstrip())
     raise RuntimeError(f"rclone {arguments[0]} failed: {done.stderr.strip()[-500:]}")
   return done.stdout
 
@@ -548,6 +591,8 @@ def run(remote, dry_run):
     print(f"report....: {target}")
   print(f"accuracy..: {scores['accuracy']:.1%}" if scores["accuracy"] is not None else "accuracy..: none")
   print(f"errors....: {errors}\nflagged...: {flagged}\nmissing...: {len(missing)}\npending...: {len(pending)}")
+  LOG.write(f"report {target}{' (dry run)' if dry_run else ''}: errors {errors}, flagged {flagged}, "
+            f"missing {len(missing)}, pending {len(pending)}")
   return 1 if errors else 0
 
 
@@ -556,11 +601,23 @@ def main(argv=None):
   parser.add_argument("--remote", default=REMOTE, help="the Pontos rclone remote (default: %(default)s, env PONTOS_REMOTE)")
   parser.add_argument("--dry-run", action="store_true", help="print the report instead of uploading it")
   arguments = parser.parse_args(argv)
+  LOG.open()
+  LOG.write(f"started: remote {arguments.remote}, dry run {arguments.dry_run}")
   try:
-    return run(arguments.remote, arguments.dry_run)
+    code = run(arguments.remote, arguments.dry_run)
   except RuntimeError as error:
     print(f"pontos-classification-check: {error}", file=sys.stderr)
-    return 2
+    code = 2
+  except Exception:
+    LOG.write("unexpected error:\n" + traceback.format_exc().rstrip())
+    LOG.write("finished: exit 1 (unexpected error)")
+    LOG.close()
+    raise
+  LOG.write(f"finished: exit {code}")
+  LOG.close()
+  if code and LOG.path:
+    print(f"pontos-classification-check: log: {LOG.path}", file=sys.stderr)
+  return code
 
 
 if __name__ == "__main__":

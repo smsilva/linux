@@ -296,9 +296,11 @@ class Decision(unittest.TestCase):
       "scene": (["make", "scene-presentations"], ["make", "-C", "nereus", "scene-tenancy"], ["test/scene-presentations"],
                 ["sh", "-c", "make lint scene-foo"], ["./test/scene-environments", "--keep"], ["k3d", "cluster", "create", "nereus-scn-1"],
                 # make scene and test/scene, Nereus's integration scene, bring up a cluster too (smsilva/linux, 2026-12-11)
-                ["make", "scene"], ["make", "-C", "nereus", "scene"], ["test/scene", "--keep-cluster"], ["./test/scene"]),
+                ["make", "scene"], ["make", "-C", "nereus", "scene"], ["test/scene", "--keep-cluster"], ["./test/scene"],
+                # Nereus's end-to-end, real-tools and contract tests bring up a k3d cluster too (getnereus/nereus#3465)
+                ["make", "test-e2e"], ["make", "test-e2e-idp"], ["make", "-C", "nereus", "test-e2e-platform"], ["make", "test-contract"]),
       "suite": (["make", "checks"], ["make", "test"], ["make", "lint", "test"], ["make", "deck-test"], ["make", "docs-build"],
-                ["make", "test-e2e"], ["make", "checks", "CHECKS=lint"], ["uv", "run", "pytest"], ["python3", "-m", "unittest", "discover"],
+                ["make", "test-integration-kube"], ["make", "test-contracts-list"], ["make", "checks", "CHECKS=lint"], ["uv", "run", "pytest"], ["python3", "-m", "unittest", "discover"],
                 ["docker", "build", "."]),
       "small": (["sleep", "5"], ["make", "build"], ["sh", "-c", "touch started"], ["python3", "-m", "unittest", "scripts/tests/test_x.py"],
                 ["cat", "scenes"], ["make", "scenes-list"], ["scripts/checks/scenes"], ["cat", "test/scene-timing.md"]),

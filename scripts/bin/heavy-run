@@ -124,6 +124,14 @@ MEMORY_FLOOR = 20
 # is the lowest of what the memory over MEMORY_FLOOR fits on top of the clusters running, each counted at the larger of
 # CLUSTER_GIB and their average, and the cluster ceiling; CLUSTER_HOLDS keep it at the clusters running; never under 1.
 CLUSTER_PREFIX = "nereus-scn-"
+# An orphan is a scene cluster whose test has ended, killed with SIGKILL, which no trap sees (getnereus/nereus#2640): its
+# reservation, which Nereus's test/lib/cluster writes as `<pid> <start time>`, names a process that no longer runs, and
+# Nereus's next end-to-end test deletes it. It is never counted, so it never pauses a scene. A pause on clusters this
+# long or longer names the clusters it counts and the orphans, so the session reading the log can ask the owner.
+# HEAVY_RUN_CLUSTER_NOTICE changes it, for tests.
+CLUSTER_NOTICE = float(os.environ.get("HEAVY_RUN_CLUSTER_NOTICE") or 300)
+# What the last docker ps showed: the scene clusters counted and the orphans left out, for that notice
+SEEN = {"counted": None, "orphans": []}
 CLUSTER_GIB = RESERVE_GIB["scene"]
 CLUSTER_HOLDS = (  # a reading at or past its threshold: no new cluster
   ("memory-pressure-60", "memory pressure 60s", "%", 5),
@@ -674,7 +682,7 @@ def table():
     ("", "", "memory pressure 60s 5% or more, cpu pressure 40% or more, load per core 1.0 or more, or one of them unknown", "the clusters running, at least 1"),
     ("", "", "the running clusters' memory unknown", "the clusters running, at least 1"),
     ("", "", "memory or ceiling unknown", f"{UNKNOWN_ALLOWS}"),
-    ("clusters", f"the running k3d clusters named `{CLUSTER_PREFIX}*`, the scenes' throwaway ones (`docker ps`), or the scenes holding a slot when they are more (a cluster shows only once its scene brings it up)", "the cluster limit or more", "pause for a scene, no limit for the rest"),
+    ("clusters", f"the running k3d clusters named `{CLUSTER_PREFIX}*`, the scenes' throwaway ones (`docker ps`), less the orphans whose test has ended (getnereus/nereus#2640), or the scenes holding a slot when they are more (a cluster shows only once its scene brings it up)", "the cluster limit or more", "pause for a scene, no limit for the rest"),
     ("", "", "under the cluster limit", "no limit"),
     ("", "", "unknown", f"{allows(UNKNOWN_ALLOWS)} for a scene, no limit for the rest"),
     ("memory reserved", f"`MemAvailable` less the memory reserved by the slots granted in the last {RESERVE_MINUTES} minutes and by the run that asks: a scene {RESERVE_GIB[SCENE]:g} GiB, a suite {RESERVE_GIB[SUITE]:g} GiB, anything else {RESERVE_GIB[SMALL]:g} GiB", f"under {MEMORY_FLOOR}% of `MemTotal`", "no new slot"),
@@ -852,9 +860,38 @@ def measure_k3d():
     return unknown
   containers = [line.split() for line in result.stdout.splitlines()]
   ours = [fields for fields in containers if len(fields) == 3 and fields[1].startswith(CLUSTER_PREFIX)]
-  clusters = len({cluster for _, cluster, role in ours if role == "server"})
+  servers = {cluster for _, cluster, role in ours if role == "server"}
+  orphans = sorted(cluster for cluster in servers if orphan(cluster))
+  ours = [fields for fields in ours if fields[1] not in orphans]
+  SEEN.update(counted=sorted(servers - set(orphans)), orphans=orphans)
   sizes = [container_memory(container) for container, _, _ in ours]
-  return {"clusters": clusters, "cluster-memory": None if None in sizes else float(sum(sizes))}
+  return {"clusters": len(servers) - len(orphans), "cluster-memory": None if None in sizes else float(sum(sizes))}
+
+
+def reservations():
+  """The folder of Nereus's end-to-end tests' reservations, as test/lib/cluster finds it; HEAVY_RUN_RESERVATIONS
+  changes it, for tests."""
+  if os.environ.get("HEAVY_RUN_RESERVATIONS"):
+    return pathlib.Path(os.environ["HEAVY_RUN_RESERVATIONS"])
+  base = os.environ.get("XDG_RUNTIME_DIR") or os.environ.get("XDG_STATE_HOME") or str(pathlib.Path.home() / ".local" / "state")
+  return pathlib.Path(base) / "nereus-scene-reservations"
+
+
+def process_start(pid):
+  """The start time of the process pid, the 22nd field of its stat file, or None when it has ended."""
+  text = read_text(PROC / str(pid) / "stat")
+  fields = text.rpartition(")")[2].split()  # the command name, field 2, may hold spaces and parentheses
+  return fields[19] if len(fields) > 19 else None
+
+
+def orphan(cluster):
+  """Whether the cluster's reservation names a process that has ended: its pid is gone, or runs with another start
+  time (the kernel gave the pid to another process). A cluster with no reservation, or one it cannot read, is not."""
+  fields = read_text(reservations() / cluster).split()
+  if not fields or not fields[0].isdigit():
+    return False
+  start = process_start(fields[0])
+  return start is None or (len(fields) > 1 and fields[1] != start)
 
 
 def parse_ceiling(text):
@@ -1298,6 +1335,7 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
   passed with none. Each grant, each change of the reason to wait and a timeout are recorded under the gate."""
   started = time.monotonic()
   said = None
+  noticed = False
   while True:
     measured = readings(given)
     with gate():
@@ -1324,11 +1362,23 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
     if reason != said:  # once, and again only when the slots, the readings that decide, the holders or the cause change
       say(why(decision, held, settling))
       said = reason
+    if not noticed and decision.slots == PAUSE and "clusters" in reason[1] and waited >= CLUSTER_NOTICE:
+      say(cluster_notice(waited))
+      noticed = True
     if gave_up:
       say(f"gave up after {duration(waited)} with no slot; the command did not run")
       return None
     pause = max(0.05, min(poll, settling.wait)) if settles else poll  # a settling grant is asked again when it ends
     time.sleep(pause if max_wait is None else max(0.0, min(pause, max_wait - waited)))
+
+
+def cluster_notice(waited):
+  """The line of a long pause on clusters: those counted and the orphans left out (getnereus/nereus#2640)."""
+  counted = ", ".join(SEEN["counted"]) if SEEN["counted"] is not None else "clusters docker ps did not name"
+  line = f"paused on clusters for {duration(waited)}: counting {counted}"
+  if SEEN["orphans"]:
+    line += f"; not counted, their test has ended: {', '.join(SEEN['orphans'])} (the next end-to-end test deletes them)"
+  return line + "; never delete a cluster you did not create: ask the owner"
 
 
 def die_with(parent):

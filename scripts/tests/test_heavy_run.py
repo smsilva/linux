@@ -693,6 +693,8 @@ class Runs(unittest.TestCase):
     # Outside any slot and with no session name, whatever runs these tests
     self.environment = {name: value for name, value in os.environ.items() if name not in ("HEAVY_RUN_SLOT", "AGENT_NAME")}
     self.environment.update(XDG_STATE_HOME=state.name, HOME=state.name)
+    # Nereus's end-to-end tests' reservations, never the real ones of whoever runs these tests (getnereus/nereus#2640)
+    self.environment["HEAVY_RUN_RESERVATIONS"] = str(self.work / "reservations")
 
   def readings(self, **changes):
     arguments = []
@@ -1211,6 +1213,50 @@ class Runs(unittest.TestCase):
       with self.subTest(script=script):
         status = self.status_without_clusters(self.fake_tool("docker", script))
         self.assertEqual(self.row(status, "clusters")[:2], ["clusters", "unknown"])
+
+  def fake_processes(self, processes):
+    """A /proc with a stat file per pid, its start time the 22nd field (the command name holds a space and a parenthesis)."""
+    root = self.work / "proc"
+    for pid, start in processes.items():
+      (root / str(pid)).mkdir(parents=True)
+      (root / str(pid) / "stat").write_text(f"{pid} (sh (x) y) S 1 {' '.join(['0'] * 17)} {start} 0 0\n")
+    return {"HEAVY_RUN_PROC": str(root)}
+
+  def reserve(self, cluster, text):
+    folder = self.work / "reservations"
+    folder.mkdir(exist_ok=True)
+    (folder / cluster).write_text(text)
+
+  def orphans_environment(self):
+    """Four scene clusters: 1 with no reservation, 2 of a live test, 3 of a pid gone, 4 of a pid the kernel gave to another process."""
+    containers = "a1 nereus-scn-1 server\nb1 nereus-scn-2 server\nc1 nereus-scn-3 server\nd1 nereus-scn-4 server\nd2 nereus-scn-4 agent"
+    self.reserve("nereus-scn-2", "200 777\n")
+    self.reserve("nereus-scn-3", "300 888\n")
+    self.reserve("nereus-scn-4", "400 999\n")
+    return {**self.fake_tool("docker", f"printf '{containers}\\n'"), **self.fake_processes({200: 777, 400: 5}),
+            **self.fake_cgroups({"a1": (2.0, 0.0), "b1": (2.0, 0.0), "c1": (9.0, 0.0), "d1": (9.0, 0.0), "d2": (9.0, 0.0)})}
+
+  def test_a_cluster_whose_test_has_ended_is_an_orphan_and_never_counted(self):
+    # getnereus/nereus#2640: a test killed with SIGKILL leaves its cluster; Nereus's next test deletes it, so heavy-run
+    # never pauses a scene on it. Its reservation names the test's pid and start time.
+    status = self.status_without_clusters(self.orphans_environment())
+    self.assertEqual(self.row(status, "clusters")[:2], ["clusters", "2"])
+    # (2.0 + 2.0) GiB over the 2 counted: the orphans' 27 GiB are left out of a cluster's average
+    self.assertIn("4.0 GiB a cluster", self.row(status, "cluster limit")[2])
+
+  def test_a_long_pause_on_clusters_names_them_and_the_orphans(self):
+    environment = {**self.orphans_environment(), **self.fake_tool("make", "echo make $*"), "HEAVY_RUN_CLUSTER_NOTICE": "0"}
+    self.reserve("nereus-scn-5", "200 777\n")
+    containers = "a1 nereus-scn-1 server\nb1 nereus-scn-2 server\nc1 nereus-scn-3 server\ne1 nereus-scn-5 server"
+    environment.update(self.fake_tool("docker", f"printf '{containers}\\n'"))
+    environment.update(self.fake_cgroups({"e1": (2.0, 0.0)}))
+    result = self.heavy_run("--max-wait", "0.5", "--poll", "0.1", "--", "make", "test-e2e-x", environment=environment,
+                            clusters=OMIT, cluster_memory=OMIT, cluster_ceiling=3)
+    self.assertEqual(result.returncode, GAVE_UP, result.stderr)
+    self.assertIn(
+      "heavy-run: paused on clusters for 0s: counting nereus-scn-1, nereus-scn-2, nereus-scn-5; not counted, their test has ended: "
+      "nereus-scn-3 (the next end-to-end test deletes them); never delete a cluster you did not create: ask the owner",
+      result.stderr.splitlines())
 
   def status_without_clusters(self, environment):
     readings = self.readings(clusters=OMIT, cluster_memory=OMIT)

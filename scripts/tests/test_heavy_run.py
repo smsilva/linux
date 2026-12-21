@@ -293,17 +293,18 @@ class Decision(unittest.TestCase):
 
   def test_the_class_of_a_command(self):
     classes = {
-      "scene": (["make", "scene-presentations"], ["make", "-C", "nereus", "scene-tenancy"], ["test/scene-presentations"],
-                ["sh", "-c", "make lint scene-foo"], ["./test/scene-environments", "--keep"], ["k3d", "cluster", "create", "nereus-scn-1"],
-                # make scene and test/scene, Nereus's integration scene, bring up a cluster too (smsilva/linux, 2026-12-11)
-                ["make", "scene"], ["make", "-C", "nereus", "scene"], ["test/scene", "--keep-cluster"], ["./test/scene"],
-                # Nereus's end-to-end, real-tools and contract tests bring up a k3d cluster too (getnereus/nereus#3465)
-                ["make", "test-e2e"], ["make", "test-e2e-idp"], ["make", "-C", "nereus", "test-e2e-platform"], ["make", "test-contract"]),
+      # Nereus's end-to-end, real-tools and contract tests bring up a k3d cluster, through make or run directly (getnereus/nereus#3465)
+      "scene": (["make", "test-e2e"], ["make", "test-e2e-idp"], ["make", "-C", "nereus", "test-e2e-platform"], ["make", "test-contract"],
+                ["sh", "-c", "make lint test-e2e-foo"], ["test/core", "--level", "e2e"], ["./test/core"], ["test/e2e/platform", "--keep-cluster"],
+                ["/home/u/git/nereus/test/e2e/presentations"], ["k3d", "cluster", "create", "nereus-scn-1"]),
       "suite": (["make", "checks"], ["make", "test"], ["make", "lint", "test"], ["make", "deck-test"], ["make", "docs-build"],
                 ["make", "test-integration-kube"], ["make", "test-contracts-list"], ["make", "checks", "CHECKS=lint"], ["uv", "run", "pytest"], ["python3", "-m", "unittest", "discover"],
                 ["docker", "build", "."]),
       "small": (["sleep", "5"], ["make", "build"], ["sh", "-c", "touch started"], ["python3", "-m", "unittest", "scripts/tests/test_x.py"],
-                ["cat", "scenes"], ["make", "scenes-list"], ["scripts/checks/scenes"], ["cat", "test/scene-timing.md"]),
+                ["cat", "scenes"], ["make", "scenes-list"], ["scripts/checks/scenes"], ["cat", "test/scene-timing.md"],
+                # Nereus's old scene targets only print a hint now (getnereus/nereus#3465)
+                ["make", "scene"], ["make", "-C", "nereus", "scene-core"], ["make", "scene-presentations"],
+                ["test/core-phases-test"], ["cat", "test/e2e/presentations-deck.yaml"], ["ls", "test/e2e/"]),
     }
     for expected, commands in classes.items():
       for command in commands:
@@ -437,7 +438,7 @@ class Reservations(unittest.TestCase):
       2: {"pid": 2, "class": "suite", "reserve": 2.0, "since": now - 601},  # past the 10 minutes: its use shows in MemAvailable
       3: None,  # a lock taken outside heavy-run: counted as a suite
       4: {"pid": 4, "since": now - 30},  # an older heavy-run's record, with no class: counted as a suite
-      5: {"pid": 5, "command": "make scene-tenancy", "since": now - 30},  # with no class but its command: a scene
+      5: {"pid": 5, "command": "make test-e2e-tenancy", "since": now - 30},  # with no class but its command: a scene
     }
     self.assertEqual(self.heavy_run.reserved(held, now), 12.0)
     self.assertEqual(self.heavy_run.reserved({}, now), 0.0)
@@ -1213,7 +1214,7 @@ class Runs(unittest.TestCase):
 
   def status_without_clusters(self, environment):
     readings = self.readings(clusters=OMIT, cluster_memory=OMIT)
-    result = subprocess.run([SCRIPT, *readings, "--status", "--", "make", "scene-x"], capture_output=True, text=True, env={**self.environment, **environment})
+    result = subprocess.run([SCRIPT, *readings, "--status", "--", "make", "test-e2e-x"], capture_output=True, text=True, env={**self.environment, **environment})
     self.assertEqual(result.returncode, 0, result.stderr)
     return result.stdout
 
@@ -1230,7 +1231,7 @@ class Runs(unittest.TestCase):
 
   def test_three_scene_clusters_refuse_a_scene_and_grant_make_checks(self):
     environment = self.fake_tool("make", "echo make $*")
-    result = self.heavy_run("--max-wait", "0", "--", "make", "scene-presentations", environment=environment, clusters=3)
+    result = self.heavy_run("--max-wait", "0", "--", "make", "test-e2e-presentations", environment=environment, clusters=3)
     self.assertEqual((result.returncode, result.stdout), (GAVE_UP, ""))
     self.assertEqual(result.stderr.splitlines()[0], (
       "heavy-run: paused: cluster ceiling 3 (learned from the scenes' runs, 1 to 5), cluster limit 3 (lowest of memory 6 "
@@ -1238,19 +1239,19 @@ class Runs(unittest.TestCase):
     ))
     result = self.heavy_run("--max-wait", "0", "--", "make", "checks", environment=environment, clusters=3)
     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "make checks\n", ""))
-    result = self.heavy_run("--max-wait", "0", "--", "make", "scene-presentations", environment=environment, clusters=2)
-    self.assertEqual((result.returncode, result.stdout), (0, "make scene-presentations\n"), "two clusters let a scene run")
+    result = self.heavy_run("--max-wait", "0", "--", "make", "test-e2e-presentations", environment=environment, clusters=2)
+    self.assertEqual((result.returncode, result.stdout), (0, "make test-e2e-presentations\n"), "two clusters let a scene run")
 
   def test_a_scene_granted_minutes_ago_holds_its_memory_for_the_next_scene_and_not_for_a_suite(self):
     environment = self.fake_tool("make", "echo make $*")
-    self.holder("sleep 30", name=["test/scene-first"])
+    self.holder("sleep 30", name=["test/e2e/first"])
     record = json.loads((self.state / "heavy-run" / "slot-1.lock").read_text())
     self.assertEqual((record["class"], record["reserve"]), ("scene", 4.0))
     # 40% of 32 GiB is 12.8: with the scene's 4.0 reserved, another scene leaves 4.8 GiB, under the floor of 6.4
-    result = self.heavy_run("--max-wait", "0", "--", "make", "scene-second", environment=environment, memory_available=40.0)
+    result = self.heavy_run("--max-wait", "0", "--", "make", "test-e2e-second", environment=environment, memory_available=40.0)
     self.assertEqual((result.returncode, result.stdout), (GAVE_UP, ""))
     self.assertRegex(result.stderr.splitlines()[0], (
-      r"^heavy-run: waiting: 1 of 2 slots held by pid \d+ \(sh -c 'touch started; sleep 30' test/scene-first, \d+s\); "
+      r"^heavy-run: waiting: 1 of 2 slots held by pid \d+ \(sh -c 'touch started; sleep 30' test/e2e/first, \d+s\); "
       r"no new slot because memory reserved 4\.0 GiB \(12\.8 GiB available - 4\.0 reserved - 4\.0 for a scene = 4\.8 GiB, "
       r"under the floor of 6\.4: no new slot\)$"
     ))
@@ -1258,12 +1259,12 @@ class Runs(unittest.TestCase):
     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "make checks\n", ""), "a suite leaves 6.8 GiB")
     # Ten minutes after its grant the scene's use shows in MemAvailable: its reservation no longer counts
     (self.state / "heavy-run" / "slot-1.lock").write_text(json.dumps({**record, "since": time.time() - 601}))
-    result = self.heavy_run("--max-wait", "0", "--", "make", "scene-second", environment=environment, memory_available=40.0)
-    self.assertEqual((result.returncode, result.stdout), (0, "make scene-second\n"))
+    result = self.heavy_run("--max-wait", "0", "--", "make", "test-e2e-second", environment=environment, memory_available=40.0)
+    self.assertEqual((result.returncode, result.stdout), (0, "make test-e2e-second\n"))
 
   def test_status_shows_each_slot_s_reservation_and_the_rule_for_the_command_given(self):
-    self.holder("sleep 30", name=["test/scene-first"])
-    status = self.heavy_run("--status", "--", "make", "scene-second", memory_available=40.0).stdout
+    self.holder("sleep 30", name=["test/e2e/first"])
+    status = self.heavy_run("--status", "--", "make", "test-e2e-second", memory_available=40.0).stdout
     self.assertRegex(status.splitlines()[1], r", scene: 4\.0 GiB reserved for 9m5\ds more$")
     self.assertEqual(self.row(status, "memory reserved"), [
       "memory reserved", "4.0 GiB", "12.8 GiB available - 4.0 reserved - 4.0 for a scene = 4.8 GiB, under the floor of 6.4: no new slot", "<- decides",
@@ -1323,7 +1324,7 @@ class Runs(unittest.TestCase):
     self.assertEqual(json.loads(self.ceiling_file().read_text())["ceiling"], 2)
 
   def scene(self, script, environment=None, **changes):
-    return self.heavy_run("--", "sh", "-c", script, "test/scene-x", environment=environment, cluster_ceiling=OMIT, **changes)
+    return self.heavy_run("--", "sh", "-c", script, "test/e2e/x", environment=environment, cluster_ceiling=OMIT, **changes)
 
   def test_a_scene_with_an_oom_kill_lowers_the_ceiling_records_why_and_the_next_scene_sees_it(self):
     environment = {**self.fake_proc(), "AGENT_NAME": "tester"}
@@ -1339,7 +1340,7 @@ class Runs(unittest.TestCase):
                      {"from": 3, "to": 2, "cause": cause, "exit": 1, "class": "scene", "holder": "tester"})
     history = subprocess.run([SCRIPT, "--history"], capture_output=True, text=True, env=self.environment).stdout
     self.assertRegex(history.splitlines()[-1], r"ceiling\s+tester\s+scene\s+2\s+ceiling 3 -> 2\s+1 OOM kill \(the kernel's or systemd-oomd's\) while 3 clusters ran$")
-    status = self.heavy_run("--status", "--", "make", "scene-y", clusters=2, cluster_ceiling=OMIT).stdout
+    status = self.heavy_run("--status", "--", "make", "test-e2e-y", clusters=2, cluster_ceiling=OMIT).stdout
     self.assertEqual(self.row(status, "cluster ceiling")[:2], ["cluster ceiling", "2"])
     self.assertEqual(self.row(status, "clusters"), ["clusters", "2", "2 or more, a scene: pause", "<- decides"])
 
@@ -1357,13 +1358,13 @@ class Runs(unittest.TestCase):
     self.assertEqual(self.events()[-1]["outcome"], {"kind": "unknown", "cause": "the OOM kills could not be counted: nothing learned", "clusters": 3})
 
   def test_a_scene_granted_counts_as_a_cluster_before_its_cluster_shows(self):
-    self.holder("sleep 30", name=["test/scene-first"])
+    self.holder("sleep 30", name=["test/e2e/first"])
     # docker ps shows no cluster yet, the ceiling is 1: the scene in its slot is the one cluster allowed
-    result = self.heavy_run("--max-wait", "0", "--", "sh", "-c", "touch ran", "test/scene-second", clusters=0, cluster_ceiling=1)
+    result = self.heavy_run("--max-wait", "0", "--", "sh", "-c", "touch ran", "test/e2e/second", clusters=0, cluster_ceiling=1)
     self.assertEqual(result.returncode, GAVE_UP)
     self.assertFalse((self.work / "ran").exists())
     self.assertRegex(result.stderr.splitlines()[0], r"clusters 0, 1 scenes held \(1 or more, a scene: pause\)$")
-    status = self.heavy_run("--status", "--", "make", "scene-third", clusters=0, cluster_ceiling=1).stdout
+    status = self.heavy_run("--status", "--", "make", "test-e2e-third", clusters=0, cluster_ceiling=1).stdout
     self.assertEqual(self.row(status, "clusters")[:3], ["clusters", "0, 1 scenes held", "1 or more, a scene: pause"])
 
   def test_an_ordinary_failure_changes_nothing_and_its_release_says_why(self):
@@ -1385,10 +1386,10 @@ class Runs(unittest.TestCase):
   def test_a_scene_twice_as_slow_as_its_runs_alone_is_slow_and_history_shows_why(self):
     self.ceiling_file().parent.mkdir()
     self.ceiling_file().write_text(json.dumps({"ceiling": 1, "clean": 1, "lowered_at": None, "changed_at": None}))
-    command = "sh -c 'sleep 0.3' test/scene-x"
+    command = "sh -c 'sleep 0.3' test/e2e/x"
     alone = {"event": "release", "time": "2026-12-11T10:00:00-03:00", "class": "scene", "command": command, "exit": 0,
              "held_seconds": 0.01, "outcome": {"kind": "clean", "cause": "-", "clusters": 1}}
-    others = [{**alone, "command": "make scene-y"}, {**alone, "outcome": {**alone["outcome"], "clusters": 2}}, {**alone, "exit": 1}]
+    others = [{**alone, "command": "make test-e2e-y"}, {**alone, "outcome": {**alone["outcome"], "clusters": 2}}, {**alone, "exit": 1}]
     events = self.ceiling_file().with_name("events.jsonl")
     events.write_text("".join(json.dumps(line) + "\n" for line in [alone] * 4 + others))
     environment = {**self.fake_proc(), "AGENT_NAME": "tester"}

@@ -22,7 +22,7 @@ TMUX = re.compile(r"\btmux\s+(?:new-window|new-session|split-window|send-keys|re
 WAIT_LOOP = re.compile(r"\b(?:until|while)\b.*?\bdo\b.*?\bsleep\b.*?\bdone\b", re.S)
 # A wait bounded well inside the Bash timeout: timeout 20 bash -c 'until ...; do sleep 1; done'.
 SHORT_TIMEOUT = re.compile(r"\btimeout\s+(\d+)s?\s+(?:ba)?sh\s+-c\s+['\"]$")
-LONG_MAKE = re.compile(r"\bmake\b(?:\s+-C\s+\S+|\s+\w+=\S*)*\s+(?:checks|deck-test|scene-[\w-]+)\b")
+LONG_MAKE = re.compile(r"\bmake\b(?:\s+-C\s+\S+|\s+\w+=\S*)*\s+(?:checks|deck-test|test-e2e(?:-[\w-]+)?|test-contract)(?![\w-])")
 # pytest over the CLI's whole suite: 27 of its 43 foreground runs did not complete within the timeout, while a test
 # file (6 of 1189), no path (4 of 133) or a smaller tree (api: 2 of 58) almost always did; -k picks a few tests.
 PYTEST_TREE = re.compile(r"\bpytest\b[^;&|()<>\n]*?(?<![\w/.-])(?:\./)?cli(?:/tests)?/?(?=[\s;&|()<>]|$)")
@@ -67,7 +67,7 @@ def refusal(command: str):
     )
   if long_check(QUOTED.sub("''", command)):
     return (
-      "A long check blocks the session: make checks, scenes, deck-test and pytest over cli outlast the Bash timeout.\n"
+      "A long check blocks the session: make checks, the end-to-end and contract tests, deck-test and pytest over cli outlast the Bash timeout.\n"
       "  Run it with run_in_background: true, its output going to a log; you are notified when it exits, do not poll it\n"
       "  For a quick check, run one test file or one test (pytest path/test_x.py::test_y)"
     )

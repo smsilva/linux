@@ -4,15 +4,19 @@
 # main clone's git folder, so every worktree of that agent finds the same one, parallel agents never overwrite each
 # other, and no clone can bring a prompt with it: a file in the working tree could come from the repository's authors,
 # and the hook tells the session to follow it.
+# The shell of a session may work in another repository, so the hook records the session's own in a state file (#340).
 
 this_script_path="$(realpath "${0}")"
 this_script_name="${this_script_path##*/}"
 PATH="${this_script_path%/*}:${PATH}"
 
+state_directory="${XDG_STATE_HOME:-${HOME}/.local/state}/session-prompts"
+
 show_usage() {
   cat <<EOF
 
-  Keep the session prompt of one agent: <git common dir>/session-prompts/<agent>.md
+  Keep the session prompt of one agent: <git common dir>/session-prompts/<agent>.md, in the repository the session
+  started in, also when the shell works in another one
 
     Commands:
 
@@ -69,10 +73,37 @@ transcript_name() {
   jq --raw-output 'select(.type == "agent-name") | .agentName // empty' "${transcript}" 2> /dev/null | tail --lines 1
 }
 
-# Sets agent, main_clone, folder, file and started in this shell, so a failure stops the script, not a subshell
+# The value of a key in a file of key=value lines, empty when missing
+field_of() {
+  local source_file="${1}"
+  local key="${2}"
+
+  [[ -s "${source_file}" ]] || return 0
+  sed --quiet "s/^${key}=//p" "${source_file}" | head --lines 1
+}
+
+common_dir_of() {
+  git -C "${1}" rev-parse --path-format=absolute --git-common-dir 2> /dev/null
+}
+
+# The git common dir the hook recorded for this session, empty when the record is another session's or does not lead
+# to a repository
+recorded_common_dir() {
+  local session_id="${1}"
+  local value
+
+  [[ -n "${session_id}" && "$(field_of "${record}" session_id)" == "${session_id}" ]] || return 0
+  value="$(field_of "${record}" common_dir)"
+  [[ "${value}" == /* && -d "${value}" && ! -L "${value}" ]] || return 0
+  [[ "$(common_dir_of "${value}")" == "${value}" ]] && echo "${value}"
+}
+
+# Sets agent, record, common_dir, main_clone, folder, file, started and ended in this shell, so a failure stops the
+# script, not a subshell. The hook gives the project's folder, which Claude Code tells it; a command has only the
+# record, then the current folder.
 resolve() {
   local session_id="${1:-${CLAUDE_CODE_SESSION_ID:-}}"
-  local common_dir
+  local project="${2:-}"
 
   # AGENT_NAME first: the launcher (agent) took it before Claude Code started, so a hook never races agent-name's own
   # SessionStart hook for it
@@ -81,7 +112,11 @@ resolve() {
   [[ -n "${agent}" ]] || fail "no agent name: run inside a named session or pass --agent <name>"
   [[ "${agent}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || fail "not an agent name: ${agent}"
 
-  common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2> /dev/null)" || fail "not inside a git repository"
+  record="${state_directory}/${agent}"
+  common_dir=""
+  [[ -z "${project}" ]] && common_dir="$(recorded_common_dir "${session_id}")"
+  recorded="${common_dir}"
+  [[ -n "${common_dir}" ]] || common_dir="$(common_dir_of "${project:-.}")" || fail "not inside a git repository"
   main_clone="$(dirname "${common_dir}")"
   folder="${common_dir}/session-prompts"
   file="${folder}/${agent}.md"
@@ -90,18 +125,79 @@ resolve() {
 
   # Nothing under the git folder comes with a clone, but never follow a link there either
   local path
-  for path in "${folder}" "${file}" "${started}" "${ended}"; do
+  for path in "${folder}" "${file}" "${started}" "${ended}" "${record}"; do
     [[ -L "${path}" ]] && fail "refusing a symbolic link: ${path}"
   done
   return 0
 }
 
-# A repository with its own scripts/session/prompt (Nereus, work-api) keeps its prompts where its own hook reads
+# Says on stderr where a prompt goes when it is not the current repository, or when only the current folder told it
+warn_repository() {
+  if [[ -z "${recorded}" ]]; then
+    echo "${this_script_name}: no record of this session's repository: using the current one, ${main_clone}" >&2
+  elif [[ "$(common_dir_of .)" != "${common_dir}" ]]; then
+    echo "${this_script_name}: this session's repository is ${main_clone}, not the current folder's: using it" >&2
+  fi
+}
+
+# Field <number> of /proc/<pid>/stat, counted after the command name: 2 is the parent, 20 the time the process started
+stat_field() {
+  local pid="${1}"
+  local number="${2}"
+  local stat fields
+
+  { read -r stat < "/proc/${pid}/stat"; } 2> /dev/null || return 0
+  read -r -a fields <<< "${stat##*) }"
+  echo "${fields[$(( number - 1 ))]}"
+}
+
+# The Claude Code process that runs this hook: the first ancestor named claude, else the parent
+claude_pid() {
+  local pid="${PPID}"
+  local name
+
+  while [[ "${pid}" =~ ^[0-9]+$ ]] && (( pid > 1 )); do
+    name=""
+    { read -r name < "/proc/${pid}/comm"; } 2> /dev/null
+    [[ "${name}" == "claude" ]] && echo "${pid}" && return
+    pid="$(stat_field "${pid}" 2)"
+  done
+  echo "${PPID}"
+}
+
+# The record belongs to another session, still running in another process. A session started from inside this agent's
+# shell (claude -p) inherits AGENT_NAME: its hooks must not touch the outer one's prompt. The start time tells a
+# reused pid from the process that wrote the record; a crashed session's record is nobody's.
+held_by_another() {
+  local session_id="${1}"
+  local pid
+
+  [[ -s "${record}" && "$(field_of "${record}" session_id)" != "${session_id}" ]] || return 1
+  pid="$(field_of "${record}" pid)"
+  [[ "${pid}" =~ ^[0-9]+$ && "${pid}" != "$(claude_pid)" ]] || return 1
+  [[ -r "/proc/${pid}/stat" && "$(stat_field "${pid}" 20)" == "$(field_of "${record}" pid_started)" ]]
+}
+
+write_record() {
+  local session_id="${1}"
+  local pid
+
+  [[ -n "${session_id}" ]] || return 0
+  pid="$(claude_pid)"
+  mkdir --parents "${state_directory}"
+  printf 'session_id=%s\ncommon_dir=%s\npid=%s\npid_started=%s\n' \
+    "${session_id}" \
+    "${common_dir}" \
+    "${pid}" \
+    "$(stat_field "${pid}" 20)" | write_file "${record}"
+}
+
+# A repository with its own scripts/session/prompt (work-api) keeps its prompts where its own hook reads
 # them, and this hook skips it: a prompt written here would reach no session (#230). Refuse, naming its script; never
 # run it from here, since a repository's own scripts never run from this tool
 refuse_repository_copy() {
   [[ -x "${main_clone}/scripts/session/prompt" ]] || return 0
-  fail "this repository keeps its own session prompts, read by its own hook: run scripts/session/prompt ${command} (its --help says what it needs)"
+  fail "${main_clone} keeps its own session prompts, read by its own hook: run scripts/session/prompt ${command} (its --help says what it needs)"
 }
 
 # Writes stdin to a file through a temporary file in the same folder, so a link planted at the name is replaced, not followed
@@ -141,14 +237,6 @@ archive_prompt() {
   echo "archived to ${archive}, removed ${file}"
 }
 
-# The field of the ended marker, empty when missing
-ended_field() {
-  local key="${1}"
-
-  [[ -s "${ended}" ]] || return 0
-  sed --quiet "s/^${key}=//p" "${ended}" | head --lines 1
-}
-
 # A resumed session (claude --resume) is the one its SessionEnd took for gone: give back the prompt that end archived
 # and the start of the session, so a prompt saved before the exit is not marked STALE at the next /clear
 restore_prompt() {
@@ -157,11 +245,11 @@ restore_prompt() {
   local archive_directory="${PROMPT_ARCHIVE:-${HOME}/.claude/prompts/${main_clone##*/}}"
 
   [[ -s "${ended}" && ! -s "${file}" ]] || return 1
-  [[ "$(ended_field session_id)" == "${session_id}" ]] || return 1
-  archive="$(ended_field archive)"
+  [[ "$(field_of "${ended}" session_id)" == "${session_id}" ]] || return 1
+  archive="$(field_of "${ended}" archive)"
   [[ "${archive}" == "${archive_directory}/"*.md && -f "${archive}" && ! -L "${archive}" ]] || return 1
   mv "${archive}" "${file}" || return 1
-  restored_started="$(ended_field started)"
+  restored_started="$(field_of "${ended}" started)"
   [[ "${restored_started}" =~ ^[0-9]+$ ]] || restored_started=""
   rm --force "${ended}"
   echo "Session prompt of ${agent} restored from ${archive}, archived when this session last ended (session-prompt show prints it)."
@@ -169,6 +257,8 @@ restore_prompt() {
 
 hook() {
   local input event session_id source_or_reason saved state started_epoch
+  # Never the current folder: Claude Code runs SessionEnd where the shell moved to
+  local project="${CLAUDE_PROJECT_DIR:-${PWD}}"
 
   input="$(cat)"
   command -v jq > /dev/null || exit 0
@@ -179,10 +269,17 @@ hook() {
   [[ -z "${agent}" ]] && agent="${AGENT_NAME:-}"
   [[ -z "${agent}" ]] && agent="$(held_name "${session_id}")"
   [[ -z "${agent}" ]] && agent="$(transcript_name "$(jq --raw-output '.transcript_path // empty' <<< "${input}" 2> /dev/null)")"
-  (resolve "${session_id}" 2> /dev/null) || exit 0
-  resolve "${session_id}"
+  (resolve "${session_id}" "${project}" 2> /dev/null) || exit 0
+  resolve "${session_id}" "${project}"
 
-  # Nereus keeps its own copy until getnereus/nereus#1953; two hooks would print the prompt twice
+  held_by_another "${session_id}" && exit 0
+  # Before the skip below, so a command run from another repository refuses by the session's own
+  [[ "${event}" == "SessionStart" ]] && write_record "${session_id}"
+  if [[ "${event}" == "SessionEnd" && "$(jq --raw-output '.reason // empty' <<< "${input}")" != "clear" ]]; then
+    rm --force "${record}"
+  fi
+
+  # Such a repository has its own hook; two would print the prompt twice
   [[ -x "${main_clone}/scripts/session/prompt" ]] && exit 0
 
   case "${event}" in
@@ -276,6 +373,7 @@ case "${command}" in
     [[ -s "${draft}" ]] || fail "the draft ${draft} is missing or empty"
     resolve
     refuse_repository_copy
+    warn_repository
     mkdir --parents "${folder}"
     # Only a command the owner set: a repository's own scripts never run from here
     team="${PROMPT_TEAM:-}"

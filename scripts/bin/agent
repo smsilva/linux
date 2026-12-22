@@ -10,14 +10,16 @@ show_tips() {
 
   Tip: ${this_script_name} opens Claude Code with --permission-mode bypassPermissions and Remote Control on ;)
 
-      ${this_script_name}                     start a new session
-      ${this_script_name} -c                  continue the latest session in this folder
-      ${this_script_name} -r                  pick a session to resume from a list
-      ${this_script_name} -r <name-or-id>     resume that session
-      ${this_script_name} "<prompt>"          start a new session with a first prompt
-      ${this_script_name} -n <name>           start it under that agent name; fails when the name is in use
-      ${this_script_name} -t, --title <words> show it as "<name>: <words>" in the Claude app (Remote Control only)
-      ${this_script_name} -L, --local         start it with Remote Control off (AGENT_REMOTE=false: always off)
+      ${this_script_name}                            start a new session
+      ${this_script_name} "<prompt>"                 start a new session with a first prompt
+      ${this_script_name} -c, --continue             continue the latest session in this folder
+      ${this_script_name} -r, --resume               pick a session to resume from a list
+      ${this_script_name} -r, --resume <name-or-id>  resume that session
+      ${this_script_name} -n, --name <name>          start it under that agent name; fails when the name is in use
+      ${this_script_name} -t, --title <words>        show it as "<name>: <words>" in the Claude app (Remote Control only)
+      ${this_script_name} -L, --local                start it with Remote Control off (AGENT_REMOTE=false: always off)
+      ${this_script_name} -p, --print <prompt>       print the answer and exit (Remote Control off)
+      ${this_script_name} -h, --help                 show this help
 
 EOF
 }

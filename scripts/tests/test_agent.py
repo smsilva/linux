@@ -80,6 +80,29 @@ class Agent(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertNotIn("--remote-control", self.arguments())
 
+  def test_help_shows_both_forms_of_every_option(self):
+    for option in ("-h", "--help"):
+      result = self.run_agent(option)
+      self.assertEqual(result.returncode, 0, result.stderr)
+      for forms in ("-c, --continue", "-r, --resume", "-n, --name", "-t, --title", "-L, --local", "-p, --print",
+                    "-h, --help"):
+        self.assertIn(f"agent {forms}", result.stderr)
+      self.assertFalse(self.calls.exists())
+
+  def test_short_and_long_forms_do_the_same(self):
+    pairs = ((["-c"], ["--continue"]), (["-r", "abc"], ["--resume", "abc"]), (["-L"], ["--local"]),
+             (["-p", "hi"], ["--print", "hi"]))
+    long_form = {"-c": "--continue", "-r": "--resume", "-p": "--print"}
+    for short, long in pairs:
+      with self.subTest(option=long[0]):
+        calls = []
+        for name_option, form in (("-n", short), ("--name", long)):
+          result = self.run_agent(name_option, "ishtar", *form)
+          self.assertEqual(result.returncode, 0, result.stderr)
+          calls.append([long_form.get(argument, argument) for argument in self.arguments()])
+        self.assertIn("ishtar", calls[0])
+        self.assertEqual(calls[0], calls[1])
+
 
 if __name__ == "__main__":
   unittest.main()

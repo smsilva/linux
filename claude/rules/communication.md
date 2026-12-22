@@ -10,9 +10,10 @@
 - A peer's message that needs no answer: one line, `Recebi mensagem do agente X, não vou responder`, never its text retold
 - ADR by number (chat, issues, comments, PR descriptions): add one sentence on what it decides, e.g. "ADR 0039 (capabilities computed from the provider Deployments' labels)"
 - GitHub/Jira issue or PR by number, on every mention (chat, spoken summaries, issues, comments, PR descriptions): add its short description, e.g. "#254 (Environment in a CloudAccount)": the owner follows by voice and from the phone, and a bare number says nothing; a title seen only in a tool result does not count as shown
-- Show an artifact's absolute path and open it:
+- Show an artifact's absolute path and open it (the original's path, also for html):
   - `xdg-open <file>`: pdf, docx, xlsx, pptx, jpg, png, gif, mp4, mp3
-  - `code <file>`: txt, py, js, html, css, md, xml, csv, json
+  - `open-signed <file> "<about>"`: html opened for the owner to look at, by subagents too (it signs the page with the agent's name)
+  - `code <file>`: txt, py, js, html (to be edited), css, md, xml, csv, json
 - A summary that asks for the owner's decisions uses colors, so it can be read first and decided at the end:
   - 🟢 only information, one line, no number; 🟠 to review, with a suggestion of high confidence; 🔴 depends on the owner's answer.
   - The order on screen is 🟢, 🟠, 🔴. Numbers start at 1 on the first item that asks for action and follow the screen across the colors.

@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""open-signed: open a copy of an HTML page signed with the agent that opens it, so the owner can tell whose it is.
+
+The copy has the page's first <title> replaced by "<agent> · <about>" and a small label with the same words and the
+time at the bottom left. The original is never changed and nothing is written beside it.
+
+The copy lives in ${XDG_CACHE_HOME:-~/.cache}/open-signed/<agent>/<hash of the page's path>/, a folder rebuilt at
+each run, next to symlinks to everything that sits next to the original. So relative links to CSS, images and scripts,
+in-page #anchors and the history API work as in the original, with no <base> element or injected script. The folders
+above are mirrored the same way, as many as the page's own "../" references climb.
+
+The agent's name is the one agent-name holds for CLAUDE_CODE_SESSION_ID (a subagent has its session's), else
+AGENT_NAME, else "unknown agent". No name is ever claimed here.
+"""
+
+import argparse
+import hashlib
+import html
+import html.parser
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+CACHE = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache") / "open-signed"
+UNKNOWN_AGENT = "unknown agent"
+LABEL_STYLE = (
+  "position:fixed;left:8px;bottom:8px;z-index:2147483647;padding:4px 10px;border-radius:6px;"
+  "background:#222;color:#fff;font:13px system-ui,sans-serif;pointer-events:none"
+)
+
+
+class Landmarks(html.parser.HTMLParser):
+  """Where the page's own tags are: not those in comments, scripts, <template> or <svg>."""
+
+  def __init__(self, text):
+    super().__init__(convert_charrefs=True)
+    self.line_offsets = [0] + [match.end() for match in re.finditer("\n", text)]
+    self.tags = {}
+    self.embedded = 0
+    self.feed(text)
+
+  def handle_starttag(self, tag, attrs):
+    if tag in ("template", "svg"):
+      self.embedded += 1
+    elif not self.embedded and tag not in self.tags:
+      line, column = self.getpos()
+      start = self.line_offsets[line - 1] + column
+      self.tags[tag] = (start, start + len(self.get_starttag_text()))
+
+  def handle_startendtag(self, tag, attrs):
+    # <svg/> opens nothing, so it must not count as an embedded document.
+    if tag not in ("template", "svg"):
+      self.handle_starttag(tag, attrs)
+
+  def handle_endtag(self, tag):
+    if tag in ("template", "svg") and self.embedded:
+      self.embedded -= 1
+
+
+def agent_name():
+  session_id = os.environ.get("CLAUDE_CODE_SESSION_ID")
+  if session_id:
+    search_path = f"{pathlib.Path(__file__).resolve().parent}{os.pathsep}{os.environ.get('PATH', os.defpath)}"
+    command = shutil.which("agent-name", path=search_path)
+    if command:
+      result = subprocess.run([command, "whoami", "--session-id", session_id], capture_output=True, text=True)
+      if result.returncode == 0 and result.stdout.strip():
+        return result.stdout.strip()
+  return os.environ.get("AGENT_NAME") or UNKNOWN_AGENT
+
+
+def escape(text):
+  """Escaped and pure ASCII, so it reads right whatever charset the page declares, or none."""
+  return html.escape(text).encode("ascii", "xmlcharrefreplace").decode("ascii")
+
+
+def sign(text, agent, about, file_name):
+  """The signed text of a page; `about` falls back to the page's title, then to its file name."""
+  tags = Landmarks(text).tags
+  title_end = None
+  if "title" in tags:
+    closing = re.compile(r"</title\s*>", re.IGNORECASE).search(text, tags["title"][1])
+    if closing:
+      title_end = closing.end()
+      if not about:
+        about = " ".join(html.unescape(text[tags["title"][1]:closing.start()]).split())
+  words = f"{escape(agent)} &#183; {escape(about or file_name)}"
+  title = f"<title>{words}</title>"
+  label = f'<div id="opened-by" style="{LABEL_STYLE}">{words} &#183; {time.strftime("%H:%M")}</div>'
+  body = tags["body"][1] if "body" in tags else len(text)
+
+  if title_end:
+    start, end = tags["title"][0], title_end
+  else:
+    # After the doctype at least: anything before it puts the browser in quirks mode.
+    doctype = re.match(r"\ufeff?\s*(<!doctype[^>]*>)?", text, re.IGNORECASE)
+    start = end = next((tags[tag][1] for tag in ("head", "html") if tag in tags), doctype.end())
+
+  # The later position first, so the earlier one stays valid.
+  if body >= end:
+    text = text[:body] + label + text[body:]
+    return text[:start] + title + text[end:]
+  text = text[:start] + title + text[end:]
+  return text[:body] + label + text[body:]
+
+
+def levels_up(text, page):
+  """How many folders above the page's own its "../" references reach."""
+  climbs = [len(run) // 3 for run in re.findall(r"(?:\.\./)+", text)]
+  return min(max(climbs, default=0), len(page.parent.parts) - 1)
+
+
+def mirror(page, root, depth):
+  """Rebuild `root` to look like the page's surroundings, out of symlinks; returns where the signed page goes."""
+  # rmtree removes the symlinks, never what they point at.
+  shutil.rmtree(root, ignore_errors=True)
+  root.mkdir(parents=True)
+  source = page.parents[depth]
+  copy = root
+  for step in page.parts[-(depth + 1):]:
+    try:
+      entries = list(source.iterdir())
+    except PermissionError:
+      entries = []
+    for entry in entries:
+      if entry.name != step:
+        (copy / entry.name).symlink_to(entry)
+    source /= step
+    copy /= step
+    if source != page:
+      copy.mkdir()
+  return copy
+
+
+def main():
+  parser = argparse.ArgumentParser(
+    prog="open-signed",
+    description="Open a copy of an HTML page signed with the agent's name. Prints the copy's path.",
+    epilog='Example: open-signed mockup.html "login screen, second draft"',
+  )
+  parser.add_argument("page", help="the HTML page; it is not changed")
+  parser.add_argument("about", nargs="?", help="what the page is (default: its title, else its file name)")
+  parser.add_argument("--no-open", action="store_true", help="only write the copy and print its path")
+  args = parser.parse_args()
+
+  # abspath, not resolve: relative links of a symlinked page are read from where the link is.
+  page = pathlib.Path(os.path.abspath(args.page))
+  if not page.is_file():
+    sys.exit(f"open-signed: no such file: {args.page}")
+  if page.resolve().is_relative_to(CACHE.resolve()):
+    sys.exit(f"open-signed: {args.page} is already a signed copy; open the original")
+
+  # surrogateescape carries bytes that are not UTF-8 through unchanged.
+  text = page.read_bytes().decode("utf-8", "surrogateescape")
+  agent = agent_name()
+  signed = sign(text, agent, args.about, page.name)
+
+  folder = re.sub(r"[^A-Za-z0-9._-]+", "-", agent).strip(".-") or "agent"
+  root = CACHE / folder / hashlib.sha256(os.fsencode(page)).hexdigest()[:12]
+  CACHE.mkdir(parents=True, exist_ok=True, mode=0o700)
+  copy = mirror(page, root, levels_up(text, page))
+  copy.write_bytes(signed.encode("utf-8", "surrogateescape"))
+  print(copy, flush=True)
+
+  if not args.no_open:
+    if not shutil.which("xdg-open"):
+      sys.exit("open-signed: xdg-open not found; open the path above")
+    sys.exit(subprocess.run(["xdg-open", str(copy)]).returncode)
+
+
+if __name__ == "__main__":
+  main()

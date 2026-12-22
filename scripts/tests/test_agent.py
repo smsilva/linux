@@ -84,13 +84,13 @@ class Agent(unittest.TestCase):
     for option in ("-h", "--help"):
       result = self.run_agent(option)
       self.assertEqual(result.returncode, 0, result.stderr)
-      for forms in ("-c, --continue", "-r, --resume", "-n, --name", "-t, --title", "-L, --local", "-p, --print",
+      for forms in ("-c, --continue", "-r, --resume", "-n, --name", "-t, --title", "-l, --local", "-p, --print",
                     "-h, --help"):
         self.assertIn(f"agent {forms}", result.stderr)
       self.assertFalse(self.calls.exists())
 
   def test_short_and_long_forms_do_the_same(self):
-    pairs = ((["-c"], ["--continue"]), (["-r", "abc"], ["--resume", "abc"]), (["-L"], ["--local"]),
+    pairs = ((["-c"], ["--continue"]), (["-r", "abc"], ["--resume", "abc"]), (["-l"], ["--local"]),
              (["-p", "hi"], ["--print", "hi"]))
     long_form = {"-c": "--continue", "-r": "--resume", "-p": "--print"}
     for short, long in pairs:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Layout: [ ⚠ pontos ] ▶ [ location ] ▶ [ branch  git-status ] ▶ [ effort-icon model ] ▶ [ context tokens % of reference ] ▶ [ session left % ↻ verdict % ] ▶ [ week left % ↻ verdict % ◷ when it reaches 100% ]
+# Layout: [ ⚠ pontos ] ▶ [ location ] ▶ [ branch  git-status ] ▶ [ effort-icon model ] ▶ [ context tokens % of reference ] ▶ [ session left % ↻ verdict % ◷ when it reaches 100% ] ▶ [ week left % ↻ verdict % ◷ when it reaches 100% ]
 
 this_script_path="$(realpath "${0}")"
 PATH="${this_script_path%/*}:${PATH}"
@@ -186,6 +186,19 @@ week_runs_out() {
   [ -n "${runs_out}" ] && date --date "@${runs_out}" "+%a %H:%M"
 }
 
+# When the 5-hour window reaches 100% at the current pace, as in 14:02; nothing when it already did
+five_hour_runs_out() {
+  local used_exact="${1?}" resets_at="${2?}"
+  local runs_out
+
+  runs_out=$(awk --assign used="${used_exact}" --assign resets="${resets_at}" --assign now="$(date +%s)" 'BEGIN {
+    if (used <= 0 || used >= 100) exit
+    start = resets - 5 * 3600
+    printf "%d", start + (now - start) * 100 / used
+  }')
+  [ -n "${runs_out}" ] && date --date "@${runs_out}" "+%H:%M"
+}
+
 # The verdict on a window's projection, as "icon color": the 5-hour window only has to last until its reset (ok up to
 # 95%, slow above); the week aims to be used up, so it is ok up to 99%, slow above, and push below 70%, since the
 # rest would be lost. The week's word comes from the nereus cache when it holds this window (getnereus/nereus spec
@@ -236,8 +249,8 @@ save_five_hour() {
   return 0
 }
 
-# Prints a window as "time left, usage, reset, verdict and projection", as in 2h18m 42% ↻ 14:30 • 61%; a week projected
-# past 100% shows the excess and when it reaches 100%, as in 5d15h 39% ↻ Mon 01:00 ▼ +99% ◷ Thu 13:11
+# Prints a window as "time left, usage, reset, verdict and projection", as in 2h18m 42% ↻ 14:30 • 61%; a window
+# projected past 100% shows the excess and when it reaches 100%, as in 5d15h 39% ↻ Mon 01:00 ▼ +99% ◷ Thu 13:11
 limit_str() {
   local label="${1}" window="${2}" reset_format="${3}"
   local used used_exact resets_at reset_display="" projection verdict_display="" verdict_icon verdict_color projection_display runs_out
@@ -258,14 +271,16 @@ limit_str() {
     if [ -n "${projection}" ]; then
       read -r verdict_icon verdict_color <<< "$(window_verdict "${window}" "${projection}" "${resets_at}")"
       projection_display="${projection}%"
-      # The week cannot go past 100%: what is above it shows as the excess
-      [[ "${window}" == seven_day ]] && [ "${projection}" -gt 100 ] && projection_display="+$(( projection - 100 ))%"
+      # A window cannot go past 100%: what is above it shows as the excess
+      [ "${projection}" -gt 100 ] && projection_display="+$(( projection - 100 ))%"
       verdict_display=" \033[38;5;${verdict_color}m${verdict_icon} ${projection_display}"
       if [[ "${window}" == seven_day ]]; then
         [ "${projection}" -ge 100 ] && runs_out=$(week_runs_out "${used_exact}" "${resets_at}")
-        [ -n "${runs_out}" ] && verdict_display+=" \033[38;5;247m◷ ${runs_out}"
-        verdict_display+="$(nereus_send_mark)"
+      elif [ "${projection}" -gt 100 ]; then
+        runs_out=$(five_hour_runs_out "${used_exact}" "${resets_at}")
       fi
+      [ -n "${runs_out}" ] && verdict_display+=" \033[38;5;247m◷ ${runs_out}"
+      [[ "${window}" == seven_day ]] && verdict_display+="$(nereus_send_mark)"
     fi
   fi
 

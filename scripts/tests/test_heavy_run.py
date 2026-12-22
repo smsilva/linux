@@ -7,8 +7,10 @@ time unless the test is about it, so they neither see nor change the machine's s
 Run: python3 -m unittest scripts/tests/test_heavy_run.py
 """
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -26,6 +28,7 @@ import unittest.mock
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "bin" / "heavy-run"
 README = pathlib.Path(__file__).resolve().parents[2] / "claude" / "heavy-run" / "README.md"
 GAVE_UP = 75
+CANCELLED = 79
 
 # A machine with nothing to say: 8 cores, the window on pace, the weekly reset far, every machine reading on its quiet side.
 CALM = {
@@ -502,6 +505,84 @@ class Line(unittest.TestCase):
 
   def test_an_unknown_memory_never_passes_an_earlier_run(self):
     self.assertEqual(self.heavy_run.ahead([self.waiter(1, kind="scene")], 1, None, None, 9.0, self.NOW)["ticket"], 1)
+
+
+class CancelRace(unittest.TestCase):
+  """A cancel and a grant are decided under one gate: a cancel that says it cancelled is never followed by the run
+  taking a slot, and one that comes right after the grant is refused. The script runs here as a module, in a state
+  folder of its own, with a cancel placed right before a chosen taking of the gate."""
+
+  def setUp(self):
+    self.heavy_run = load()
+    state = tempfile.TemporaryDirectory()
+    self.addCleanup(state.cleanup)
+    folder = pathlib.Path(state.name) / "heavy-run"
+    folder.mkdir()
+    for patch in (
+      unittest.mock.patch.multiple(self.heavy_run, STATE=folder, LAST_GRANT=folder / "last-grant", CEILING=folder / "cluster-ceiling.json", EVENTS=folder / "events.jsonl"),
+      unittest.mock.patch.dict(os.environ),
+    ):
+      patch.start()
+      self.addCleanup(patch.stop)
+    os.environ.pop("AGENT_NAME", None)
+    # The one slot of 4 cores, held by this process
+    self.holder = self.heavy_run.try_lock(self.heavy_run.slot_file(1))
+    self.holder.write(json.dumps({"pid": os.getpid(), "command": "sleep 30", "class": "small", "since": time.time()}))
+    self.holder.flush()
+    self.addCleanup(self.holder.close)
+    self.record = {"pid": os.getpid(), "holder": None, "command": "touch ran", "cwd": "/work", "class": "small", "reserve": 0.5}
+
+  def wait_for_slot(self, before_gate, max_wait=5):
+    """wait_for_slot with `before_gate(count)` called right before each taking of the gate, its stderr kept."""
+    gate, count = self.heavy_run.gate, [0]
+
+    @contextlib.contextmanager
+    def counted():
+      count[0] += 1
+      before_gate(count[0])
+      with gate():
+        yield
+
+    self.said = io.StringIO()
+    with unittest.mock.patch.object(self.heavy_run, "gate", counted), contextlib.redirect_stderr(self.said):
+      return self.heavy_run.wait_for_slot(with_changes({"cores": 4}), self.record, max_wait, 0.05, 0)
+
+  def cancel(self, entry):
+    output, errors = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+      return self.heavy_run.cancel(entry), output.getvalue(), errors.getvalue()
+
+  def test_a_cancel_between_two_readings_of_a_run_whose_slot_frees_is_never_followed_by_its_grant(self):
+    cancels = []
+
+    def before_gate(count):
+      # The first gate is the reading that puts the run in line, and each later one a reading in line. Before the
+      # fourth, the cancel, and the slot frees: with the cancel read under one gate and the slot taken under the
+      # next (two gates a reading, as 914a369 did), the fourth is the one that takes the slot, right after the one
+      # that read no cancel
+      if count == 4:
+        cancels.append(self.cancel(1))
+        self.holder.close()
+
+    slot = self.wait_for_slot(before_gate)
+    self.assertEqual([(code, errors) for code, _, errors in cancels], [(0, "")])
+    self.assertRegex(cancels[0][1], r"^Cancelled entry 1: ")
+    self.assertEqual(slot, self.heavy_run.CANCELLED, "the cancel said it cancelled, and the run took a slot or stayed in line")
+    self.assertRegex(self.said.getvalue().splitlines()[-1], r"^heavy-run: cancelled from a terminal with no agent name after waiting \d+s \(entry 1\); the command did not run$")
+    self.assertEqual(list(self.heavy_run.STATE.glob("queue-*.lock")), [])
+
+  def test_a_cancel_right_after_the_grant_is_refused_and_the_run_keeps_its_slot(self):
+    def before_gate(count):
+      if count == 3:
+        self.holder.close()
+
+    number, handle, _ = self.wait_for_slot(before_gate)
+    self.addCleanup(handle.close)
+    code, output, errors = self.cancel(1)
+    self.assertEqual((code, output, errors), (1, "", "heavy-run: entry 1 already holds slot 1 (touch ran): it keeps running\n"))
+    self.assertEqual(number, 1)
+    self.assertEqual(json.loads(self.heavy_run.slot_file(1).read_text())["entry"], 1)
+    self.assertIsNone(self.heavy_run.try_lock(self.heavy_run.slot_file(1)), "the run lost its slot")
 
 
 class Learning(unittest.TestCase):
@@ -1642,11 +1723,12 @@ class Runs(unittest.TestCase):
   def queue(self):
     return sorted(path.name for path in (self.state / "heavy-run").glob("queue-*.lock"))
 
-  def waiter(self, script, *arguments, settle=0, name=(), **changes):
+  def waiter(self, script, *arguments, settle=0, name=(), environment=None, **changes):
     """A heavy-run in the background that has said why it waits (its wait is in the events log)."""
     process = subprocess.Popen(
       [SCRIPT, *self.readings(**changes), *self.settle(settle), "--poll", "0.1", *arguments, "--", "sh", "-c", script, *name],
-      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=self.work, env=self.environment, start_new_session=True,
+      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=self.work,
+      env={**self.environment, **(environment or {})}, start_new_session=True,
     )
     self.addCleanup(self.stop, process)
     for _ in range(100):
@@ -1727,13 +1809,79 @@ class Runs(unittest.TestCase):
     lines = self.heavy_run("--status", cores=4).stdout.splitlines()
     self.assertEqual(lines[0], "Slots: 1 now, 1 held")
     self.assertEqual(lines[2], "Waiting: 2")
-    self.assertRegex(lines[3], rf"^  place 1: pid {first.pid}, \d+s, sh -c true \(small\)$")
-    self.assertRegex(lines[4], rf"^  place 2: pid {second.pid}, \d+s, sh -c true \(small\)$")
+    self.assertRegex(lines[3], rf"^  place 1, entry 1: pid {first.pid}, \d+s, sh -c true \({self.work}\), small$")
+    self.assertRegex(lines[4], rf"^  place 2, entry 2: pid {second.pid}, \d+s, sh -c true \({self.work}\), small$")
     self.assertEqual(lines[5], "Readings:")
     os.killpg(second.pid, signal.SIGKILL)
     self.assertRegex(second.communicate()[1], r"; 1 slot because window forecast 75\.0% \(50% to 100%: base stays 1\); place 2 in line\n$")
     os.killpg(first.pid, signal.SIGKILL)
     self.assertNotIn("in line", first.communicate()[1], "the first in line has nobody ahead to name")
+
+  # --- Cancel: the agent that queued a run takes it out of the line ---
+
+  def cancel(self, entry, agent=None, **changes):
+    return self.heavy_run("--cancel", str(entry), environment={"AGENT_NAME": agent} if agent else None, **changes)
+
+  def test_the_agent_that_queued_a_run_cancels_it_and_the_line_moves_up_at_once(self):
+    self.holder("sleep 30", cores=4)
+    first = self.waiter("touch ran-first", "--poll", "3", environment={"AGENT_NAME": "tester"}, cores=4)
+    second = self.waiter("true", cores=4)
+    lines = self.heavy_run("--status", cores=4).stdout.splitlines()
+    self.assertRegex(lines[3], rf"^  place 1, entry 1: tester, pid {first.pid}, \d+s, sh -c 'touch ran-first' \({self.work}\), small$")
+    self.assertRegex(lines[4], rf"^  place 2, entry 2: pid {second.pid}, \d+s, sh -c true \({self.work}\), small$")
+    result = self.cancel(1, agent="tester")
+    self.assertEqual((result.returncode, result.stderr), (0, ""))
+    self.assertRegex(result.stdout, rf"^Cancelled entry 1: tester, pid {first.pid}, sh -c 'touch ran-first' \({self.work}\), waited \d+s; it ends at its next reading, within 3s\n$")
+    # At once: the cancelled run has not read yet, and the line no longer has it
+    lines = self.heavy_run("--status", cores=4).stdout.splitlines()
+    self.assertEqual(lines[2], "Waiting: 1")
+    self.assertRegex(lines[3], rf"^  place 1, entry 2: pid {second.pid}, ")
+    again = self.cancel(1, agent="tester")
+    self.assertEqual((again.returncode, again.stdout), (0, "Entry 1 is already cancelled: it ends at its next reading, within 3s\n"))
+    self.assertEqual(first.wait(timeout=10), CANCELLED)
+    self.assertRegex(first.stderr.read().splitlines()[-1], r"^heavy-run: cancelled by tester after waiting \d+s \(entry 1\); the command did not run$")
+    self.assertFalse((self.work / "ran-first").exists(), "the cancelled command ran")
+    cancelled = [event for event in self.events(first.pid) if event["event"] == "cancel"]
+    self.assertEqual([(event["entry"], event["by"]) for event in cancelled], [(1, "tester")])
+    self.assertEqual(self.queue(), ["queue-2.lock"])
+    gone = self.cancel(1, agent="tester")
+    self.assertEqual((gone.returncode, gone.stdout), (1, ""))
+    self.assertEqual(gone.stderr, "heavy-run: no entry 1 in line: heavy-run --status lists the entries (a run of a heavy-run older than the queue has none, and ends only with its process)\n")
+
+  def test_another_agent_s_entry_is_refused_and_says_whose_it_is(self):
+    self.holder("sleep 30", cores=4)
+    named = self.waiter("touch ran", environment={"AGENT_NAME": "tester"}, cores=4)
+    unnamed = self.waiter("touch ran", cores=4)
+    for entry, agent, message in (
+      (1, "other", "entry 1 is tester's (sh -c 'touch ran'), not yours (other): only the agent that queued a run cancels it"),
+      (1, None, "entry 1 is tester's (sh -c 'touch ran'), not yours (no agent name): only the agent that queued a run cancels it"),
+      (2, "other", "entry 2 was queued with no agent name (sh -c 'touch ran'), not by you (other): only the agent that queued a run cancels it"),
+    ):
+      with self.subTest(entry=entry, agent=agent):
+        result = self.cancel(entry, agent=agent)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", f"heavy-run: {message}\n"))
+    self.assertEqual(self.queue(), ["queue-1.lock", "queue-2.lock"])
+    self.assertEqual((named.poll(), unnamed.poll()), (None, None), "a refused cancel ended a run")
+    self.assertEqual([event for event in self.events() if event["event"] == "cancel"], [])
+    # With no agent name on either side (the owner's own terminal), the entry is the caller's
+    self.assertEqual(self.cancel(2).returncode, 0)
+    self.assertEqual(unnamed.wait(timeout=10), CANCELLED)
+    self.assertRegex(unnamed.stderr.read().splitlines()[-1], r"^heavy-run: cancelled from a terminal with no agent name after waiting \d+s \(entry 2\); the command did not run$")
+
+  def test_a_run_that_already_holds_a_slot_is_refused_and_keeps_running(self):
+    self.holder("sleep 1", cores=4)
+    waiter = self.waiter("touch got-slot; sleep 30", environment={"AGENT_NAME": "tester"}, cores=4)
+    self.started(waiter, "got-slot")
+    result = self.cancel(1, agent="tester")
+    self.assertEqual((result.returncode, result.stdout), (1, ""))
+    self.assertEqual(result.stderr, "heavy-run: entry 1 already holds slot 1 (sh -c 'touch got-slot; sleep 30'): it keeps running\n")
+    self.assertIsNone(waiter.poll(), "the run ended")
+
+  def test_cancel_of_a_machine_that_never_ran_one_writes_nothing(self):
+    result = self.cancel(3)
+    self.assertEqual(result.returncode, 1)
+    self.assertRegex(result.stderr, r"^heavy-run: no entry 3 in line: ")
+    self.assertFalse((self.state / "heavy-run").exists())
 
   def test_the_doc_shows_the_table_the_script_prints(self):
     table = subprocess.run([SCRIPT, "--table"], capture_output=True, text=True, env=self.environment)

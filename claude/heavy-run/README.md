@@ -22,6 +22,9 @@ heavy-run --history --since 6h
 
 # Let the cluster ceiling climb to 4 scene clusters again, after 3 overloads in a row banned it
 heavy-run --unban 4
+
+# Take a run of your own out of the line, by the entry --status shows
+heavy-run --cancel 3
 ```
 
 A run that gets a slot at once prints nothing of its own. A run that waits says why on stderr, in one line, and again only when the reason changes:
@@ -68,7 +71,7 @@ Readings:
   last grant            2s ago                   under 90s ago, with a slot held: no new slot  <- decides
 ```
 
-`<- decides` marks the readings that give the number of slots, and the last grant or the memory reserved when it is what makes a run wait. With runs waiting, a `Waiting: <n>` block after the slots lists them in their order, as `place 1: gilgamesh, pid 4242, 1m29s, make docs-build (suite)`. `heavy-run --status -- <command>` reads the clusters and the memory reserved for that command's class.
+`<- decides` marks the readings that give the number of slots, and the last grant or the memory reserved when it is what makes a run wait. With runs waiting, a `Waiting: <n>` block after the slots lists them in their order, each with the entry `--cancel` takes, as `place 1, entry 3: gilgamesh, pid 4242, 1m29s, make docs-build (/home/user/git/repo), suite`. `heavy-run --status -- <command>` reads the clusters and the memory reserved for that command's class.
 
 ## The history
 
@@ -239,6 +242,9 @@ A run that cannot start at once takes a ticket, the next number, and from then o
 - **Each waiting run says what it read:** at each reading it writes in its file when it first asked, when it last asked, its poll, its class and the slots its own readings gave. A run in line is judged by its own readings, since a session's may differ (a call it cannot read): a run never waits for one that, by what it reads, could not start.
 - **A place is an `flock`,** on `queue-<ticket>.lock` in the state folder, as a slot is: the kernel drops it when the run dies, and the next run that asks removes the file. A run leaves the line with its slot or when `--max-wait` passes. A process that is stopped keeps its lock and stops asking, so after 60 seconds past its poll it holds no place until it asks again.
 - **Inside a heavy run,** another `heavy-run` runs at once, before any line.
+- **`heavy-run --cancel <entry>` takes a run out of the line.** The entry is the ticket, which `--status` shows next to each place and which names one run while it waits or holds a slot. The run is out of the line at once, so the ones behind it move up; its process reads the cancel at its next reading (within its `--poll`, 5 seconds), says `heavy-run: cancelled by enkidu after waiting 2m10s (entry 3); the command did not run` and exits 79 without starting its command. `--cancel` prints `Cancelled entry 3: enkidu, pid 4242, make docs-build (/home/user/git/repo), waited 2m10s; it ends at its next reading, within 5s` and exits 0, or says why on stderr and exits 1.
+- **Only the agent that queued a run cancels it:** the caller's `AGENT_NAME` must be the one in the entry's record, and with no name on either side (the owner's own terminal) the entry is the caller's. Another's entry is refused with whose it is: `entry 3 is enkidu's (make docs-build), not yours (gilgamesh): only the agent that queued a run cancels it`. It is a check against a mistake, not against intent: the name is an environment variable, and every session runs as the same user, who can end any process.
+- **Only a run that still waits is cancelled,** decided under the gate, where a run also gets its slot: an entry still in line has no slot, and its run reads the cancel under the same gate before it could take one. A run that already has its slot is refused and keeps running (`entry 3 already holds slot 2 (make docs-build): it keeps running`), and an entry that is not there says so (`no entry 3 in line: ...`). A run of an older `heavy-run` has no entry, so it cannot be cancelled this way.
 - **The settle time still holds everyone:** the first in line waits for it as any run does, and the ones behind wait for the settle time of its grant while its run lasts.
 - **An older `heavy-run`** (one started before the queue, still waiting) takes no ticket: it takes a free slot when it reads first, as before, and the runs in line do not wait for it. The files are the same but for `queue-*.lock`, which it does not read, and a `place` in the events.
 
@@ -253,7 +259,7 @@ A slot is an exclusive `flock` on `${XDG_STATE_HOME:-~/.local/state}/heavy-run/s
 - **Inside a heavy run,** another `heavy-run` runs at once (`HEAVY_RUN_SLOT` is set for the command): a Makefile that calls it does not wait for its own parent.
 - **A lock taken with `flock`:** a slot file may be a symbolic link to an older lock file. A plain `flock <that file> <command>` then holds that slot, and a run in that slot holds the old lock, so sessions move from the old lock to `heavy-run` one at a time: `ln --symbolic <old lock> ~/.local/state/heavy-run/slot-1.lock`, removed once no session uses the old lock. While a plain `flock` holds that slot, `heavy-run` grants no other one (the settle time).
 
-Exit codes: the command's own; 75 when `--max-wait` passed with no slot and 73 when the state folder cannot be written, and in both the command did not run.
+Exit codes: the command's own; 75 when `--max-wait` passed with no slot, 79 when the run was cancelled in the line (`heavy-run --cancel`) and 73 when the state folder cannot be written, and in all three the command did not run. A command may exit with any of these itself; the line on stderr (`gave up after`, `cancelled by`) is heavy-run's own.
 
 ## The guard
 

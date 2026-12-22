@@ -17,7 +17,7 @@ A hook is matched by its command inside the groups of the same event and matcher
 
 ## After a change to `claude/settings.json`
 
-Once it is on `main` and the main clone is pulled, the next session's `SessionStart` warns that an entry is missing; run `claude-settings-sync sync`. Claude Code picks up a hook added to the settings file in the sessions already running.
+Once it is on `main` and the main clone is pulled, the next session's `SessionStart` warns that an entry is missing; run `claude-settings-sync sync`. Claude Code picks up a hook added to the settings file in the sessions already running. It applies a changed `env` to them too. Values of `env` are taken literally (no `${HOME}`): the path of the session's git hooks starts with `~/`, which git itself expands.
 
 ## Machine effects
 

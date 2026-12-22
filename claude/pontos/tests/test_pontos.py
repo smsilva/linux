@@ -51,9 +51,13 @@ class Guard(unittest.TestCase):
   def setUp(self):
     self.root = pathlib.Path(tempfile.mkdtemp())
 
-  def guard(self, tool, tool_input, cwd):
+  def guard(self, tool, tool_input, cwd, hooks=None):
+    """hooks: the core.hooksPath of the session's environment; None is a session opened before claude-git-hooks."""
     data = json.dumps({"tool_name": tool, "tool_input": tool_input, "cwd": str(cwd)})
-    return subprocess.run([sys.executable, str(BIN / "claude-guard-main-clone")], input=data, capture_output=True, text=True)
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_CONFIG_")}
+    if hooks:
+      environment.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.hooksPath", GIT_CONFIG_VALUE_0=str(hooks))
+    return subprocess.run([sys.executable, str(BIN / "claude-guard-main-clone")], input=data, capture_output=True, text=True, env=environment)
 
   def test_an_edit_in_the_main_clone_is_refused_with_how_to_make_a_worktree(self):
     main, _ = repository(self.root, "git@github.com:smsilva/linux.git")
@@ -73,6 +77,34 @@ class Guard(unittest.TestCase):
     self.assertEqual(self.guard("Bash", {"command": f"git -C {worktree} commit --message x"}, main).returncode, 0)
     self.assertEqual(self.guard("Bash", {"command": f"cd {worktree} && git commit --message x"}, main).returncode, 0)
     self.assertEqual(self.guard("Bash", {"command": "git log --oneline"}, main).returncode, 0)
+
+  def test_with_the_commit_hook_active_the_text_of_a_command_is_not_read(self):
+    main, worktree = repository(self.root, "git@github.com:smsilva/linux.git")
+    scratch = self.root / "scratchpad"
+    commands = {
+      "variable in -C": f'dir={worktree}\ngit -C "${{dir}}" commit --message x',
+      "heredoc": f"cat > {scratch}/P.md <<'EOF'\nrun git commit here\nEOF",
+      "quotes": "gh issue comment 1 --body 'the git commit was refused'",
+      "path": f"git -C {main} worktree add ../repo-130-commit-hook -b fix/130-commit-hook",
+      "#263": f"mkdir -p {scratch}/ci && cd {scratch}/ci && cat > P.md <<'EOF'\ngit commit\nEOF",
+    }
+    for name, command in commands.items():
+      with self.subTest(name):
+        self.assertEqual(self.guard("Bash", {"command": command}, main, BIN / "claude-git-hooks").returncode, 0)
+
+  def test_the_old_check_stays_when_the_hooks_path_is_not_the_commit_hook(self):
+    main, _ = repository(self.root, "git@github.com:smsilva/linux.git")
+    for hooks in (None, self.root / "missing", self.root):
+      with self.subTest(str(hooks)):
+        done = self.guard("Bash", {"command": "git commit --message x"}, main, hooks)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("is the main clone of smsilva/linux", done.stderr)
+
+  def test_an_edit_in_the_main_clone_is_refused_with_the_commit_hook_active(self):
+    main, _ = repository(self.root, "git@github.com:smsilva/linux.git")
+    done = self.guard("Edit", {"file_path": str(main / "README.md")}, main, BIN / "claude-git-hooks")
+    self.assertEqual(done.returncode, 2)
+    self.assertIn("is the main clone of smsilva/linux", done.stderr)
 
   def test_a_repository_of_someone_else_is_left_alone(self):
     main, _ = repository(self.root, "git@github.com:someone/else.git")

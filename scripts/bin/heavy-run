@@ -3,7 +3,8 @@
 
   heavy-run <command...>   run the command once it holds a slot; until then wait, saying why on stderr in one line
   heavy-run --status       the slots now, who holds them, and each reading with the rule it triggered
-  heavy-run --status -- <command...>   the same, for a run of that command's class (scene, suite or small)
+  heavy-run --status --output table   the slots and the runs that wait, as two tables, without the readings
+  heavy-run --status -- <command...>   the same as --status, for a run of that command's class (scene, suite or small)
   heavy-run --table        the decision table, as claude/heavy-run/README.md shows it
   heavy-run --history [--since <duration>]   the decisions recorded: when the slots were fewer, why, and the waits
   heavy-run --unban <clusters>   lift a number of scene clusters banned after overloads in a row
@@ -30,6 +31,7 @@ Examples:
   heavy-run make test
   heavy-run --max-wait 600 -- make lint test
   heavy-run --status
+  heavy-run --status --output table
   heavy-run --status --reading load=62 --reading call=yes
   heavy-run --history --since 6h
   heavy-run --cancel 3
@@ -1459,7 +1461,32 @@ def banned_since(clusters):
   return "" if when is None else datetime.datetime.fromtimestamp(when).strftime(" since %Y-%m-%d %H:%M")
 
 
-def status(given, settle_seconds, kind=SMALL):
+def aligned(heading, rows):
+  """The rows under their heading, each column as wide as its widest cell."""
+  widths = [max(len(row[column]) for row in [heading, *rows]) for column in range(len(heading))]
+  return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in [heading, *rows])
+
+
+def print_tables(held, line, now):
+  """--status --output table: who holds each slot, then who waits, in the order of the line."""
+  def cells(record):
+    folder = shown(os.path.basename(str(record.get("cwd"))), 48)
+    return shown(record.get("command"), 60), folder, record_class(record) or "unknown"
+
+  slots = [
+    (str(number), who(record), *cells(record), since(record)) if record else (str(number), "-", "held outside heavy-run", "-", "-", "?")
+    for number, record in sorted(held.items())
+  ]
+  if slots:
+    print("\n" + aligned(("SLOT", "AGENT", "RUNS", "FOLDER", "CLASS", "FOR"), slots))
+  if not line:
+    print(("\n" if slots else "") + "Waiting: 0")
+    return
+  places = [(str(place), str(waiter["ticket"]), who(waiter), *cells(waiter), standing(waiter, now)) for place, waiter in enumerate(line, 1)]
+  print("\n" + aligned(("PLACE", "ENTRY", "AGENT", "WAITS TO RUN", "FOLDER", "CLASS", "FOR"), places))
+
+
+def status(given, settle_seconds, kind=SMALL, output="text"):
   measured = readings(given)
   held, last_grant, line = {}, None, []
   if STATE.is_dir():
@@ -1484,6 +1511,9 @@ def status(given, settle_seconds, kind=SMALL):
   if banned:
     print(f"Warning: {banned} scene clusters banned{banned_since(banned)} after {BAN_FAILURES} overloads in a row: "
           f"the cluster limit stays under {banned} (heavy-run --unban {banned} to try it again)")
+  if output == "table":
+    print_tables(held, line, now)
+    return 0
   for number, record in sorted(held.items()):
     if record:
       name = f"{who(record)}, pid {record.get('pid')}" if record.get("holder") else who(record)
@@ -1689,6 +1719,7 @@ def lead(command):
 def main():
   parser = argparse.ArgumentParser(prog="heavy-run", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--status", action="store_true", help="print the slots now, who holds them, and each reading with the rule it triggered")
+  parser.add_argument("-o", "--output", choices=("text", "table"), help="with --status: text (default), or table, who holds each slot and who waits, as two tables without the readings")
   parser.add_argument("--table", action="store_true", help="print the decision table in markdown")
   parser.add_argument("--history", action="store_true", help="print the decisions recorded in the events log: when the slots were fewer, why, and how long each run waited and held its slot")
   parser.add_argument("--unban", type=int, metavar="<clusters>", help="take a banned number of scene clusters off, so the cluster ceiling may climb to it again")
@@ -1706,6 +1737,8 @@ def main():
   parser.add_argument("command", nargs=argparse.REMAINDER, metavar="<command>", help="the heavy command and its arguments")
   arguments = parser.parse_args()
   given = dict(arguments.reading)
+  if arguments.output and not arguments.status:
+    parser.error("--output goes with --status")
 
   if arguments.table:
     print(table())
@@ -1718,7 +1751,7 @@ def main():
     return cancel(arguments.cancel)
   command = arguments.command[1:] if arguments.command[:1] == ["--"] else arguments.command
   if arguments.status:
-    return status(given, arguments.settle, classify(command))
+    return status(given, arguments.settle, classify(command), arguments.output or "text")
   if not command:
     parser.error("a command to run, --status or --table")
   if arguments.lead:

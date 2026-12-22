@@ -14,6 +14,9 @@ heavy-run --max-wait 600 -- make lint test
 # The slots now, who holds them, and each reading with the rule it triggered
 heavy-run --status
 
+# Who holds each slot and who waits, in order, as two tables without the readings
+heavy-run --status --output table
+
 # What the table says for readings you give instead of measuring
 heavy-run --status --reading load=62 --reading call=yes
 

@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -442,6 +443,65 @@ class Reservations(unittest.TestCase):
     }
     self.assertEqual(self.heavy_run.reserved(held, now), 12.0)
     self.assertEqual(self.heavy_run.reserved({}, now), 0.0)
+
+
+class Line(unittest.TestCase):
+  """The queue: a run yields to each run that asked earlier and could take a slot now (ahead, pure)."""
+
+  NOW = 100000.0
+
+  @classmethod
+  def setUpClass(cls):
+    cls.heavy_run = load()
+
+  def waiter(self, ticket=1, kind="small", slots=2, waited=30.0, seen=1.0, poll=5.0):
+    return {"ticket": ticket, "pid": 4000 + ticket, "class": kind, "slots": slots, "asked": self.NOW - waited, "seen": self.NOW - seen, "poll": poll}
+
+  def ahead(self, *earlier, held=1, available=60.0, reserved=0.0, total=32.0):
+    found = self.heavy_run.ahead(list(earlier), held, available, total, reserved, self.NOW)
+    return found and found["ticket"]
+
+  def test_the_bounds(self):
+    self.assertEqual((self.heavy_run.QUEUE_STALE, self.heavy_run.PASS_SECONDS), (60, 600))
+
+  def test_a_run_yields_to_the_first_earlier_run_that_could_take_a_slot(self):
+    self.assertIsNone(self.ahead())
+    self.assertEqual(self.ahead(self.waiter(1)), 1)
+    self.assertEqual(self.ahead(self.waiter(1), self.waiter(2)), 1)
+
+  def test_an_earlier_run_with_no_slot_free_by_its_own_reading_is_passed(self):
+    # A scene over the cluster limit reads 0 slots, one whose call cannot be read 1: the runs behind them go on
+    self.assertIsNone(self.ahead(self.waiter(1, kind="scene", slots=0)))
+    self.assertIsNone(self.ahead(self.waiter(1, slots=1), held=1))
+    self.assertEqual(self.ahead(self.waiter(1, slots=1), held=0), 1, "it has a slot again once none is held")
+    self.assertEqual(self.ahead(self.waiter(1, kind="scene", slots=0), self.waiter(2)), 2, "the next one in line still comes first")
+
+  def test_an_earlier_run_whose_reservation_does_not_fit_is_passed_for_10_minutes(self):
+    # 32 GiB, floor 6.4: 30% is 9.6 GiB, less 0.5 reserved; a scene's 4.0 leave 5.1 (held), a small command's 0.5 fit
+    scene = self.waiter(1, kind="scene", waited=599.0)
+    self.assertIsNone(self.ahead(scene, available=30.0, reserved=0.5))
+    self.assertEqual(self.ahead(self.waiter(1, waited=599.0), available=30.0, reserved=0.5), 1, "a small command fits: it comes first")
+
+  def test_after_10_minutes_the_reservations_no_longer_count_against_an_earlier_run(self):
+    # 36% is 11.5 GiB: with 2.0 reserved a scene's 4.0 leave 5.5 (held); with nothing reserved 7.5 (it fits)
+    self.assertIsNone(self.ahead(self.waiter(1, kind="scene", waited=599.0), available=36.0, reserved=2.0))
+    self.assertEqual(self.ahead(self.waiter(1, kind="scene", waited=600.0), available=36.0, reserved=2.0), 1)
+    # 30%: not even with nothing reserved (5.6), so the memory in use keeps it out and the runs behind it go on
+    self.assertIsNone(self.ahead(self.waiter(1, kind="scene", waited=3600.0), available=30.0, reserved=2.0))
+
+  def test_an_earlier_run_that_stopped_asking_holds_no_place(self):
+    self.assertEqual(self.ahead(self.waiter(1, seen=64.9)), 1)
+    self.assertIsNone(self.ahead(self.waiter(1, seen=65.0)), "60 seconds and its poll of 5 without asking")
+    self.assertEqual(self.ahead(self.waiter(1, seen=65.0, poll=30.0)), 1, "a longer poll is given its time")
+
+  def test_a_record_it_cannot_read_holds_no_place(self):
+    for broken in ({"ticket": 1}, {**self.waiter(1), "seen": "soon"}, {**self.waiter(1), "slots": None}, {**self.waiter(1), "slots": True}):
+      with self.subTest(broken=broken):
+        self.assertIsNone(self.heavy_run.ahead([broken], 1, 60.0, 32.0, 0.0, self.NOW))
+    self.assertEqual(self.ahead({**self.waiter(1), "class": "other", "asked": None}), 1, "an unknown class counts as a suite")
+
+  def test_an_unknown_memory_never_passes_an_earlier_run(self):
+    self.assertEqual(self.heavy_run.ahead([self.waiter(1, kind="scene")], 1, None, None, 9.0, self.NOW)["ticket"], 1)
 
 
 class Learning(unittest.TestCase):
@@ -1548,6 +1608,104 @@ class Runs(unittest.TestCase):
     self.assertEqual(subprocess.run(probe).returncode, 0, "the old lock stayed held after the run")
 
   # --- The doc ---
+
+  # --- The queue: a run that waits is never overtaken by one that asked later and could wait ---
+
+  def queue(self):
+    return sorted(path.name for path in (self.state / "heavy-run").glob("queue-*.lock"))
+
+  def waiter(self, script, *arguments, settle=0, name=(), **changes):
+    """A heavy-run in the background that has said why it waits (its wait is in the events log)."""
+    process = subprocess.Popen(
+      [SCRIPT, *self.readings(**changes), *self.settle(settle), "--poll", "0.1", *arguments, "--", "sh", "-c", script, *name],
+      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=self.work, env=self.environment, start_new_session=True,
+    )
+    self.addCleanup(self.stop, process)
+    for _ in range(100):
+      if any(event["event"] in ("wait", "pause") for event in self.events(process.pid)):
+        return process
+      time.sleep(0.05)
+    self.fail("the run did not get to wait")
+
+  def order(self):
+    return (self.work / "order").read_text().split()
+
+  def test_a_waiting_run_is_not_overtaken_by_runs_that_asked_later(self):
+    # The starvation of 2026-12-22: a slot held, a run waiting for the settle time, and later runs that took the free
+    # slot first, each grant starting the settle time again. Here the later runs have a shorter settle time, so
+    # without the queue they always win.
+    self.holder("sleep 30")
+    waiter = self.waiter("echo waiter >> order", settle=3)
+    began = time.monotonic()
+    later = [self.heavy_run("--poll", "0.1", "--", "sh", "-c", f"echo later-{number} >> order", settle=0.5) for number in (1, 2)]
+    self.assertEqual(waiter.wait(timeout=10), 0)
+    self.assertEqual([result.returncode for result in later], [0, 0])
+    self.assertEqual(self.order(), ["waiter", "later-1", "later-2"])
+    self.assertLess(time.monotonic() - began, 10)
+    self.assertRegex(
+      later[0].stderr,
+      rf"; no new slot because earlier run pid {waiter.pid} \(sh -c 'echo waiter >> order', waiting \ds\) "
+      r"\(asked first and a slot is free for it: no new slot\); place 2 in line\n",
+    )
+    self.assertEqual(self.queue(), [], "a run that got its slot left its place in line behind")
+    grant = [event for event in self.events(waiter.pid) if event["event"] == "grant"][0]
+    self.assertEqual(grant["place"], 1)
+
+  def test_a_scene_over_the_cluster_limit_lets_the_runs_behind_it_go(self):
+    self.holder("sleep 30")
+    scene = self.waiter("echo scene >> order", name=["test/e2e/first"], clusters=3)
+    result = self.heavy_run("--max-wait", "0", "--", "sh", "-c", "echo small >> order", clusters=3)
+    self.assertEqual((result.returncode, result.stderr), (0, ""))
+    self.assertEqual(self.order(), ["small"])
+    self.assertIsNone(scene.poll(), "the scene ran over the cluster limit")
+
+  def test_a_run_whose_reservation_does_not_fit_lets_a_smaller_one_behind_it_go(self):
+    # 30% of 32 GiB less the holder's 0.5: a scene's 4.0 would leave 5.1, under the floor of 6.4; a small command fits
+    self.holder("sleep 30")
+    scene = self.waiter("echo scene >> order", name=["test/e2e/first"], memory_available=30.0)
+    result = self.heavy_run("--max-wait", "0", "--", "sh", "-c", "echo small >> order", memory_available=30.0)
+    self.assertEqual((result.returncode, result.stderr), (0, ""))
+    self.assertIsNone(scene.poll(), "the scene ran with no room for its reservation")
+
+  def test_a_killed_waiter_leaves_no_place_taken(self):
+    self.holder("sleep 30")
+    waiter = self.waiter("echo waiter >> order", settle=30)
+    self.assertEqual(self.queue(), ["queue-1.lock"])
+    self.stop(waiter)
+    self.assertEqual(self.queue(), ["queue-1.lock"], "SIGKILL leaves its file, with no lock on it")
+    result = self.heavy_run("--max-wait", "0", "--", "echo", "next")
+    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "next\n", ""))
+    self.assertEqual(self.queue(), [])
+
+  def test_a_run_that_gives_up_leaves_the_line(self):
+    self.holder("sleep 30", cores=4)
+    result = self.heavy_run("--max-wait", "0.3", "--poll", "0.1", "--", "touch", "ran", cores=4)
+    self.assertEqual(result.returncode, GAVE_UP)
+    self.assertEqual(self.queue(), [])
+
+  def test_inside_a_heavy_run_another_one_never_joins_the_line(self):
+    # One slot, held by the outer run, and a run waiting for it: the inner one runs at once, ahead of the line
+    inner = shlex.join([str(SCRIPT), *self.readings(cores=4), "--", "sh", "-c", "echo inner >> order"])
+    self.holder(f"while ! test -e go; do sleep 0.05; done; {inner}", cores=4)
+    waiter = self.waiter("echo waiter >> order", cores=4)
+    (self.work / "go").touch()
+    self.assertEqual(waiter.wait(timeout=10), 0)
+    self.assertEqual(self.order(), ["inner", "waiter"])
+
+  def test_status_and_the_waiting_line_show_the_place_in_line(self):
+    self.holder("sleep 30", cores=4)
+    first = self.waiter("true", cores=4)
+    second = self.waiter("true", cores=4)
+    lines = self.heavy_run("--status", cores=4).stdout.splitlines()
+    self.assertEqual(lines[0], "Slots: 1 now, 1 held")
+    self.assertEqual(lines[2], "Waiting: 2")
+    self.assertRegex(lines[3], rf"^  place 1: pid {first.pid}, \d+s, sh -c true \(small\)$")
+    self.assertRegex(lines[4], rf"^  place 2: pid {second.pid}, \d+s, sh -c true \(small\)$")
+    self.assertEqual(lines[5], "Readings:")
+    os.killpg(second.pid, signal.SIGKILL)
+    self.assertRegex(second.communicate()[1], r"; 1 slot because window forecast 75\.0% \(50% to 100%: base stays 1\); place 2 in line\n$")
+    os.killpg(first.pid, signal.SIGKILL)
+    self.assertNotIn("in line", first.communicate()[1], "the first in line has nobody ahead to name")
 
   def test_the_doc_shows_the_table_the_script_prints(self):
     table = subprocess.run([SCRIPT, "--table"], capture_output=True, text=True, env=self.environment)

@@ -38,6 +38,12 @@ heavy-run: waiting: 1 of 2 slots held by enkidu (sleep 100, 3s); no new slot bec
 heavy-run: running in slot 2 after 1m27s
 ```
 
+The runs that wait stand in line ([the queue](#the-queue)): one that asked later says who it waits for and its place.
+
+```text
+heavy-run: waiting: 1 of 2 slots held by enkidu (sleep 100, 1m31s); no new slot because earlier run gilgamesh (make docs-build, waiting 1m29s) (asked first and a slot is free for it: no new slot); place 2 in line
+```
+
 `heavy-run --status`, in those 90 seconds:
 
 ```text
@@ -62,7 +68,7 @@ Readings:
   last grant            2s ago                   under 90s ago, with a slot held: no new slot  <- decides
 ```
 
-`<- decides` marks the readings that give the number of slots, and the last grant or the memory reserved when it is what makes a run wait. `heavy-run --status -- <command>` reads the clusters and the memory reserved for that command's class.
+`<- decides` marks the readings that give the number of slots, and the last grant or the memory reserved when it is what makes a run wait. With runs waiting, a `Waiting: <n>` block after the slots lists them in their order, as `place 1: gilgamesh, pid 4242, 1m29s, make docs-build (suite)`. `heavy-run --status -- <command>` reads the clusters and the memory reserved for that command's class.
 
 ## The history
 
@@ -223,6 +229,19 @@ heavy-run: waiting: 1 of 2 slots held by pid 4242 (make test-e2e-tenancy, 1m3s);
 - **An unknown memory never holds:** the memory available, unknown, already allows one slot.
 - `heavy-run --status` shows each slot's class and reservation and, in the row `memory reserved`, the sum for a small command, or for the class of the command given after `--` (`heavy-run --status -- make test-e2e-tenancy`).
 
+## The queue
+
+A run that cannot start at once takes a ticket, the next number, and from then on yields to each run with a lower ticket that could take a slot now. Before it, a waiting run that read first took a freed slot, and each grant started the settle time again for everyone: on 2026-12-22 a `make docs-build` waited 15 minutes on an idle machine (load per core 0.3, 1 or 2 of 4 slots held) while another session's short runs, each asked later, took the free slot one after the other.
+
+- **In order of arrival, among the runs that could go.** A run yields to an earlier one that asked within the last 60 seconds past its poll (`QUEUE_STALE`), whose own readings leave a slot free and whose reservation fits the memory. It is a pure function (`ahead` in the script) of the line, the slots held, the memory and the clock. A run that arrives with others waiting is behind all of them, so it gets a slot at once only when none of them could take it.
+- **A run that cannot go for a reason of its own is passed.** A scene over the cluster limit reads 0 slots, and a run whose call cannot be read reads 1: the runs behind them take the slots they cannot. It keeps its ticket, so it comes first again as soon as it could go. The runs that pass a scene held by the cluster limit bring up no cluster, so they are not what keeps it waiting.
+- **A reservation that does not fit is passed for 10 minutes** (`PASS_SECONDS`, the life of a reservation), then the held slots' reservations no longer count against it: the runs behind it wait while their reservations alone would keep it out, and go on while the memory in use keeps it out even with nothing reserved. So a stream of small runs never keeps a scene out with their reservations, and a scene the machine has no memory for never stops the line.
+- **Each waiting run says what it read:** at each reading it writes in its file when it first asked, when it last asked, its poll, its class and the slots its own readings gave. A run in line is judged by its own readings, since a session's may differ (a call it cannot read): a run never waits for one that, by what it reads, could not start.
+- **A place is an `flock`,** on `queue-<ticket>.lock` in the state folder, as a slot is: the kernel drops it when the run dies, and the next run that asks removes the file. A run leaves the line with its slot or when `--max-wait` passes. A process that is stopped keeps its lock and stops asking, so after 60 seconds past its poll it holds no place until it asks again.
+- **Inside a heavy run,** another `heavy-run` runs at once, before any line.
+- **The settle time still holds everyone:** the first in line waits for it as any run does, and the ones behind wait for the settle time of its grant.
+- **An older `heavy-run`** (one started before the queue, still waiting) takes no ticket: it takes a free slot when it reads first, as before, and the runs in line do not wait for it. The files are the same but for `queue-*.lock`, which it does not read, and a `place` in the events.
+
 ## The slots
 
 A slot is an exclusive `flock` on `${XDG_STATE_HOME:-~/.local/state}/heavy-run/slot-<n>.lock`, the kernel's lock that `flock(1)` takes: the kernel drops it when the holder dies, so a killed run never leaves a slot taken. `gate.lock`, next to them, lets one process at a time count the held slots and take one, so two runs never take the last slot together, and `last-grant` keeps the time a slot was last granted.
@@ -233,7 +252,6 @@ A slot is an exclusive `flock` on `${XDG_STATE_HOME:-~/.local/state}/heavy-run/s
 - **Not on Ctrl-C's terminal group:** the command is in a session of its own, so a Ctrl-C reaches heavy-run, which passes it on to the group.
 - **Inside a heavy run,** another `heavy-run` runs at once (`HEAVY_RUN_SLOT` is set for the command): a Makefile that calls it does not wait for its own parent.
 - **A lock taken with `flock`:** a slot file may be a symbolic link to an older lock file. A plain `flock <that file> <command>` then holds that slot, and a run in that slot holds the old lock, so sessions move from the old lock to `heavy-run` one at a time: `ln --symbolic <old lock> ~/.local/state/heavy-run/slot-1.lock`, removed once no session uses the old lock. While a plain `flock` holds that slot, `heavy-run` grants no other one (the settle time).
-- **What it does not do:** keep a queue (the waiting run that reads first takes a freed slot).
 
 Exit codes: the command's own; 75 when `--max-wait` passed with no slot and 73 when the state folder cannot be written, and in both the command did not run.
 

@@ -111,8 +111,34 @@ class StatusLineVerdicts(unittest.TestCase):
   def test_a_5_hour_window_below_70_is_ok_not_push(self):
     self.assertRegex(self.line(10, 2 * HOUR + 15 * 60, 59, 2 * DAY + 12 * HOUR), r"↻ \d\d:\d\d • 18%")
 
+  # 5h with 2h15m left (2h45m gone): 53% ends at 96%, 55% at 100%, 62% at 113%; the week lasts, so any ◷ is the 5-hour one
+  def five_hour(self, used):
+    return self.line(used, 2 * HOUR + 15 * 60, 59, 2 * DAY + 12 * HOUR)
+
   def test_a_5_hour_window_past_95_says_slow(self):
-    self.assertRegex(self.line(62, 2 * HOUR + 15 * 60, 59, 2 * DAY + 12 * HOUR), r"↻ \d\d:\d\d ▼ 113%")
+    self.assertRegex(self.five_hour(53), r"↻ \d\d:\d\d ▼ 96%")
+
+  def test_a_5_hour_window_past_100_says_its_excess_and_when_it_reaches_100(self):
+    # 62% after 2h45m reaches 100% after 4h26m8s; the render may start a second or more after this clock
+    now = time.time()
+    line = self.five_hour(62)
+    runs_out = now - 165 * 60 + 165 * 60 * 100 / 62
+    expected = {time.strftime("%H:%M", time.localtime(runs_out + drift)) for drift in range(0, 61, 10)}
+    self.assertRegex(line, rf"↻ \d\d:\d\d ▼ \+13% ◷ ({'|'.join(expected)}) ")
+
+  def test_the_5_hour_time_of_100_has_the_gray_of_the_reset(self):
+    _, line = status_line(62, 2 * HOUR + 15 * 60, 59, 2 * DAY + 12 * HOUR)
+    self.assertRegex(line, r"\x1b\[38;5;203m▼ \+13% \x1b\[38;5;247m◷ \d\d:\d\d")
+
+  def test_a_5_hour_window_at_100_shows_no_excess_nor_time(self):
+    line = self.five_hour(55)
+    self.assertRegex(line, r"↻ \d\d:\d\d ▼ 100%")
+    self.assertNotIn("◷", line)
+
+  def test_a_5_hour_window_already_used_up_shows_no_time_for_100(self):
+    line = self.five_hour(100)
+    self.assertRegex(line, r"↻ \d\d:\d\d ▼ \+8[12]%")
+    self.assertNotIn("◷", line)
 
   def test_no_5_hour_projection_in_its_first_30_minutes(self):
     line = self.line(3, 4 * HOUR + 40 * 60, 59, 2 * DAY + 12 * HOUR)
@@ -164,13 +190,13 @@ class StatusLineReport(unittest.TestCase):
     self.assertNotIn("--session", arguments)
 
 
-def five_hour_saved(limits):
+def five_hour_saved(limits, used=27.5):
   """The five-hour.json a refresh saves with the limits choice set to limits (None when it saves none), and the line."""
   now = int(time.time())
   reading = {
     "workspace": {"current_dir": "/tmp"}, "model": {"display_name": "Opus 5.5"}, "context_window": {"total_input_tokens": 1000},
     "rate_limits": {
-      "five_hour": {"used_percentage": 27.5, "resets_at": now + 2 * HOUR},
+      "five_hour": {"used_percentage": used, "resets_at": now + 2 * HOUR},
       "seven_day": {"used_percentage": 59, "resets_at": now + 2 * DAY},
     },
   }
@@ -205,6 +231,13 @@ class StatusLineFiveHourSave(unittest.TestCase):
     self.assertIsNotNone(saved["projection_percentage"])
     self.assertEqual(saved["verdict"], "ok")
     self.assertIn("28%", line)
+
+  def test_the_5_hour_projection_past_100_is_saved_whole_while_the_line_shows_its_excess(self):
+    # claude-usage-5h and heavy-run compare the saved figure with 100: 75% after 3h ends at 125%
+    saved, line = five_hour_saved("both", used=75)
+    self.assertEqual(saved["projection_percentage"], 125)
+    self.assertEqual(saved["verdict"], "slow")
+    self.assertIn("▼ +25% ◷", line)
 
 
 def model_segment(effort=None):

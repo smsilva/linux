@@ -70,7 +70,9 @@ The 5-hour window has no push: using up every 5-hour window would use up the wee
 
 - **5 hours:** `used × 5 hours / elapsed`, computed in the script; none in the window's first 30 minutes, when a few minutes would project far too high.
 - **Week:** `claude-usage-forecast --with-percentage` (`used × 7 days / elapsed`); none in the window's first 6 hours; with days off (`~/.config/nereus/usage/days-off`, read by `claude-usage-days-off`, getnereus/nereus#2113), only worked time counts, with the same rules as Nereus.
-- **Week past 100%:** the projection shows only its excess (199% is `+99%`), followed by when the week reaches 100%, in the gray of the reset, as in `▼ +99% ◷ Thu 13:11` (`claude-usage-forecast --with-exhaustion`, computed from the reading itself, days off skipped); no time when the quota lasts until the reset or already ran out.
+- **Past 100%:** in both windows the projection shows only its excess (113% is `+13%`), followed by when the window reaches 100%, in the gray of the reset; no time when the quota lasts until the reset or already ran out.
+  - **5 hours**, as in `▼ +13% ◷ 14:02`: `window start + elapsed × 100 / used`, computed in the script; at exactly 100% there is no time, since it would be the reset's. `five-hour.json` keeps the whole projection (113), which `claude-usage-5h` and `heavy-run` compare with 100.
+  - **Week**, as in `▼ +99% ◷ Thu 13:11`: `claude-usage-forecast --with-exhaustion`, computed from the reading itself, days off skipped.
 
 With the `nereus` CLI installed (getnereus/nereus#1592), the week's projection comes from its cache, `${XDG_STATE_HOME}/nereus/usage/weekly.json` (`figures.forecast`), read with `jq` on every render, and a salmon `!` follows it while `sendFailing` is true. The status line starts `setsid nereus usage report weekly` detached when the reading differs from the cache or the cache is 5 minutes old, at most once a minute; the CLI keeps the same limits, sends to Nereus at most every 5 minutes and backs off on failure. Without `nereus usage`, or before its cache holds the window, `claude-usage-forecast` answers.
 
@@ -89,7 +91,7 @@ Today's goal (`claude-usage-plan --today-goal`) is no longer on the status line;
 | 2 | `branch  git-status` | 234 (#1c1c1c) | omitted if not a git repo |
 | 3 | `✦ Opus 5.5` | 235 (#262626) | model name, gray text |
 | 4 | `94k 31%` | 236 (#303030) | context tokens and their share of the reference; only the percentage carries color |
-| 5 | `2h18m 42% ↻ 14:30 • 61%` | 237 (#3a3a3a) | 5-hour limit and its verdict; omitted when hidden or absent |
+| 5 | `2h18m 42% ↻ 14:30 • 61%` | 237 (#3a3a3a) | 5-hour limit and its verdict, plus `◷ 14:02`, when it reaches 100%, if projected past it; omitted when hidden or absent |
 | 6 | `2d12h 59% ↻ Mon 01:00 • 92%` | 238 (#444444) | weekly limit and its verdict, plus `◷ Thu 13:11`, when it reaches 100%, if projected past it; omitted when hidden or absent |
 
 The gray segments lighten one tone at a time from the branch to the weekly limit. Verdicts stay in the text, not in a colored background: a Powerline separator between a gray segment and a colored one leaves a thin colored edge in this font.

@@ -10,14 +10,14 @@ show_tips() {
 
   Tip: ${this_script_name} opens Claude Code with --permission-mode bypassPermissions and Remote Control on ;)
 
-      ${this_script_name}                 start a new session
-      ${this_script_name} -c              continue the latest session in this folder
-      ${this_script_name} -r              pick a session to resume from a list
-      ${this_script_name} -r <name-or-id> resume that session
-      ${this_script_name} "<prompt>"      start a new session with a first prompt
-      ${this_script_name} -n <name>       start it under that agent name; fails when the name is in use
-      ${this_script_name} --title <words> show it as "<name>: <words>" in the Claude app (Remote Control only)
-      ${this_script_name} -L, --local     start it with Remote Control off (AGENT_REMOTE=false: always off)
+      ${this_script_name}                     start a new session
+      ${this_script_name} -c                  continue the latest session in this folder
+      ${this_script_name} -r                  pick a session to resume from a list
+      ${this_script_name} -r <name-or-id>     resume that session
+      ${this_script_name} "<prompt>"          start a new session with a first prompt
+      ${this_script_name} -n <name>           start it under that agent name; fails when the name is in use
+      ${this_script_name} -t, --title <words> show it as "<name>: <words>" in the Claude app (Remote Control only)
+      ${this_script_name} -L, --local         start it with Remote Control off (AGENT_REMOTE=false: always off)
 
 EOF
 }
@@ -25,9 +25,9 @@ EOF
 # Remote Control is on by default, under the session's name (a name given with --name counts). -L and --local are this
 # script's, Claude Code never sees them; a run with -p or --print has no session to drive. AGENT_REMOTE=false turns it
 # off for a machine or a folder, with no flag to remember. -n and --name are taken here too: the name is reserved with
-# agent-name before Claude Code starts, and the run fails when another session holds it. --title is this script's too:
-# the Claude app shows the session as "<name>: <title>" (the --remote-control name), while the agent name, the address
-# other sessions use, stays one word; a /rename would change that address too.
+# agent-name before Claude Code starts, and the run fails when another session holds it. -t and --title are this
+# script's too: the Claude app shows the session as "<name>: <title>" (the --remote-control name), while the agent name,
+# the address other sessions use, stays one word; a /rename would change that address too.
 remote="true"
 if [[ "${AGENT_REMOTE}" == "false" ]]; then
   remote="false"
@@ -43,13 +43,13 @@ for argument in "${@}"; do
     previous=""
     continue
   fi
-  if [[ "${previous}" == "--title" ]]; then
+  if [[ "${previous}" == "-t" || "${previous}" == "--title" ]]; then
     title="${argument}"
     previous=""
     continue
   fi
   previous="${argument}"
-  if [[ "${argument}" == "-n" || "${argument}" == "--name" || "${argument}" == "--title" ]]; then
+  if [[ "${argument}" == "-n" || "${argument}" == "--name" || "${argument}" == "-t" || "${argument}" == "--title" ]]; then
     continue
   fi
   if [[ "${argument}" == --title=* ]]; then
@@ -73,7 +73,7 @@ if [[ "${previous}" == "-n" || "${previous}" == "--name" ]]; then
   echo "${this_script_name}: ${previous} needs a name" >&2
   exit 1
 fi
-if [[ "${previous}" == "--title" || ( -z "${title//[[:space:]]/}" && "${title}" != "" ) ]]; then
+if [[ "${previous}" == "-t" || "${previous}" == "--title" || ( -z "${title//[[:space:]]/}" && "${title}" != "" ) ]]; then
   echo "${this_script_name}: --title needs a few words" >&2
   exit 1
 fi

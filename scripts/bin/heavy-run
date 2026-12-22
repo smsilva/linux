@@ -7,6 +7,7 @@
   heavy-run --table        the decision table, as claude/heavy-run/README.md shows it
   heavy-run --history [--since <duration>]   the decisions recorded: when the slots were fewer, why, and the waits
   heavy-run --unban <clusters>   lift a number of scene clusters banned after overloads in a row
+  heavy-run --cancel <entry>     take a run of your own out of the line, by the entry --status shows; it ends by itself
 
 How many slots there are is a pure function of the readings (decide): the cores, the forecast of Claude's 5-hour usage
 window, the weekly window's reset and forecast, the load average, the memory available, the kernel's pressure stall information, a call in progress and, for a scene, the scene clusters against a limit that follows the memory and a ceiling learned from the scenes' runs. The
@@ -20,8 +21,9 @@ the holder dies, so a killed run never leaves a slot taken. A place in line is o
 killed run leaves as well. The time of the last grant is in last-grant, next to them,
 and every decision (grant, wait, pause, release, timeout) is one JSON line of events.jsonl, which --history reads.
 
-Exit codes: the command's own; 75 when --max-wait passed with no slot, 73 when the state folder cannot be written (the
-command did not run in either case).
+Exit codes: the command's own; 75 when --max-wait passed with no slot, 79 when the run was cancelled in the line, 73
+when the state folder cannot be written (the command did not run in any of them). --cancel exits 0 when the entry is
+cancelled and 1 when it is refused.
 
 Examples:
 
@@ -30,6 +32,7 @@ Examples:
   heavy-run --status
   heavy-run --status --reading load=62 --reading call=yes
   heavy-run --history --since 6h
+  heavy-run --cancel 3
 """
 
 import argparse
@@ -68,6 +71,7 @@ EVENTS_BYTES = 5 * 1024 * 1024
 INSIDE = "HEAVY_RUN_SLOT"  # set for the command: a heavy-run started inside it is covered by its slot
 GAVE_UP = 75               # EX_TEMPFAIL
 NO_STATE = 73              # EX_CANTCREAT
+CANCELLED = 79             # cancelled in the line (heavy-run --cancel): past sysexits.h, so none of its meanings
 PR_SET_PDEATHSIG = 1       # prctl(2): the signal a process gets when its parent dies
 # When heavy-run dies, the command's group gets SIGTERM and, this many seconds later, SIGKILL: time for a scene's own
 # trap to delete its cluster. HEAVY_RUN_LEAD_GRACE changes it, for tests.
@@ -1182,9 +1186,10 @@ def queue_file(ticket):
   return STATE / f"queue-{ticket}.lock"
 
 
-def waiting():
+def waiting(cancelled=False):
   """Under the gate: the runs in line, in their order: each one's record with its ticket. A place is an flock, as a
-  slot is, so the kernel drops it with its run; the file of a run that died is removed here."""
+  slot is, so the kernel drops it with its run; the file of a run that died is removed here. A cancelled run is out
+  of the line from its cancel on, though its process ends at its next reading: it is listed only when asked for."""
   line = []
   for path in STATE.glob("queue-*.lock"):
     ticket = path.name[len("queue-"):-len(".lock")]
@@ -1196,15 +1201,19 @@ def waiting():
         path.unlink()
       handle.close()
     else:
-      line.append({**(read_record(path) or {}), "ticket": int(ticket)})
+      record = read_record(path) or {}
+      if cancelled or not record.get("cancelled"):
+        line.append({**record, "ticket": int(ticket)})
   return sorted(line, key=lambda waiter: waiter["ticket"])
 
 
-def stand(place, line, record):
+def stand(place, line, held, record):
   """Under the gate: this run's place in line, as its ticket and the lock on it: taken at its first wait, the ticket
-  after the last one in line, and its record written again at each one, which is what the runs behind it read."""
+  after the last one in line and after those of the runs that hold a slot (an entry names one run while it lasts),
+  and its record written again at each one, which is what the runs behind it read."""
   if place is None:
-    ticket, handle = max((waiter["ticket"] for waiter in line), default=0), None
+    entries = [holder.get("entry") for holder in held.values() if holder and is_number(holder.get("entry"))]
+    ticket, handle = max([waiter["ticket"] for waiter in line] + entries, default=0), None
     while handle is None:
       ticket += 1
       handle = try_lock(queue_file(ticket))
@@ -1223,6 +1232,57 @@ def leave(place):
     with contextlib.suppress(OSError):
       queue_file(place[0]).unlink()
     place[1].close()
+
+
+def cancelled_by(place):
+  """Under the gate: who cancelled this run in the line, as {"by": <the agent's name, or None>}; None when no one did."""
+  try:
+    place[1].seek(0)
+    record = json.loads(place[1].read())
+  except (OSError, ValueError):
+    return None
+  order = record.get("cancelled") if isinstance(record, dict) else None
+  return order if isinstance(order, dict) else None
+
+
+def cancel(entry):
+  """Takes a waiting run out of the line, by the entry --status shows, when the caller is the agent that queued it (the
+  same AGENT_NAME, or none on both sides). Decided under the gate: an entry still in line has no slot, and its run
+  reads the cancel and takes a slot, or writes its record again, under one taking of the gate (wait_for_slot), so a
+  cancel written here is read before that run can do either."""
+  caller = os.environ.get("AGENT_NAME") or None
+  none = f"no entry {entry} in line: heavy-run --status lists the entries (a run of a heavy-run older than the queue has none, and ends only with its process)"
+  if not STATE.is_dir():
+    say(none)
+    return 1
+  with gate():
+    waiter = next((waiter for waiter in waiting(cancelled=True) if waiter["ticket"] == entry), None)
+    if waiter is None:
+      for number, record in sorted(held_slots().items()):
+        if record and record.get("entry") == entry:
+          say(f"entry {entry} already holds slot {number} ({shown(record.get('command'))}): it keeps running")
+          return 1
+      say(none)
+      return 1
+    if not is_number(waiter.get("pid")):
+      say(f"entry {entry} has no record heavy-run can read (a lock taken outside it): nothing to cancel")
+      return 1
+    poll = waiter.get("poll")
+    within = "it ends at its next reading" + (f", within {poll:g}s" if is_number(poll) else "")
+    if waiter.get("cancelled"):
+      print(f"Entry {entry} is already cancelled: {within}")
+      return 0
+    owner, command = waiter.get("holder") or None, shown(waiter.get("command"))
+    if owner != caller:
+      mine = shown(caller, 40) if caller else "no agent name"
+      whose = f"is {shown(owner, 40)}'s ({command}), not yours ({mine})" if owner else f"was queued with no agent name ({command}), not by you ({mine})"
+      say(f"entry {entry} {whose}: only the agent that queued a run cancels it")
+      return 1
+    record = {name: value for name, value in waiter.items() if name != "ticket"}
+    queue_file(entry).write_text(json.dumps({**record, "cancelled": {"by": caller}}))
+    name = f"{who(waiter)}, pid {waiter['pid']}" if owner else who(waiter)
+    print(f"Cancelled entry {entry}: {name}, {command} ({shown(waiter.get('cwd'))}), waited {standing(waiter, time.time())}; {within}")
+  return 0
 
 
 def standing(waiter, now):
@@ -1434,7 +1494,7 @@ def status(given, settle_seconds, kind=SMALL):
     print(f"Waiting: {len(line)}")
   for place, waiter in enumerate(line, 1):
     name = f"{who(waiter)}, pid {waiter.get('pid')}" if waiter.get("holder") else who(waiter)
-    print(f"  place {place}: {name}, {standing(waiter, now)}, {shown(waiter.get('command'))} ({record_class(waiter) or 'unknown class'})")
+    print(f"  place {place}, entry {waiter['ticket']}: {name}, {standing(waiter, now)}, {shown(waiter.get('command'))} ({shown(waiter.get('cwd'))}), {record_class(waiter) or 'unknown class'}")
   print("Readings:")
   label_width = max(len(verdict.label) for verdict in verdicts)
   value_width = max(len(verdict.value) for verdict in verdicts)
@@ -1447,8 +1507,8 @@ def status(given, settle_seconds, kind=SMALL):
 # --- The run ---
 
 def wait_for_slot(given, record, max_wait, poll, settle_seconds):
-  """The number and the lock of the slot taken, with what the decision said for the events log, or None when max_wait
-  passed with none. Each grant, each change of the reason to wait and a timeout are recorded under the gate. A run
+  """The number and the lock of the slot taken, with what the decision said for the events log; None when max_wait
+  passed with none, CANCELLED when its agent cancelled it in the line (read under the gate, before it could take a slot). Each grant, each change of the reason to wait and a timeout are recorded under the gate. A run
   that has to wait stands in line from then on, and leaves it with its slot or when it gives up."""
   started, asked = time.monotonic(), time.time()
   place = None
@@ -1456,7 +1516,13 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
   noticed = False
   while True:
     measured = readings(given)
-    with gate():
+    with gate():  # one gate for the cancel and the slot: a cancel that was not read here finds the slot taken, or is read at the next one
+      order = cancelled_by(place) if place else None
+      if order:
+        waited = time.monotonic() - started
+        record_event("cancel", {**{name: record[name] for name in ("pid", "holder", "class", "command")}, "entry": place[0], "by": order.get("by"), "waited": round(waited, 1)})
+        leave(place)
+        break
       held = held_slots()
       measured["scenes"] = scenes_held(held)  # a scene granted counts before its cluster shows
       decision = decide(measured, record["class"])
@@ -1464,7 +1530,8 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
       line = waiting()
       earlier = [waiter for waiter in line if place is None or waiter["ticket"] < place[0]]
       first = ahead(earlier, len(held), measured.get("memory-available"), measured.get("memory-total"), reserved(held, now), now)
-      held, settling, number, handle = take_slot(decision.slots, record, settle_seconds, measured, held, first)
+      asking = {**record, "entry": place[0]} if place else record  # its entry stays in its slot's record: see cancel
+      held, settling, number, handle = take_slot(decision.slots, asking, settle_seconds, measured, held, first)
       waited = time.monotonic() - started
       fields = decided(record, decision, held, settling, measured)
       settles = len(held) < decision.slots  # a slot is free: the last grant is what makes this run wait
@@ -1480,7 +1547,7 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
       if handle or gave_up:
         leave(place)
       else:
-        place = stand(place, line, {**record, "asked": asked, "seen": now, "slots": decision.slots, "poll": poll})
+        place = stand(place, line, held, {**record, "asked": asked, "seen": now, "slots": decision.slots, "poll": poll})
     if handle:
       if said is not None:
         say(f"running in slot {number} after {duration(waited)}")
@@ -1496,6 +1563,9 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
       return None
     pause = max(0.05, min(poll, settling.wait)) if settles else poll  # a settling grant is asked again when it ends
     time.sleep(pause if max_wait is None else max(0.0, min(pause, max_wait - waited)))
+  by = f"by {shown(order['by'], 40)}" if order.get("by") else "from a terminal with no agent name"
+  say(f"cancelled {by} after waiting {duration(waited)} (entry {place[0]}); the command did not run")
+  return CANCELLED
 
 
 def cluster_notice(waited):
@@ -1622,6 +1692,7 @@ def main():
   parser.add_argument("--table", action="store_true", help="print the decision table in markdown")
   parser.add_argument("--history", action="store_true", help="print the decisions recorded in the events log: when the slots were fewer, why, and how long each run waited and held its slot")
   parser.add_argument("--unban", type=int, metavar="<clusters>", help="take a banned number of scene clusters off, so the cluster ceiling may climb to it again")
+  parser.add_argument("--cancel", type=int, metavar="<entry>", help="take a run of your own that still waits out of the line, by the entry --status shows: it ends by itself with exit 79 and never starts its command; another agent's entry, or a run that already holds a slot, is refused (exit 1)")
   parser.add_argument("--since", type=seconds_of, metavar="<duration>", help="with --history, only the last <duration> (90s, 30m, 6h, 2d)")
   parser.add_argument("--max-wait", type=float, metavar="<seconds>", help="give up after waiting this long and exit 75 without running (default: wait for as long as it takes; 0: run now or not at all)")
   parser.add_argument("--poll", type=float, default=5.0, metavar="<seconds>", help="how often a waiting run reads the machine again (default: 5)")
@@ -1643,6 +1714,8 @@ def main():
     return history(arguments.since)
   if arguments.unban is not None:
     return lift(arguments.unban)
+  if arguments.cancel is not None:
+    return cancel(arguments.cancel)
   command = arguments.command[1:] if arguments.command[:1] == ["--"] else arguments.command
   if arguments.status:
     return status(given, arguments.settle, classify(command))
@@ -1659,6 +1732,8 @@ def main():
   slot = wait_for_slot(given, record, arguments.max_wait, max(0.05, arguments.poll), arguments.settle)
   if slot is None:
     return GAVE_UP
+  if slot == CANCELLED:
+    return CANCELLED
   number, handle, fields = slot
   granted, code = time.monotonic(), None
   watch = Watch(given, fields["readings"]) if record["class"] == SCENE else None

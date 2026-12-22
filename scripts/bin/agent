@@ -17,14 +17,14 @@ show_tips() {
       ${this_script_name} -r, --resume <name-or-id>  resume that session
       ${this_script_name} -n, --name <name>          start it under that agent name; fails when the name is in use
       ${this_script_name} -t, --title <words>        show it as "<name>: <words>" in the Claude app (Remote Control only)
-      ${this_script_name} -L, --local                start it with Remote Control off (AGENT_REMOTE=false: always off)
+      ${this_script_name} -l, --local                start it with Remote Control off (AGENT_REMOTE=false: always off)
       ${this_script_name} -p, --print <prompt>       print the answer and exit (Remote Control off)
       ${this_script_name} -h, --help                 show this help
 
 EOF
 }
 
-# Remote Control is on by default, under the session's name (a name given with --name counts). -L and --local are this
+# Remote Control is on by default, under the session's name (a name given with --name counts). -l and --local are this
 # script's, Claude Code never sees them; a run with -p or --print has no session to drive. AGENT_REMOTE=false turns it
 # off for a machine or a folder, with no flag to remember. -n and --name are taken here too: the name is reserved with
 # agent-name before Claude Code starts, and the run fails when another session holds it. -t and --title are this
@@ -62,7 +62,7 @@ for argument in "${@}"; do
     requested_name="${argument#--name=}"
     continue
   fi
-  if [[ "${argument}" == "-L" || "${argument}" == "--local" ]]; then
+  if [[ "${argument}" == "-l" || "${argument}" == "--local" ]]; then
     remote="false"
     continue
   fi

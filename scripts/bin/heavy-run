@@ -12,10 +12,12 @@ How many slots there are is a pure function of the readings (decide): the cores,
 window, the weekly window's reset and forecast, the load average, the memory available, the kernel's pressure stall information, a call in progress and, for a scene, the scene clusters against a limit that follows the memory and a ceiling learned from the scenes' runs. The
 same readings always give the same number, and no model takes part. After a grant, no other slot is granted for the
 settle time while a slot is held (settle, pure as well), since the readings take that long to show a run that has just
-started. The reasons are in claude/heavy-run/README.md.
+started. The runs that wait stand in line: one yields to each run that asked earlier and could take a slot now (ahead,
+pure as well), so a run that asked later never overtakes it. The reasons are in claude/heavy-run/README.md.
 
 A slot is an exclusive flock on ${XDG_STATE_HOME:-~/.local/state}/heavy-run/slot-<n>.lock: the kernel drops it when
-the holder dies, so a killed run never leaves a slot taken. The time of the last grant is in last-grant, next to them,
+the holder dies, so a killed run never leaves a slot taken. A place in line is one on queue-<ticket>.lock, which a
+killed run leaves as well. The time of the last grant is in last-grant, next to them,
 and every decision (grant, wait, pause, release, timeout) is one JSON line of events.jsonl, which --history reads.
 
 Exit codes: the command's own; 75 when --max-wait passed with no slot, 73 when the state folder cannot be written (the
@@ -119,6 +121,14 @@ CLASSES = (
 RESERVE_GIB = {SCENE: 4.0, SUITE: 2.0, SMALL: 0.5}
 RESERVE_MINUTES = 10
 MEMORY_FLOOR = 20
+
+# The queue: a run that has to wait takes a ticket, the next number, and yields to each run with a lower one that could
+# take a slot now (README.md, "The queue"). An earlier run that has not asked for QUEUE_STALE seconds past its poll
+# holds no place until it asks again (a stopped process must not stop the line), and one whose reservation does not fit
+# is passed for PASS_SECONDS, the life of a reservation: after them the held slots' reservations no longer count
+# against it, so the runs behind it stop adding to what keeps it out.
+QUEUE_STALE = 60
+PASS_SECONDS = RESERVE_MINUTES * 60
 
 # The throwaway clusters of the scenes: with the cluster limit of them running, no new scene is granted (#344). The limit
 # is the lowest of what the memory over MEMORY_FLOOR fits on top of the clusters running, each counted at the larger of
@@ -390,6 +400,30 @@ def admit(kind, available, total, reserved):
   if round(left, 6) < round(floor, 6):
     return Admission(Verdict("memory-reserved", "memory reserved", value, f"{sums}, under the floor of {floor:.1f}: no new slot", None), True)
   return Admission(Verdict("memory-reserved", "memory reserved", value, f"{sums}, the floor of {floor:.1f} or more: no limit", None), False)
+
+
+def ahead(earlier, held, available, total, reserved_gib, now):
+  """The first of the runs that asked earlier, in their order, that a run yields to, or None.
+
+  Pure, as decide is: `earlier` are the records of the runs in line before this one, each with what its run wrote when
+  it last asked (`seen`, its `poll`, the `slots` its own readings gave, its `class` and when it first `asked`), `held`
+  the number of slots held, and the memory is as admit takes it. A run yields to an earlier one that could take a slot
+  now: it asked within QUEUE_STALE seconds past its poll, its own readings leave a slot free and its reservation fits
+  the memory. One that could not (a scene over the cluster limit, a reservation that does not fit) is passed, so it
+  never holds back the runs behind it. PASS_SECONDS after it first asked, the reservations no longer count against
+  it: the runs behind it wait while they alone are what keeps it out. A record it cannot read holds no place.
+  """
+  for waiter in earlier:
+    seen, poll, slots, asked, kind = (waiter.get(name) for name in ("seen", "poll", "slots", "asked", "class"))
+    if not is_number(seen) or now - seen >= QUEUE_STALE + (poll if is_number(poll) else 0):
+      continue
+    if not is_number(slots) or held >= slots:
+      continue
+    aged = is_number(asked) and now - asked >= PASS_SECONDS
+    kind = kind if isinstance(kind, str) and kind in RESERVE_GIB else SUITE
+    if not admit(kind, available, total, 0.0 if aged else reserved_gib).holds:
+      return waiter
+  return None
 
 
 def record_class(record):
@@ -1088,14 +1122,21 @@ def since_last_grant(held):
   return max(0.0, time.time() - granted) if math.isfinite(granted) else None
 
 
-def holding(held, record, settle_seconds, memory):
+def holding(held, record, settle_seconds, memory, first=None):
   """Under the gate: what holds a new grant back, as a Settle: the last grant while it settles, else the memory
-  reserved when it leaves too little for this run (asked again at the next reading), else nothing (wait 0)."""
+  reserved when it leaves too little for this run, else `first`, the run that asked earlier and could take a slot (both
+  asked again at the next reading), else nothing (wait 0)."""
   settling = settle(len(held), since_last_grant(held), settle_seconds)
   if settling.wait:
     return settling
-  admission = admit(record["class"], memory.get("memory-available"), memory.get("memory-total"), reserved(held, time.time()))
-  return Settle(admission.verdict, math.inf) if admission.holds else settling
+  now = time.time()
+  admission = admit(record["class"], memory.get("memory-available"), memory.get("memory-total"), reserved(held, now))
+  if admission.holds:
+    return Settle(admission.verdict, math.inf)
+  if first:
+    value = f"{who(first)} ({shown(first.get('command'))}, waiting {standing(first, now)})"
+    return Settle(Verdict("queue", "earlier run", value, "asked first and a slot is free for it: no new slot", None), math.inf)
+  return settling
 
 
 def scenes_held(held):
@@ -1103,11 +1144,12 @@ def scenes_held(held):
   return sum(1 for record in held.values() if record and record_class(record) == SCENE)
 
 
-def take_slot(slots, record, settle_seconds, memory, held=None):
+def take_slot(slots, record, settle_seconds, memory, held=None, first=None):
   """Under the gate: the held slots, what holds a grant back, and the number and the lock of the slot taken, when
-  fewer than `slots` are held, the last grant has settled and the memory has room for this run's reservation."""
+  fewer than `slots` are held, the last grant has settled, the memory has room for this run's reservation and no run
+  that asked earlier could take the slot (`first`)."""
   held = held_slots() if held is None else held
-  settling = holding(held, record, settle_seconds, memory)
+  settling = holding(held, record, settle_seconds, memory, first)
   number = 0
   while len(held) < slots and not settling.wait:
     number += 1
@@ -1116,7 +1158,7 @@ def take_slot(slots, record, settle_seconds, memory, held=None):
     handle = try_lock(slot_file(number))
     if handle is None:  # taken since the count, by a process that does not use the gate
       held[number] = None
-      settling = holding(held, record, settle_seconds, memory)
+      settling = holding(held, record, settle_seconds, memory, first)
       continue
     now = round(time.time(), 3)  # one time for the holder's record and for the last grant, so the two read the same
     handle.truncate(0)
@@ -1125,6 +1167,61 @@ def take_slot(slots, record, settle_seconds, memory, held=None):
     LAST_GRANT.write_text(f"{now}\n")
     return held, settling, number, handle
   return held, settling, None, None
+
+
+# --- The queue ---
+
+def queue_file(ticket):
+  return STATE / f"queue-{ticket}.lock"
+
+
+def waiting():
+  """Under the gate: the runs in line, in their order: each one's record with its ticket. A place is an flock, as a
+  slot is, so the kernel drops it with its run; the file of a run that died is removed here."""
+  line = []
+  for path in STATE.glob("queue-*.lock"):
+    ticket = path.name[len("queue-"):-len(".lock")]
+    if not ticket.isdigit():
+      continue
+    handle = try_lock(path)
+    if handle:
+      with contextlib.suppress(OSError):
+        path.unlink()
+      handle.close()
+    else:
+      line.append({**(read_record(path) or {}), "ticket": int(ticket)})
+  return sorted(line, key=lambda waiter: waiter["ticket"])
+
+
+def stand(place, line, record):
+  """Under the gate: this run's place in line, as its ticket and the lock on it: taken at its first wait, the ticket
+  after the last one in line, and its record written again at each one, which is what the runs behind it read."""
+  if place is None:
+    ticket, handle = max((waiter["ticket"] for waiter in line), default=0), None
+    while handle is None:
+      ticket += 1
+      handle = try_lock(queue_file(ticket))
+    place = (ticket, handle)
+  handle = place[1]
+  handle.seek(0)
+  handle.truncate(0)
+  handle.write(json.dumps(record))
+  handle.flush()
+  return place
+
+
+def leave(place):
+  """Under the gate: out of the line, with a slot or after giving up."""
+  if place:
+    with contextlib.suppress(OSError):
+      queue_file(place[0]).unlink()
+    place[1].close()
+
+
+def standing(waiter, now):
+  """How long a run in line has waited, from when it first asked."""
+  asked = waiter.get("asked")
+  return duration(max(0, now - asked)) if is_number(asked) else "?"
 
 
 def release(handle):
@@ -1246,8 +1343,14 @@ def plural(count):
   return f"{count} slot{'' if count == 1 else 's'}"
 
 
-def why(decision, held, settling):
-  """Why a run waits, in one line: no slot at all, every slot held, or a free slot and a grant still settling."""
+def why(decision, held, settling, place=1):
+  """Why a run waits, in one line: no slot at all, every slot held, or a free slot and a grant still settling, the
+  memory reserved or a run that asked earlier; then its place in line, when it is not the first."""
+  line = f"; place {place} in line" if place > 1 else ""
+  return why_now(decision, held, settling) + line
+
+
+def why_now(decision, held, settling):
   reasons = ", ".join(f"{verdict.label} {verdict.value} ({verdict.rule})" for verdict in decision.deciding)
   if decision.slots == PAUSE:
     return f"paused: {reasons}"
@@ -1291,11 +1394,12 @@ def banned_since(clusters):
 
 def status(given, settle_seconds, kind=SMALL):
   measured = readings(given)
-  held, last_grant = {}, None
+  held, last_grant, line = {}, None, []
   if STATE.is_dir():
     with gate():
       held = held_slots()
       last_grant = since_last_grant(held)
+      line = waiting()
   measured["scenes"] = scenes_held(held)
   decision = decide(measured, kind)
   now = time.time()
@@ -1319,6 +1423,11 @@ def status(given, settle_seconds, kind=SMALL):
       print(f"  slot {number}: {name}, {since(record)}, {shown(record.get('command'))} ({shown(record.get('cwd'))}), {reserving(record, now)}")
     else:
       print(f"  slot {number}: held outside heavy-run (a plain flock on its file)")
+  if line:
+    print(f"Waiting: {len(line)}")
+  for place, waiter in enumerate(line, 1):
+    name = f"{who(waiter)}, pid {waiter.get('pid')}" if waiter.get("holder") else who(waiter)
+    print(f"  place {place}: {name}, {standing(waiter, now)}, {shown(waiter.get('command'))} ({record_class(waiter) or 'unknown class'})")
   print("Readings:")
   label_width = max(len(verdict.label) for verdict in verdicts)
   value_width = max(len(verdict.value) for verdict in verdicts)
@@ -1332,8 +1441,10 @@ def status(given, settle_seconds, kind=SMALL):
 
 def wait_for_slot(given, record, max_wait, poll, settle_seconds):
   """The number and the lock of the slot taken, with what the decision said for the events log, or None when max_wait
-  passed with none. Each grant, each change of the reason to wait and a timeout are recorded under the gate."""
-  started = time.monotonic()
+  passed with none. Each grant, each change of the reason to wait and a timeout are recorded under the gate. A run
+  that has to wait stands in line from then on, and leaves it with its slot or when it gives up."""
+  started, asked = time.monotonic(), time.time()
+  place = None
   said = None
   noticed = False
   while True:
@@ -1342,12 +1453,16 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
       held = held_slots()
       measured["scenes"] = scenes_held(held)  # a scene granted counts before its cluster shows
       decision = decide(measured, record["class"])
-      held, settling, number, handle = take_slot(decision.slots, record, settle_seconds, measured, held)
+      now = time.time()
+      line = waiting()
+      earlier = [waiter for waiter in line if place is None or waiter["ticket"] < place[0]]
+      first = ahead(earlier, len(held), measured.get("memory-available"), measured.get("memory-total"), reserved(held, now), now)
+      held, settling, number, handle = take_slot(decision.slots, record, settle_seconds, measured, held, first)
       waited = time.monotonic() - started
       fields = decided(record, decision, held, settling, measured)
       settles = len(held) < decision.slots  # a slot is free: the last grant is what makes this run wait
-      reason = (decision.slots, tuple(verdict.name for verdict in decision.deciding), tuple(sorted(held)), settles and settling.verdict.name)
-      spent = {"held": len(held), "waited": round(waited, 1)}
+      reason = (decision.slots, tuple(verdict.name for verdict in decision.deciding), tuple(sorted(held)), settles and settling.verdict.name, len(earlier))
+      spent = {"held": len(held), "waited": round(waited, 1), "place": len(earlier) + 1}
       if handle:
         record_event("grant", {**fields, "slot": number, **spent})
       elif reason != said:
@@ -1355,12 +1470,16 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
       gave_up = not handle and max_wait is not None and waited >= max_wait
       if gave_up:
         record_event("timeout", {**fields, **spent})
+      if handle or gave_up:
+        leave(place)
+      else:
+        place = stand(place, line, {**record, "asked": asked, "seen": now, "slots": decision.slots, "poll": poll})
     if handle:
       if said is not None:
         say(f"running in slot {number} after {duration(waited)}")
       return number, handle, fields
     if reason != said:  # once, and again only when the slots, the readings that decide, the holders or the cause change
-      say(why(decision, held, settling))
+      say(why(decision, held, settling, len(earlier) + 1))
       said = reason
     if not noticed and decision.slots == PAUSE and "clusters" in reason[1] and waited >= CLUSTER_NOTICE:
       say(cluster_notice(waited))

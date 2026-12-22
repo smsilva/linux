@@ -1802,6 +1802,32 @@ class Runs(unittest.TestCase):
     self.assertEqual(waiter.wait(timeout=10), 0)
     self.assertEqual(self.order(), ["inner", "waiter"])
 
+  def test_status_output_table_prints_the_slots_and_the_line_as_two_tables(self):
+    holder = self.holder("sleep 30", cores=4, environment={"AGENT_NAME": "tester"})
+    waiter = self.waiter("true", cores=4)
+    for option in ("--output", "-o"):
+      lines = self.heavy_run("--status", option, "table", cores=4).stdout.splitlines()
+      self.assertEqual(lines[0], "Slots: 1 now, 1 held")
+      rows = [re.split(r"  +", line) for line in lines]
+      self.assertEqual(rows[2], ["SLOT", "AGENT", "RUNS", "FOLDER", "CLASS", "FOR"])
+      self.assertEqual(rows[3][:5], ["1", "tester", "sh -c 'touch started; sleep 30'", self.work.name, "small"])
+      self.assertRegex(rows[3][5], r"^\d+s$")
+      self.assertEqual(rows[5], ["PLACE", "ENTRY", "AGENT", "WAITS TO RUN", "FOLDER", "CLASS", "FOR"])
+      self.assertEqual(rows[6][:6], ["1", "1", f"pid {waiter.pid}", "sh -c true", self.work.name, "small"])
+      self.assertEqual(len(lines), 7, "the readings stay out of the tables")
+      self.assertEqual(lines[2].index("RUNS"), lines[3].index("sh -c"), "each column starts under its heading")
+    self.assertIsNone(holder.poll())
+
+  def test_status_output_table_with_no_run_says_so(self):
+    result = self.heavy_run("--status", "--output", "table")
+    self.assertEqual(result.stdout, "Slots: 2 now, 0 held\nWaiting: 0\n")
+
+  def test_output_goes_with_status_alone(self):
+    result = self.heavy_run("--output", "table", "--", "touch", "ran")
+    self.assertEqual(result.returncode, 2)
+    self.assertIn("--output goes with --status", result.stderr)
+    self.assertFalse((self.work / "ran").exists())
+
   def test_status_and_the_waiting_line_show_the_place_in_line(self):
     self.holder("sleep 30", cores=4)
     first = self.waiter("true", cores=4)

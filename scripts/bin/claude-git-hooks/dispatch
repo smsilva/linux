@@ -1,0 +1,60 @@
+#!/bin/bash
+# The git hooks of a Claude Code session: git runs this file, through one link per hook name, instead of the
+# repository's hooks, because the session's environment points core.hooksPath here (GIT_CONFIG_COUNT and its
+# GIT_CONFIG_KEY_0 and GIT_CONFIG_VALUE_0, set by `env` in claude/settings.json). The owner's shell never comes here.
+#
+# 1. Our core.hooksPath entry leaves the environment, any other GIT_CONFIG_* entry stays: git finds the repository's
+#    own hooks folder, and what its hook starts sees the same git configuration as in the owner's shell.
+# 2. pre-commit and pre-merge-commit are refused in a main clone (claude-guard-main-clone --commit-hook).
+# 3. The repository's own hook of the same name runs, with its arguments, stdin and exit code.
+#
+# A hook name without a link here silently stops running in the sessions. Two are left out on purpose
+# (scripts/tests/test_claude_git_hooks.py holds the list):
+#   push-to-checkout    its presence replaces git's own update of the working tree (receive.denyCurrentBranch=updateInstead)
+#   fsmonitor-watchman  git runs it from the path in core.fsmonitor, never from core.hooksPath
+name="${0##*/}"
+folder="${0%/*}"
+
+count="${GIT_CONFIG_COUNT:-0}"
+kept=0
+for ((index = 0; index < count; index++)); do
+  key="GIT_CONFIG_KEY_${index}"
+  value="GIT_CONFIG_VALUE_${index}"
+  key="${!key}"
+  value="${!value}"
+  if [[ "${key,,}" == "core.hookspath" && "${value/#\~\//${HOME}/}" -ef "${folder}" ]]; then
+    continue
+  fi
+  export "GIT_CONFIG_KEY_${kept}=${key}" "GIT_CONFIG_VALUE_${kept}=${value}"
+  kept=$((kept + 1))
+done
+for ((index = kept; index < count; index++)); do
+  unset "GIT_CONFIG_KEY_${index}" "GIT_CONFIG_VALUE_${index}"
+done
+if ((kept > 0)); then
+  export GIT_CONFIG_COUNT="${kept}"
+else
+  unset GIT_CONFIG_COUNT
+fi
+
+if [[ "${name}" == "pre-commit" || "${name}" == "pre-merge-commit" ]]; then
+  {
+    read -r git_dir
+    read -r common_dir
+  } < <(git rev-parse --path-format=absolute --git-dir --git-common-dir)
+  # the cheap facts first: Python starts only in a main clone with an origin
+  if [[ -n "${git_dir}" && "${git_dir}" == "${common_dir}" ]] && git config --get remote.origin.url > /dev/null; then
+    "${folder}/../claude-guard-main-clone" --commit-hook < /dev/null
+    if [[ "${?}" == 2 ]]; then
+      exit 1
+    fi
+  fi
+fi
+
+hooks="$(git rev-parse --git-path hooks 2> /dev/null)" || exit 0
+own="${hooks}/${name}"
+# -ef: a repository whose own core.hooksPath is this folder must not run it forever
+if [[ -f "${own}" && -x "${own}" && ! "${own}" -ef "${0}" ]]; then
+  exec "${own}" "${@}"
+fi
+exit 0

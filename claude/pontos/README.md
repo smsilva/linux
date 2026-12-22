@@ -7,7 +7,8 @@ The raw log of every Claude Code session in the owner's repositories, on Google 
 | Piece | What it does |
 |---|---|
 | `scripts/bin/pontos-save` | `hook` (called by the hooks in `claude/settings.json`), `note` (the agent's title, summary and decisions), `summarize` (the notes a session ended without, from its raw log, with `claude --print`), `release` (the owner at a terminal, or an agent the owner asked in its own session: lets the rest of a turn hidden from a marked line go), `status`, `retry` (also retries a failed `summarize`, three times at most), `redact` (hides what the check blocked behind `[REDACTED]`, then uploads), `upload`, `build` (one session by hand) |
-| `scripts/bin/claude-guard-main-clone` | the `PreToolUse` hook that refuses commits and file edits in a main clone (`claude/rules/workflow.md`) |
+| `scripts/bin/claude-guard-main-clone` | the `PreToolUse` hook that refuses file edits in a main clone (`claude/rules/workflow.md`), and with `--commit-hook` the check git runs before a commit there |
+| `scripts/bin/claude-git-hooks/` | the git hooks of a Claude Code session (`core.hooksPath`, set by `env` in `claude/settings.json`): refuse a commit in a main clone, then run the repository's own hook of the same name; a hook name git gains needs a link to `dispatch` here |
 | `scripts/bin/claude-status-line` | shows `⚠ pontos` while a raw log is not on Drive |
 | `scripts/bin/pontos-classification-check` | the daily deterministic check of the voice notes' classification, with a report in silver (see below) |
 | `scripts/bin/pontos-extract-refs` | the fixed extraction of a note's `to_refs`, `issue_refs` and `source_urls`, for the classification routine (see below) |

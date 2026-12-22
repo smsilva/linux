@@ -6,11 +6,17 @@ own worktree; the main clone is only read and pulled. A main clone is a checkout
 linked worktree has its own. Files git ignores (CLAUDE.local.md, settings.local.json) may still be edited there.
 Repositories outside the owner's (the same opt-in as Pontos) are left alone.
 
-Exit 2 blocks the tool call and shows the message to the agent; exit 0 lets it run.
+A commit is refused by git itself: the session's environment points core.hooksPath at claude-git-hooks/, whose
+pre-commit and pre-merge-commit run `claude-guard-main-clone --commit-hook` in the checkout git is about to change.
+Only a session without that folder in its environment (opened before the change) still gets the old check, which reads
+the text of the Bash command.
+
+Exit 2 blocks the tool call (or the commit) and shows the message to the agent; exit 0 lets it run.
 """
 import importlib.machinery
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import shlex
@@ -18,6 +24,7 @@ import sys
 
 EDITS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 COMMIT = re.compile(r"\bgit\b[^|;&]*?\bcommit\b")
+HOOKS = pathlib.Path(__file__).resolve().parent / "claude-git-hooks"
 
 
 def pontos():
@@ -27,6 +34,23 @@ def pontos():
   module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
   loader.exec_module(module)
   return module
+
+
+def commit_hook_active(environment):
+  """Whether git, started with this environment, runs the hooks of HOOKS. Claude Code gives a hook process and a Bash
+  command the same `env` of the settings, so this process's own environment answers for the command it checks."""
+  try:
+    count = int(environment.get("GIT_CONFIG_COUNT") or 0)
+  except ValueError:
+    return False
+  folder = None
+  for index in range(count):
+    if environment.get(f"GIT_CONFIG_KEY_{index}", "").lower() == "core.hookspath":
+      folder = environment.get(f"GIT_CONFIG_VALUE_{index}")  # git uses the last one
+  if not folder:
+    return False
+  hook = pathlib.Path(folder).expanduser() / "pre-commit"
+  return os.access(hook, os.X_OK) and hook.parent.samefile(HOOKS)
 
 
 def existing(path):
@@ -87,6 +111,11 @@ def refused(module, directory, file=None):
 
 
 def main():
+  if sys.argv[1:] == ["--commit-hook"]:
+    message = refused(pontos(), pathlib.Path.cwd())
+    if message:
+      print(message, file=sys.stderr)
+    return 2 if message else 0
   try:
     data = json.load(sys.stdin)
   except json.JSONDecodeError:
@@ -99,7 +128,7 @@ def main():
       return 0
     file = pathlib.Path(target) if pathlib.Path(target).is_absolute() else cwd / target
     checks = [(file.parent, file)]
-  elif tool == "Bash" and COMMIT.search(args.get("command", "")):
+  elif tool == "Bash" and COMMIT.search(args.get("command", "")) and not commit_hook_active(os.environ):
     checks = [(directory, None) for directory in commit_dirs(args["command"], cwd)]
   else:
     return 0

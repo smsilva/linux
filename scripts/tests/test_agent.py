@@ -45,6 +45,19 @@ class Agent(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertEqual(self.arguments()[-1], "ishtar: nereids install")
 
+  def test_short_option_is_the_title(self):
+    result = self.run_agent("--name", "ishtar", "-t", "user onboarding")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    arguments = self.arguments()
+    self.assertEqual(arguments[-2:], ["--remote-control", "ishtar: user onboarding"])
+    self.assertNotIn("-t", arguments)
+
+  def test_short_option_without_value_fails(self):
+    result = self.run_agent("--name", "ishtar", "-t")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("--title needs a few words", result.stderr)
+    self.assertFalse(self.calls.exists())
+
   def test_without_title_the_remote_name_is_the_agent_name(self):
     result = self.run_agent("--name", "ishtar")
     self.assertEqual(result.returncode, 0, result.stderr)

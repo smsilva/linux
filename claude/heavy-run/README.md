@@ -31,7 +31,7 @@ heavy-run: waiting: 1 of 1 slot held by enkidu (sleep 6, 4s); 1 slot because cal
 heavy-run: running in slot 1 after 2s
 ```
 
-With a slot free, a run that asks within 90 seconds of the last grant waits for the rest of them ([the settle time](#the-settle-time)):
+With a slot free, a run that asks within 90 seconds of the last grant, its run still going, waits for the rest of them ([the settle time](#the-settle-time)):
 
 ```text
 heavy-run: waiting: 1 of 2 slots held by enkidu (sleep 100, 3s); no new slot because last grant 2s ago (under 90s ago, with a slot held: no new slot)
@@ -145,7 +145,7 @@ The number of slots is a pure function of the readings (`decide` in the script):
 | memory reserved | `MemAvailable` less the memory reserved by the slots granted in the last 10 minutes and by the run that asks: a scene 4 GiB, a suite 2 GiB, anything else 0.5 GiB | under 20% of `MemTotal` | no new slot |
 |  |  | 20% of `MemTotal` or more | no limit |
 |  |  | unknown | no limit |
-| last grant | the time a slot was last granted, kept in the state folder (`last-grant`) | under 90 seconds ago, with a slot held | no new slot |
+| last grant | the time of the last grant whose run still holds its slot: `last-grant` in the state folder, or the newest grant among the held slots (their own records) once that run has ended | under 90 seconds ago, with a slot held | no new slot |
 |  |  | 90 seconds ago or more, or no slot held | no limit |
 |  |  | unknown with a slot held (no time on record, or a slot held by a plain `flock`) | no new slot |
 
@@ -205,13 +205,13 @@ The memory says how many clusters fit now, not how many the machine holds once t
 
 ## The settle time
 
-After a slot is granted, no other slot is granted for 90 seconds while a slot is held. The readings lag behind a run that has just started: `some avg10` is an average over the last 10 seconds, the load average one over the last minute, and a suite starts with its lightest step. Without the settle time, runs that start within the same few seconds all read a calm machine and all get a slot, and suites started together are what the incident of 2026-12-03 was.
+After a slot is granted, no other slot is granted for 90 seconds while that run holds its slot. The readings lag behind a run that has just started: `some avg10` is an average over the last 10 seconds, the load average one over the last minute, and a suite starts with its lightest step. Without the settle time, runs that start within the same few seconds all read a calm machine and all get a slot, and suites started together are what the incident of 2026-12-03 was.
 
 - **A run on an idle machine never waits for it.** With no slot held nothing is settling: the first run starts at once, and so does the next one after it ends.
 - **90 seconds comes from one suite, measured on 2026-12-03:** `make lint test deck-test docs-build shellcheck`, alone under the agreed lock, read every second from 42 s after its command started. `some avg10` of cpu pressure read 18% at 42 s and passed 40% at 62 s; the load per core passed 1.0 at 49 s. The reading itself is quick: at a later step of the same run the processor's stall time went from under 10% to about 65% of each second, and `avg10` passed 40% 11 s later. The rest of the 62 s is the suite, whose linter runs first: by the rise of `avg10`, its heavy step began about 40 s in. 90 seconds leaves 28 s past those 62, for a suite that takes longer to reach its heavy step. One start was measured, and not what the machine read before it.
-- **It is deterministic.** The time of the last grant is in `last-grant` in the state folder (epoch seconds), written and read under the gate, and what it says is a pure function (`settle` in the script) of the slots held, the seconds since that grant and the settle time. `--settle <seconds>` gives another settle time, for tests (0 is none), and a test places the clock by writing `last-grant` in its own state folder.
+- **It is deterministic.** The time of the last grant is in `last-grant` in the state folder (epoch seconds) and each held slot's own in its record, written and read under the gate, and what it says is a pure function (`settle` in the script) of the slots held, the seconds since that grant and the settle time. `--settle <seconds>` gives another settle time, for tests (0 is none), and a test places the clock by writing `last-grant`, or a held slot's record, in its own state folder.
 - **Unknown never raises here either.** With a slot held and no time on record (the file is missing, or is not a time), no new slot is granted until the slots are free. A lock taken with a plain `flock` on a linked slot file records no time, so while it holds its slot no other slot is granted.
-- **It counts from the last grant, whether or not that run is still going.** While a slot is held, a short run that already ended still holds the next one back for the rest of its 90 seconds.
+- **It counts from the last grant whose run still holds its slot** (until 2026-12-22, from the last grant, whether or not that run was still going). The settle time is there because the readings lag behind a run that has just started; a run that has ended has nothing left to show, and what it added to the load average or the pressure only falls from then on, so the readings err on the high side. When the last grant's run is gone, the newest grant among the held slots counts, from each slot's own record: no slot is ever granted within 90 seconds of the grant of a run still going, which is what stops runs started together. Before, each short run that got a slot (a `pytest` on one file) held everyone back for 90 seconds more after it ended. A held slot with no time in its record leaves the last grant as it is.
 - **It does not cover a command that turns heavy later** than 90 seconds after its start (a build behind a long download, a suite behind a long first step). From then on the readings hold the next run, as they do for the whole of a run.
 
 ## The reservations
@@ -239,7 +239,7 @@ A run that cannot start at once takes a ticket, the next number, and from then o
 - **Each waiting run says what it read:** at each reading it writes in its file when it first asked, when it last asked, its poll, its class and the slots its own readings gave. A run in line is judged by its own readings, since a session's may differ (a call it cannot read): a run never waits for one that, by what it reads, could not start.
 - **A place is an `flock`,** on `queue-<ticket>.lock` in the state folder, as a slot is: the kernel drops it when the run dies, and the next run that asks removes the file. A run leaves the line with its slot or when `--max-wait` passes. A process that is stopped keeps its lock and stops asking, so after 60 seconds past its poll it holds no place until it asks again.
 - **Inside a heavy run,** another `heavy-run` runs at once, before any line.
-- **The settle time still holds everyone:** the first in line waits for it as any run does, and the ones behind wait for the settle time of its grant.
+- **The settle time still holds everyone:** the first in line waits for it as any run does, and the ones behind wait for the settle time of its grant while its run lasts.
 - **An older `heavy-run`** (one started before the queue, still waiting) takes no ticket: it takes a free slot when it reads first, as before, and the runs in line do not wait for it. The files are the same but for `queue-*.lock`, which it does not read, and a `place` in the events.
 
 ## The slots

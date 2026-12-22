@@ -35,6 +35,11 @@ show_usage() {
       -n,  --now        Epoch seconds of the current time (default: the clock)
            --with-percentage
                         Print the forecast before the signal: 71.5 steady
+           --with-exhaustion
+                        Print after the signal the epoch seconds at which the
+                        quota reaches 100%, days off skipped: slow 1794100000
+                        (nothing when it lasts until the reset or already
+                        ran out)
            --day-off        <YYYY-MM-DD>[=<reason>], a dated day off (repeatable)
            --weekday-off    <mon..sun>[=<reason>], a weekday not worked (repeatable)
            --worked         <YYYY-MM-DD>, a date worked anyway (repeatable)
@@ -81,6 +86,10 @@ while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
       with_percentage=true
       ;;
 
+    --with-exhaustion )
+      with_exhaustion=true
+      ;;
+
     --day-off | --weekday-off | --worked | --days-off-file )
       days_off_options+=("${1}" "${2}")
       shift
@@ -125,6 +134,7 @@ awk \
   --assign minimum="${minimum_elapsed_seconds}" \
   --assign off_intervals="${off_intervals}" \
   --assign with_percentage="${with_percentage:-false}" \
+  --assign with_exhaustion="${with_exhaustion:-false}" \
   '# The seconds from a to b outside the days off
   function worked(a, b,   total, i, from, to) {
     total = (b > a) ? b - a : 0
@@ -134,6 +144,15 @@ awk \
       if (to > from) total -= to - from
     }
     return total
+  }
+  # The epoch at which the given worked seconds have passed since a; the days off come in order
+  function after_worked(a, seconds,   at, i, from) {
+    at = a + seconds
+    for (i = 1; i < off_count; i += 2) {
+      from = (a > off[i]) ? a : off[i]
+      if (off[i + 1] > from && from < at) at += off[i + 1] - from
+    }
+    return at
   }
   BEGIN {
     off_count = split(off_intervals, off, " ")
@@ -150,5 +169,8 @@ awk \
       else signal = "slow"
     }
     if (with_percentage == "true") printf "%.1f ", forecast
-    print signal
+    printf "%s", signal
+    if (with_exhaustion == "true" && signal == "slow" && forecast > 100 && used < 100)
+      printf " %.0f", after_worked(reset - window, gone * 100 / used)
+    print ""
   }'

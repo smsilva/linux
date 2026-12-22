@@ -1,7 +1,7 @@
 ---
 name: next
-description: Use when the owner asks to pick up, resume or start the next issue of a repository ("next", "próxima issue", "pegue a próxima issue", "pega uma nova", "o que o time está fazendo"), or names an issue number to work on. The owner types short words (a number, `team`, `save`, `clear`) or free phrases, never flags. Claims the issue, loads its context and presents the design before any implementation. With a session prompt for this agent (`session-prompt show`), follows it instead; "save" writes it from the current session, also when the owner asks for "um prompt para depois do clear" or "salva o prompt da sessão"; "clear" archives it.
-argument-hint: "[number | new | team | <field> <value> | save | clear]"
+description: Use when the owner asks to pick up, resume or start the next issue of a repository ("next", "próxima issue", "pegue a próxima issue", "pega uma nova", "o que o time está fazendo"), or names an issue number to work on. The owner types short words (a number, `team`, `save`, `clear`) or free phrases, never flags. Claims the issue, loads its context and presents the design before any implementation. With a session prompt for this agent (`session-prompt show`), follows it instead; "save" writes it from the current session, also when the owner asks for "um prompt para depois do clear" or "salva o prompt da sessão"; "save clear" writes it and waits for the owner's `/clear`, to continue right after; "clear" alone archives it.
+argument-hint: "[number | new | team | <field> <value> | save | save clear | clear]"
 ---
 
 # Next issue
@@ -38,7 +38,8 @@ A session prompt is the instructions a session leaves so the next one, after `/c
 - **No argument:** run `session-prompt show`. With a prompt, follow it in place of the steps below; with none (it exits non-zero), run the steps.
 - **After `/clear`:** the `SessionStart` hook already put the prompt in the context: follow it. When it says **STALE**, tell the owner first, check its state against the repository and the issues, and rewrite it with `save` once checked. If the branch or checkout path differs from its header, say so and ask before the first commit.
 - **`save`** (also "um prompt para depois do clear", "salva o prompt da sessão"): draft the prompt in the scratchpad (in English, imperative, to a fresh agent: the context, each standing instruction, the start; not what was done), with the date, the branch, the checkout path and the agent's name in the header. When `session-prompt show` prints one, merge into it. Run `session-prompt save --file <draft>` at once, without asking (with a `github-project` board, as `PROMPT_TEAM="board-queue team" session-prompt save --file <draft>`, so the prompt carries the team panel); show what was saved and the path it prints, then say the session can be cleared. Rewrite it this way before every `/clear`: the hook marks it STALE otherwise.
-- **`clear`:** show the prompt; after the owner confirms, run `session-prompt clear --topic <topic>` (`<topic>` in lowercase-hyphenated words, e.g. `status-line-pace`) and show the archive path it prints.
+- **`save clear`** (also "save, clear", "save e clear"): the owner is about to type `/clear` and wants the work to go on right after it. Here `clear` is the owner's `/clear`, never `session-prompt clear`, which would archive the prompt the next session needs. Do `save`, with the prompt's start naming the exact next step, so the next session continues without asking what to do; end with "Prompt salvo, pode dar `/clear`" and stop: start no other work, since anything done after the save is missing from the prompt.
+- **`clear`** (alone): show the prompt; after the owner confirms, run `session-prompt clear --topic <topic>` (`<topic>` in lowercase-hyphenated words, e.g. `status-line-pace`) and show the archive path it prints.
 
 ## Steps
 

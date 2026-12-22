@@ -88,7 +88,25 @@ class StatusLineVerdicts(unittest.TestCase):
     self.assertRegex(self.line(27, 2 * HOUR + 15 * 60, 30, 2 * DAY + 12 * HOUR), r"▲ 4[67]%")
 
   def test_a_week_past_99_says_slow(self):
-    self.assertRegex(self.line(27, 2 * HOUR + 15 * 60, 65, 2 * DAY + 12 * HOUR), r"▼ 10[01]%")
+    self.assertRegex(self.line(27, 2 * HOUR + 15 * 60, 65, 2 * DAY + 12 * HOUR), r"▼ \+[12]% ◷")
+
+  def test_a_week_past_100_says_when_it_reaches_100(self):
+    # 78% after 4d12h reaches 100% after 138h27m41s; the render may start a second or more after this clock
+    now = time.time()
+    line = self.line(27, 2 * HOUR + 15 * 60, 78, 2 * DAY + 12 * HOUR)
+    runs_out = now - 108 * HOUR + 108 * HOUR * 100 / 78
+    expected = {time.strftime("%a %H:%M", time.localtime(runs_out + drift)) for drift in range(0, 61, 10)}
+    self.assertRegex(line, rf"▼ \+2[12]% ◷ ({'|'.join(expected)})")
+
+  def test_the_time_of_100_has_the_gray_of_the_reset(self):
+    _, line = status_line(27, 2 * HOUR + 15 * 60, 78, 2 * DAY + 12 * HOUR)
+    self.assertRegex(line, r"\x1b\[38;5;203m▼ \+2[12]% \x1b\[38;5;247m◷ \w{3} \d\d:\d\d")
+
+  def test_a_week_that_lasts_shows_no_time_for_100(self):
+    self.assertNotIn("◷", self.line(*self.WEEK_OK))
+
+  def test_a_week_already_used_up_shows_no_time_for_100(self):
+    self.assertNotIn("◷", self.line(27, 2 * HOUR + 15 * 60, 100, 2 * DAY + 12 * HOUR))
 
   def test_a_5_hour_window_below_70_is_ok_not_push(self):
     self.assertRegex(self.line(10, 2 * HOUR + 15 * 60, 59, 2 * DAY + 12 * HOUR), r"↻ \d\d:\d\d • 18%")

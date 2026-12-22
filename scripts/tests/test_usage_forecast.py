@@ -78,6 +78,17 @@ class UsageForecast(unittest.TestCase):
     result = forecast(50, 6 * HOUR - 1, "--with-percentage")
     self.assertEqual(result.stdout.strip(), "")
 
+  def test_with_exhaustion_prints_when_the_quota_runs_out_after_the_signal(self):
+    result = forecast(60, WEEK // 2, "--with-percentage", "--with-exhaustion")
+    self.assertEqual(result.stdout.strip(), f"120.0 slow {WINDOW_START + 504_000}")  # half a week x 100 / 60
+
+  def test_with_exhaustion_prints_no_time_when_the_quota_lasts_until_the_reset(self):
+    self.assertEqual(forecast(50, WEEK // 2, "--with-exhaustion").stdout.strip(), "slow")  # exactly 100% at the reset
+    self.assertEqual(forecast(35, WEEK // 2, "--with-exhaustion").stdout.strip(), "steady")
+
+  def test_with_exhaustion_prints_no_time_when_the_quota_already_ran_out(self):
+    self.assertEqual(forecast(100, WEEK // 2, "--with-exhaustion").stdout.strip(), "slow")
+
   def test_a_missing_or_invalid_value_fails(self):
     for args in (
       ["--used", "4"],
@@ -140,6 +151,16 @@ class WorkedTime(unittest.TestCase):
     monday_off = ("--day-off", "2026-11-09=Holiday")
     self.assertEqual(self.figures(5, at(10, 5, 59), *monday_off), "")
     self.assertEqual(self.figures(5, at(10, 6), *monday_off), "120.8 slow")  # 5 x 145h / 6h
+
+  def test_the_exhaustion_skips_the_days_off(self):
+    friday_noon = at(13, 12)  # 107h gone: 80% reaches 100% after 133h45m
+    for options, expected in (
+      ((), at(14, 14, 45)),
+      (("--day-off", "2026-11-14=Rest"), at(15, 14, 45)),  # ahead: a day later
+      (("--day-off", "2026-11-10=Sick"), at(14, 8, 45)),  # gone: 83h worked, 103h45m needed
+    ):
+      with self.subTest(options=options):
+        self.assertEqual(self.figures(80, friday_noon, "--with-exhaustion", *options).split()[2:], [str(expected)])
 
   def test_the_days_off_file_gives_the_figures_of_the_flags(self):
     days_off = self.config / "days-off"

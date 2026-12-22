@@ -11,8 +11,8 @@
 How many slots there are is a pure function of the readings (decide): the cores, the forecast of Claude's 5-hour usage
 window, the weekly window's reset and forecast, the load average, the memory available, the kernel's pressure stall information, a call in progress and, for a scene, the scene clusters against a limit that follows the memory and a ceiling learned from the scenes' runs. The
 same readings always give the same number, and no model takes part. After a grant, no other slot is granted for the
-settle time while a slot is held (settle, pure as well), since the readings take that long to show a run that has just
-started. The runs that wait stand in line: one yields to each run that asked earlier and could take a slot now (ahead,
+settle time while that run and its slot last (settle, pure as well), since the readings take that long to show a run
+that has just started. The runs that wait stand in line: one yields to each run that asked earlier and could take a slot now (ahead,
 pure as well), so a run that asked later never overtakes it. The reasons are in claude/heavy-run/README.md.
 
 A slot is an exclusive flock on ${XDG_STATE_HOME:-~/.local/state}/heavy-run/slot-<n>.lock: the kernel drops it when
@@ -98,7 +98,7 @@ LIMITS = (
   ("io-pressure", "io pressure", "%", "`some avg10` of `/proc/pressure/io`", True, ((40, 1),)),
 )
 CALL_ALLOWS = 1
-# After a grant, no other slot is granted for this long while a slot is held: the 62 seconds `some avg10` of cpu
+# After a grant, no other slot is granted for this long while its run holds its slot: the 62 seconds `some avg10` of cpu
 # pressure took to pass its 40% after a suite started, and 28 more (README.md, "The settle time").
 SETTLE_SECONDS = 90
 
@@ -722,7 +722,7 @@ def table():
     ("memory reserved", f"`MemAvailable` less the memory reserved by the slots granted in the last {RESERVE_MINUTES} minutes and by the run that asks: a scene {RESERVE_GIB[SCENE]:g} GiB, a suite {RESERVE_GIB[SUITE]:g} GiB, anything else {RESERVE_GIB[SMALL]:g} GiB", f"under {MEMORY_FLOOR}% of `MemTotal`", "no new slot"),
     ("", "", f"{MEMORY_FLOOR}% of `MemTotal` or more", "no limit"),
     ("", "", "unknown", "no limit"),
-    ("last grant", "the time a slot was last granted, kept in the state folder (`last-grant`)", f"under {SETTLE_SECONDS} seconds ago, with a slot held", "no new slot"),
+    ("last grant", "the time of the last grant whose run still holds its slot: `last-grant` in the state folder, or the newest grant among the held slots (their own records) once that run has ended", f"under {SETTLE_SECONDS} seconds ago, with a slot held", "no new slot"),
     ("", "", f"{SETTLE_SECONDS} seconds ago or more, or no slot held", "no limit"),
     ("", "", "unknown with a slot held (no time on record, or a slot held by a plain `flock`)", "no new slot"),
   ]
@@ -1111,15 +1111,22 @@ def held_slots():
 
 
 def since_last_grant(held):
-  """Under the gate: the seconds since a slot was last granted. None, which is unknown, when that time is not on record
-  or not a time, and while a lock taken outside heavy-run holds a slot: a plain flock records no time."""
+  """Under the gate: the seconds since the last grant whose run still holds its slot. None, which is unknown, when the
+  time of the last grant is not on record or not a time, and while a lock taken outside heavy-run holds a slot: a plain
+  flock records no time. A run that has ended has nothing left to settle, so when the last grant's run is gone the
+  newest grant among the held slots counts; a held slot with no time on record leaves the last grant as it is."""
   if any(record is None for record in held.values()):
     return None
   try:
     granted = float(LAST_GRANT.read_text())
   except (OSError, ValueError):
     return None
-  return max(0.0, time.time() - granted) if math.isfinite(granted) else None
+  if not math.isfinite(granted):
+    return None
+  grants = [record.get("since") for record in held.values()]
+  if grants and all(is_number(grant) for grant in grants):
+    granted = min(granted, max(grants))
+  return max(0.0, time.time() - granted)
 
 
 def holding(held, record, settle_seconds, memory, first=None):

@@ -889,6 +889,34 @@ class Runs(unittest.TestCase):
     result = self.heavy_run("--", "echo", "at once", settle=None, window_forecast=20.0, load=0.0)
     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "at once\n", ""))
 
+  def grant_of_the_holder(self, seconds_ago):
+    slot = self.state / "heavy-run" / "slot-1.lock"
+    slot.write_text(json.dumps({**json.loads(slot.read_text()), "since": time.time() - seconds_ago}))
+
+  def test_a_run_that_has_ended_holds_no_one_back_and_the_newest_grant_still_held_counts(self):
+    # The slot held was granted 100 seconds ago; a short run granted 5 seconds ago has ended. Nothing held is settling.
+    self.holder("sleep 30", settle=None)
+    self.grant_of_the_holder(100)
+    self.last_grant().write_text(f"{time.time() - 5}\n")
+    row = self.row(self.heavy_run("--status", settle=None).stdout, "last grant")
+    self.assertRegex(row.pop(1), r"^1m4[01]s ago$")
+    self.assertEqual(row, ["last grant", "90s ago or more: no limit"])
+    result = self.heavy_run("--max-wait", "0", "--", "echo", "at once", settle=None)
+    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "at once\n", ""))
+    # The negative control: the same last grant, of the run that still holds its slot
+    self.grant_of_the_holder(5)
+    self.last_grant().write_text(f"{time.time() - 5}\n")
+    result = self.heavy_run("--max-wait", "0", "--", "touch", "ran", settle=None)
+    self.assertEqual(result.returncode, GAVE_UP)
+    self.assertRegex(result.stderr.splitlines()[0], r"no new slot because last grant [56]s ago \(under 90s ago, with a slot held: no new slot\)$")
+    # A held slot with no time on record: the last grant alone counts, as before
+    self.grant_of_the_holder(100)
+    slot = self.state / "heavy-run" / "slot-1.lock"
+    slot.write_text(json.dumps({**json.loads(slot.read_text()), "since": "long ago"}))
+    result = self.heavy_run("--max-wait", "0", "--", "touch", "ran", settle=None)
+    self.assertEqual(result.returncode, GAVE_UP)
+    self.assertFalse((self.work / "ran").exists(), "the command ran")
+
   def test_an_unknown_last_grant_grants_no_new_slot_while_one_is_held(self):
     self.holder("sleep 30")
     self.last_grant().write_text("not a time\n")

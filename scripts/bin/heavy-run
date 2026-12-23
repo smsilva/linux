@@ -10,12 +10,12 @@
   heavy-run --unban <clusters>   lift a number of scene clusters banned after overloads in a row
   heavy-run --cancel <entry>     take a run of your own out of the line, by the entry --status shows; it ends by itself
 
-How many slots there are is a pure function of the readings (decide): the cores, the forecast of Claude's 5-hour usage
-window, the weekly window's reset and forecast, the load average, the memory available, the kernel's pressure stall information, a call in progress and, for a scene, the scene clusters against a limit that follows the memory and a ceiling learned from the scenes' runs. The
-same readings always give the same number, and no model takes part. After a grant, no other slot is granted for the
-settle time while that run and its slot last (settle, pure as well), since the readings take that long to show a run
-that has just started. The runs that wait stand in line: one yields to each run that asked earlier and could take a slot now (ahead,
-pure as well), so a run that asked later never overtakes it. The reasons are in claude/heavy-run/README.md.
+How many slots there are is a pure function of the readings of the machine (decide): the cores, the memory available,
+the kernel's pressure stall information and, for a scene, the scene clusters against a limit that follows the memory and
+a ceiling learned from the scenes' runs. The same readings always give the same number, and no model takes part. After a
+grant, no other slot is granted for the settle time while that run and its slot last (settle, pure as well), since the
+readings take that long to show a run that has just started. The runs that wait stand in line: one yields to each run
+that asked earlier and could take a slot now (ahead, pure as well), so a run that asked later never overtakes it. The reasons are in claude/heavy-run/README.md.
 
 A slot is an exclusive flock on ${XDG_STATE_HOME:-~/.local/state}/heavy-run/slot-<n>.lock: the kernel drops it when
 the holder dies, so a killed run never leaves a slot taken. A place in line is one on queue-<ticket>.lock, which a
@@ -32,7 +32,7 @@ Examples:
   heavy-run --max-wait 600 -- make lint test
   heavy-run --status
   heavy-run --status --output table
-  heavy-run --status --reading load=62 --reading call=yes
+  heavy-run --status --reading cpu-pressure=45 --reading memory-available=20
   heavy-run --history --since 6h
   heavy-run --cancel 3
 """
@@ -56,7 +56,6 @@ import subprocess
 import sys
 import time
 
-DIRECTORY = pathlib.Path(__file__).resolve().parent
 STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state") / "heavy-run"
 LAST_GRANT = STATE / "last-grant"  # the time a slot was last granted, in epoch seconds
 # The cluster ceiling the scenes' runs taught: {"ceiling", "clean", "lowered_at", "changed_at", "failures", "banned"},
@@ -82,31 +81,22 @@ LEAD_GRACE = 30
 # --- The table: `heavy-run --table` prints it from these, and a test compares that with the doc ---
 
 CORES_PER_SLOT = 4  # the base: one slot per 4 cores, at least 1
-WINDOW_AHEAD = 100  # a forecast above it is ahead of pace: the window would run out before its reset
-WINDOW_SPARE = 50   # a forecast under it has room to spare: twice the pace would still fit
-# The weekly window lets the 5-hour window run ahead: when it resets within WEEKLY_RESET_HOURS with its own forecast at
-# or under WEEKLY_ROOM, running out of the 5-hour window only pauses until its reset, and the weekly budget still lasts.
-WEEKLY_RESET_HOURS = 24
-WEEKLY_ROOM = 100
 PAUSE = 0
 UNKNOWN_ALLOWS = 1  # a machine reading that cannot be read never raises: it allows one
 
 # A machine reading: its name, its label, its unit, how it is read, whether its high side is the bad one, and its rows
 # from the worst, each a threshold and the most slots that may be held past it.
 LIMITS = (
-  ("load", "load per core", "", "the 1-minute load average of `/proc/loadavg` over the cores", True, ((1.0, 1), (0.6, 2))),
   ("memory-available", "memory available", "%", "`MemAvailable` over `MemTotal` in `/proc/meminfo`", False, ((10, PAUSE), (25, 1))),
-  ("cpu-pressure", "cpu pressure", "%", "`some avg10` of `/proc/pressure/cpu`", True, ((40, 1),)),
+  ("cpu-pressure", "cpu pressure", "%", "`some avg10` of `/proc/pressure/cpu`", True, ((40, 1), (20, 2))),
   ("memory-pressure", "memory pressure", "%", "`some avg10` of `/proc/pressure/memory`", True, ((30, PAUSE), (10, 1))),
-  # Earlier than `some avg10`: every task waiting on memory at once, and a minute of some task waiting (#344)
+  # Earlier than `some avg10`: every task waiting on memory at once (#344)
   ("memory-full-pressure", "memory full pressure", "%", "`full avg10` of `/proc/pressure/memory`", True, ((5, PAUSE),)),
-  ("memory-pressure-60", "memory pressure 60s", "%", "`some avg60` of `/proc/pressure/memory`", True, ((10, 1),)),
   ("io-pressure", "io pressure", "%", "`some avg10` of `/proc/pressure/io`", True, ((40, 1),)),
 )
-CALL_ALLOWS = 1
-# After a grant, no other slot is granted for this long while its run holds its slot: the 62 seconds `some avg10` of cpu
-# pressure took to pass its 40% after a suite started, and 28 more (README.md, "The settle time").
-SETTLE_SECONDS = 90
+# After a grant, no other slot is granted for this long while its run holds its slot, since the pressure lags behind a run
+# that has just started (README.md, "The settle time"; 30 seconds by the owner on 2026-12-22, 90 until then).
+SETTLE_SECONDS = 30
 
 # The command's class, by the first of these that its words match (joined by spaces); none is a small command. A scene
 # brings up a throwaway k3d cluster: Nereus's make test-e2e, test-e2e-<name> and test-contract, and the scripts behind
@@ -150,9 +140,8 @@ CLUSTER_NOTICE = float(os.environ.get("HEAVY_RUN_CLUSTER_NOTICE") or 300)
 SEEN = {"counted": None, "orphans": []}
 CLUSTER_GIB = RESERVE_GIB["scene"]
 CLUSTER_HOLDS = (  # a reading at or past its threshold: no new cluster
-  ("memory-pressure-60", "memory pressure 60s", "%", 5),
+  ("memory-pressure", "memory pressure", "%", 5),
   ("cpu-pressure", "cpu pressure", "%", 40),
-  ("load", "load per core", "", 1.0),
 )
 # The cluster ceiling, learned from the scenes' runs: it starts at CLUSTERS_START (the owner's fixed limit until
 # 2026-12-11), stays within 1 and CLUSTERS_MAX, drops one step per incident that overloaded memory (an OOM kill, the
@@ -188,7 +177,7 @@ def allows(limit):
 def limit_verdict(name, label, unit, high_is_bad, rows, value):
   if value is None:
     return Verdict(name, label, "unknown", f"unknown: {allows(UNKNOWN_ALLOWS)}", UNKNOWN_ALLOWS)
-  text = f"{value:.1f}%" if unit else f"{value:.2f}"
+  text = f"{value:.1f}{unit}"
   for threshold, limit in rows:
     if high_is_bad and value >= threshold:
       return Verdict(name, label, text, f"{threshold}{unit} or more: {allows(limit)}", limit)
@@ -196,24 +185,6 @@ def limit_verdict(name, label, unit, high_is_bad, rows, value):
       return Verdict(name, label, text, f"under {threshold}{unit}: {allows(limit)}", limit)
   mildest = rows[-1][0]
   return Verdict(name, label, text, f"under {mildest}{unit}: no limit" if high_is_bad else f"{mildest}{unit} or more: no limit", None)
-
-
-def weekly_verdict(forecast, hours):
-  """What the weekly window says to the 5-hour window, and whether it lets a window ahead of pace keep the base: only
-  a reset within WEEKLY_RESET_HOURS with a forecast at or under WEEKLY_ROOM does; an unknown part changes nothing."""
-  forecast_text = "unknown" if forecast is None else f"{forecast:.1f}%"
-  reset_text = "reset unknown" if hours is None else f"resets in {duration(hours * 3600)}"
-  value = f"{forecast_text}, {reset_text}"
-  lets_ahead = False
-  if forecast is None or hours is None:
-    rule = "unknown: the window forecast counts"
-  elif hours > WEEKLY_RESET_HOURS:
-    rule = f"resets in more than {WEEKLY_RESET_HOURS}h: the window forecast counts"
-  elif forecast > WEEKLY_ROOM:
-    rule = f"above {WEEKLY_ROOM}% at its reset: the window forecast counts"
-  else:
-    rule, lets_ahead = f"resets within {WEEKLY_RESET_HOURS}h at {WEEKLY_ROOM}% or less: a window forecast above {WINDOW_AHEAD}% keeps the base", True
-  return Verdict("weekly-window", "weekly window", value, rule, None), lets_ahead
 
 
 def classify(command):
@@ -256,18 +227,14 @@ def cluster_limit(readings):
       fit = max(0, math.floor(round(over / size, 6)))
       candidates.append(running + fit)
       parts.append(f"memory {running + fit} ({over:.1f} GiB over the floor at {size:.1f} GiB a cluster: {fit} more than {running} running)")
-  cores = readings.get("cores")
   for name, label, unit, threshold in CLUSTER_HOLDS:
     value = readings.get(name)
-    if name == "load" and value is not None:
-      value = value / cores if cores else None
     if value is None:
       candidates.append(running)
       parts.append(f"{label} unknown ({running} running)")
     elif value >= threshold:
       candidates.append(running)
-      text = f"{value:.1f}%" if unit else f"{value:.2f}"
-      parts.append(f"{label} {text} ({threshold}{unit} or more: {running} running)")
+      parts.append(f"{label} {value:.1f}{unit} ({threshold}{unit} or more: {running} running)")
   ceiling = readings.get("cluster-ceiling")
   if ceiling is None:
     candidates.append(UNKNOWN_ALLOWS)
@@ -310,51 +277,21 @@ def decide(readings, kind=SMALL):
   """The slots these readings give a run of this class, and what each reading says.
 
   Pure: it reads no clock, file or process, so the same readings always give the same number. A reading that is None
-  is unknown. The window moves the base by one (a window ahead of pace keeps it when the weekly window resets soon with
-  room left); each machine reading allows a most; the slots are the lowest of them.
+  is unknown. The cores give the base, each machine reading allows a most, and the slots are the lowest of them.
   """
   cores = readings.get("cores")
   base = max(1, cores // CORES_PER_SLOT) if cores else 1
-  verdicts = [Verdict("cores", "cores", str(cores) if cores else "unknown", f"base {base}", None)]
-
-  forecast = readings.get("window-forecast")
-  if forecast is None:
-    target, value, rule = base, "unknown", f"unknown: base stays {base}"
-  elif forecast > WINDOW_AHEAD:
-    target, value, rule = max(1, base - 1), f"{forecast:.1f}%", f"above {WINDOW_AHEAD}%, ahead of pace: base {base} - 1, at least 1"
-  elif forecast < WINDOW_SPARE:
-    target, value, rule = base + 1, f"{forecast:.1f}%", f"under {WINDOW_SPARE}%, room to spare: base {base} + 1"
-  else:
-    target, value, rule = base, f"{forecast:.1f}%", f"{WINDOW_SPARE}% to {WINDOW_AHEAD}%: base stays {base}"
-  weekly, lets_ahead = weekly_verdict(readings.get("weekly-forecast"), readings.get("weekly-reset"))
-  kept = lets_ahead and forecast is not None and forecast > WINDOW_AHEAD
-  if kept:
-    target, rule = base, f"above {WINDOW_AHEAD}%, ahead of pace, the weekly window resetting soon with room: base stays {base}"
-  window = Verdict("window-forecast", "window forecast", value, rule, None)
-  verdicts += [window, weekly]
-  # The weekly window decides along with the window when it is what kept the base
-  window_deciding = [window, weekly] if kept else [window]
-
+  cores_verdict = Verdict("cores", "cores", str(cores) if cores else "unknown", f"base {base}", None)
+  verdicts = [cores_verdict]
   for name, label, unit, _, high_is_bad, rows in LIMITS:
-    value = readings.get(name)
-    if name == "load" and value is not None:
-      value = value / cores if cores else None
-    verdicts.append(limit_verdict(name, label, unit, high_is_bad, rows, value))
-
-  call = readings.get("call")
-  if call is None:
-    verdicts.append(Verdict("call", "call", "unknown", f"unknown: {allows(UNKNOWN_ALLOWS)}", UNKNOWN_ALLOWS))
-  elif call:
-    verdicts.append(Verdict("call", "call", "yes", f"a call in progress: {allows(CALL_ALLOWS)}", CALL_ALLOWS))
-  else:
-    verdicts.append(Verdict("call", "call", "no", "no call: no limit", None))
+    verdicts.append(limit_verdict(name, label, unit, high_is_bad, rows, readings.get(name)))
   limit, limit_row = cluster_limit(readings)
   ceiling = ceiling_verdict(readings.get("cluster-ceiling"), readings.get("cluster-banned"))
   clusters = clusters_verdict(readings, kind, limit)
   verdicts += [ceiling, limit_row, clusters]
 
-  slots = min([target] + [verdict.limit for verdict in verdicts if verdict.limit is not None])
-  deciding = (window_deciding if slots == target else []) + [verdict for verdict in verdicts if verdict.limit == slots]
+  slots = min([base] + [verdict.limit for verdict in verdicts if verdict.limit is not None])
+  deciding = ([cores_verdict] if slots == base else []) + [verdict for verdict in verdicts if verdict.limit == slots]
   if clusters in deciding and clusters.limit == PAUSE:
     # The limit decides with the clusters, and the ceiling when it is what gave the limit
     shown_with = ([ceiling] if readings.get("cluster-ceiling") == limit else []) + [limit_row]
@@ -367,9 +304,8 @@ def settle(held, since, seconds):
   """What the last grant says to a run that asks for a slot, and how long that run still waits for it.
 
   Pure, as decide is: `held` is the number of slots held, `since` the seconds since the last grant (None is unknown)
-  and `seconds` the settle time. After a grant, no other slot is granted for the settle time: the load average and the
-  pressure lag behind a run that has just started, so runs started together would all read a calm machine. With no
-  slot held nothing is settling, so a run on an idle machine never waits for it. An unknown last grant never raises:
+  and `seconds` the settle time. After a grant, no other slot is granted for the settle time: the pressure lags
+  behind a run that has just started, so runs started together would all read a calm machine. With no slot held nothing is settling, so a run on an idle machine never waits for it. An unknown last grant never raises:
   with a slot held it grants no new slot. A settle time of 0 is none.
   """
   value = "unknown" if since is None else f"{duration(since)} ago"
@@ -695,13 +631,6 @@ def table():
   rows = [
     ("cores", "the machine's CPUs", "known", f"base: 1 per {CORES_PER_SLOT} cores, at least 1"),
     ("", "", "unknown", "base 1"),
-    ("window forecast", "the usage Claude's 5-hour window reaches at its reset, as `claude-usage-5h` reads it", f"above {WINDOW_AHEAD}% (ahead of pace)", "base - 1, at least 1"),
-    ("", "", f"above {WINDOW_AHEAD}%, the weekly window resetting within {WEEKLY_RESET_HOURS} hours at {WEEKLY_ROOM}% or less", "base"),
-    ("", "", f"under {WINDOW_SPARE}% (room to spare)", "base + 1"),
-    ("", "", f"{WINDOW_SPARE}% to {WINDOW_AHEAD}%", "base"),
-    ("", "", "unknown (no reading, older than 10 minutes, the window's first 30 minutes)", "base"),
-    ("weekly window", "the hours to the 7-day window's reset and the usage it reaches then: the reading `claude-status-line` saves in `weekly.json`, forecast by `claude-usage-forecast`", f"resets within {WEEKLY_RESET_HOURS} hours, forecast at {WEEKLY_ROOM}% or less", f"a window forecast above {WINDOW_AHEAD}% keeps the base"),
-    ("", "", f"resets later, forecast above {WEEKLY_ROOM}%, or unknown (no reading, older than 10 minutes)", "no change"),
   ]
   for _, label, unit, source, high_is_bad, limits in LIMITS:
     for index, (threshold, limit) in enumerate(limits):
@@ -711,15 +640,12 @@ def table():
     rows.append(("", "", f"under {mildest}{unit}" if high_is_bad else f"{mildest}{unit} or more", "no limit"))
     rows.append(("", "", "unknown", allows(UNKNOWN_ALLOWS)))
   rows += [
-    ("call", "an audio capture stream running in PipeWire (`pw-dump`): the microphone in use", "yes", allows(CALL_ALLOWS)),
-    ("", "", "no", "no limit"),
-    ("", "", "unknown", allows(UNKNOWN_ALLOWS)),
     ("cluster ceiling", f"the most scene clusters the scenes' runs have shown the machine holds, kept in the state folder (`cluster-ceiling.json`): one step down per incident with an OOM kill of the machine (the kernel's, less a cgroup's at its own memory.max, or systemd-oomd's) or a memory pause while a scene ran, or a scene at it that ran {duration(SCENE_BUDGET)} or more, one step up after {CLIMB_RUNS} clean runs at it, {CLIMB_HOURS} hours or more after its last change; a run at it {SLOW_FACTOR:g}x or more its command's median alone ({SLOW_RUNS} runs or more) is slow and does not count", f"1 to {CLUSTERS_MAX}", "the cluster limit's top"),
     ("", "", f"a number of clusters that overloaded {BAN_FAILURES} times in a row, with no run free of overload at it between (never 1)", "banned: the limit stays under it until `heavy-run --unban <n>`, and `--status` warns"),
     ("", "", "never learned (no file)", f"{CLUSTERS_START}"),
     ("", "", "unknown (a file it cannot read)", f"{UNKNOWN_ALLOWS}"),
     ("cluster limit", f"the lowest of the clusters running plus those the memory over {MEMORY_FLOOR}% of `MemTotal` fits, each the larger of {CLUSTER_GIB:g} GiB and the running ones' average (their containers' cgroups: `memory.current` less `inactive_file`), and the cluster ceiling", "known", "that number, at least 1"),
-    ("", "", "memory pressure 60s 5% or more, cpu pressure 40% or more, load per core 1.0 or more, or one of them unknown", "the clusters running, at least 1"),
+    ("", "", "memory pressure 5% or more, cpu pressure 40% or more, or one of them unknown", "the clusters running, at least 1"),
     ("", "", "the running clusters' memory unknown", "the clusters running, at least 1"),
     ("", "", "memory or ceiling unknown", f"{UNKNOWN_ALLOWS}"),
     ("clusters", f"the running k3d clusters named `{CLUSTER_PREFIX}*`, the scenes' throwaway ones (`docker ps`), less the orphans whose test has ended (getnereus/nereus#2640), or the scenes holding a slot when they are more (a cluster shows only once its scene brings it up)", "the cluster limit or more", "pause for a scene, no limit for the rest"),
@@ -746,13 +672,6 @@ def read_text(path):
     return ""
 
 
-def measure_load():
-  try:
-    return float(read_text(PROC / "loadavg").split()[0])
-  except (IndexError, ValueError):
-    return None
-
-
 def measure_memory_available():
   fields = {}
   for line in read_text(PROC / "meminfo").splitlines():
@@ -775,99 +694,18 @@ def measure_memory_total():
   return None
 
 
-def measure_pressure(resource, kind="some", average="avg10"):
-  """The share of the last 10 seconds (avg60: 60) in which some task (full: every task) waited for the resource
-  (pressure stall information)."""
+def measure_pressure(resource, kind="some"):
+  """The share of the last 10 seconds in which some task (full: every task) waited for the resource (pressure stall
+  information)."""
   for line in read_text(PROC / "pressure" / resource).splitlines():
     if line.startswith(f"{kind} "):
       for field in line.split():
-        if field.startswith(f"{average}="):
+        if field.startswith("avg10="):
           try:
-            return float(field[len(average) + 1:])
+            return float(field[len("avg10="):])
           except ValueError:
             return None
   return None
-
-
-def measure_call():
-  """Whether an audio capture stream is running: what a call holds (Zoom, a meeting in the browser), and a dictation
-  for as long as it records. Only counted, never named: a stream's name is whatever its program chose."""
-  if not shutil.which("pw-dump"):
-    return None
-  try:
-    result = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5)
-    objects = json.loads(result.stdout) if result.returncode == 0 else None
-  except (OSError, subprocess.TimeoutExpired, ValueError):
-    return None
-  if not isinstance(objects, list):
-    return None
-  for entry in objects:
-    info = entry.get("info") if isinstance(entry, dict) else None
-    if not isinstance(info, dict) or entry.get("type") != "PipeWire:Interface:Node":
-      continue
-    if (info.get("props") or {}).get("media.class") == "Stream/Input/Audio" and info.get("state") == "running":
-      return True
-  return False
-
-
-def measure_window_forecast():
-  """The forecast claude-status-line saved, through claude-usage-5h, which owns what a fresh reading is."""
-  try:
-    result = subprocess.run([str(DIRECTORY / "claude-usage-5h"), "--json"], capture_output=True, text=True, timeout=10)
-    if result.returncode not in (0, 1):  # 2: no reading, older than 10 minutes, or its reset already passed
-      return None
-    projection = json.loads(result.stdout).get("projection_percentage")
-  except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
-    return None
-  if isinstance(projection, bool) or not isinstance(projection, (int, float)):
-    return None  # the window's first 30 minutes have no forecast
-  return float(projection)
-
-
-def saved_weekly():
-  """The weekly reading claude-status-line saved in weekly.json (as claude-usage-plan reads it): the percentage used
-  and the reset's epoch, or None when missing, older than WEEKLY_MAXIMUM_AGE or past its reset."""
-  path = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state") / "claude-status-line" / "weekly.json"
-  try:
-    saved = json.loads(path.read_text())
-    used, resets_at, saved_at = (float(saved[key]) for key in ("used_percentage", "resets_at", "saved_at"))
-  except (OSError, ValueError, TypeError, KeyError, AttributeError):
-    return None
-  now = time.time()
-  if not all(map(math.isfinite, (used, resets_at, saved_at))) or now - saved_at > WEEKLY_MAXIMUM_AGE or resets_at <= now:
-    return None
-  return used, resets_at
-
-
-def measure_weekly_reset(saved):
-  """The weekly window's next reset as (epoch, use), or None. The use is "spend" when a forecast with room left lets
-  the 5-hour window run ahead, "strict" when it changes nothing. Today only the saved reading's reset, a "spend" one;
-  the one place to add a second source (the resets registered in Nereus's usage reef, getnereus/nereus#2751, which
-  carry their own use) without touching decide."""
-  return (saved[1], "spend") if saved else None
-
-
-def measure_weekly():
-  """The weekly window's forecast at its reset and the hours to that reset. The forecast is claude-usage-forecast's,
-  which owns the weekly forecast and the days off; an unknown part stays None."""
-  saved = saved_weekly()
-  reset = measure_weekly_reset(saved)
-  now = time.time()
-  # A "strict" reset changes nothing, as an unknown one does
-  if reset is None or reset[1] != "spend" or reset[0] <= now:
-    return {"weekly-forecast": None, "weekly-reset": None}
-  resets_at = reset[0]
-  forecast = None
-  if saved:
-    try:
-      result = subprocess.run(
-        [str(DIRECTORY / "claude-usage-forecast"), "--used", f"{saved[0]:g}", "--resets-at", str(int(resets_at)), "--now", str(int(now)), "--with-percentage"],
-        capture_output=True, text=True, timeout=10,
-      )
-      forecast = float(result.stdout.split()[0]) if result.returncode == 0 and result.stdout.split() else None
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-      forecast = None  # the window's first 6 hours have no forecast
-  return {"weekly-forecast": forecast, "weekly-reset": (resets_at - now) / 3600}
 
 
 def container_memory(container):
@@ -1003,24 +841,16 @@ def measure_banned():
   return banned_from(state) if state else None
 
 
-WEEKLY_MAXIMUM_AGE = 600  # seconds: as claude-usage-5h takes the 5-hour reading, which the same render saves
-WEEKLY = ("weekly-forecast", "weekly-reset")  # read together, once per reading of the machine
 K3D = ("clusters", "cluster-memory")  # one docker ps
 
 MEASURES = {
   "cores": os.cpu_count,
-  "window-forecast": measure_window_forecast,
-  "weekly-forecast": None,
-  "weekly-reset": None,
-  "load": measure_load,
   "memory-available": measure_memory_available,
   "memory-total": measure_memory_total,
   "cpu-pressure": lambda: measure_pressure("cpu"),
   "memory-pressure": lambda: measure_pressure("memory"),
   "memory-full-pressure": lambda: measure_pressure("memory", "full"),
-  "memory-pressure-60": lambda: measure_pressure("memory", "some", "avg60"),
   "io-pressure": lambda: measure_pressure("io"),
-  "call": measure_call,
   "clusters": None,
   "cluster-memory": None,
   "cluster-ceiling": measure_ceiling,
@@ -1032,23 +862,17 @@ SAMPLED = ("memory-available", "memory-pressure", "memory-full-pressure", "clust
 
 def readings(given, names=None):
   names = list(MEASURES) if names is None else names
-  weekly = measure_weekly() if any(name not in given for name in WEEKLY if name in names) else {}
   k3d = measure_k3d() if any(name not in given for name in K3D if name in names) else {}
-  together = {**weekly, **k3d}
-  return {name: given[name] if name in given else together[name] if name in together else MEASURES[name]() for name in names}
+  return {name: given[name] if name in given else k3d[name] if name in k3d else MEASURES[name]() for name in names}
 
 
 def reading(text):
-  """A --reading value: <name>=<number>, call=<yes|no>, or <name>=unknown."""
+  """A --reading value: <name>=<number> or <name>=unknown."""
   name, separator, value = text.partition("=")
   if not separator or name not in MEASURES:
     raise argparse.ArgumentTypeError(f"{text}: expected <name>=<value>, the name one of {', '.join(MEASURES)}")
   if value == "unknown":
     return name, None
-  if name == "call":
-    if value not in ("yes", "no"):
-      raise argparse.ArgumentTypeError(f"{text}: call is yes, no or unknown")
-    return name, value == "yes"
   try:
     number = int(value) if name in ("cores", "clusters", "cluster-ceiling", "cluster-banned") else float(value)
   except ValueError:
@@ -1731,7 +1555,7 @@ def main():
   parser.add_argument(
     "--reading", type=reading, action="append", default=[], metavar="<name>=<value>",
     help=f"give a reading instead of measuring it, for tests and to see what the table says (repeatable): {', '.join(MEASURES)}; "
-         "a number as measured (load is the load average, weekly-reset the hours to the weekly reset, the others percentages), call=yes|no, or unknown",
+         "a number as measured, or unknown",
   )
   parser.add_argument("--lead", action="store_true", help=argparse.SUPPRESS)  # heavy-run's own child: see lead
   parser.add_argument("command", nargs=argparse.REMAINDER, metavar="<command>", help="the heavy command and its arguments")

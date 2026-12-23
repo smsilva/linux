@@ -105,8 +105,8 @@ LITERAL_WORD = re.compile(r"(?=\S*\d)(?=\S*[A-Za-z])\S{12,}")
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 # git@<host> is an SSH remote, not a person
 EMAIL_ALLOWED = re.compile(r"(?i)^git@|@(example\.(com|org|net)|anthropic\.com|users\.noreply\.github\.com)$")
-# environment variables whose live value must never reach Drive
-SECRET_ENV = re.compile(r"(?i)token|secret|password|passwd|key|credential")
+# environment variables whose live value must never reach Drive; git's GIT_CONFIG_KEY_<n> holds the name of a setting
+SECRET_ENV = re.compile(r"(?i)^(?!GIT_CONFIG_KEY_\d+$).*(?:token|secret|password|passwd|key|credential)")
 # the rest of a line, hidden with the secret
 SECRET_LINE = re.compile(r"[^\n]*")
 # a value's own opening quote: inside the match, right after a separator

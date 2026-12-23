@@ -514,10 +514,11 @@ class Small(unittest.TestCase):
   def most(self, held=0, **changes):
     return self.heavy_run.decide_small(with_changes({"cores": 16, **changes}), held).slots
 
-  def test_two_at_a_time_held_by_the_memory_rows_alone(self):
+  def test_two_at_a_time_held_by_the_memory_rows_and_the_cpu_pressure(self):
     self.assertEqual((self.heavy_run.SMALL_AT_ONCE, self.heavy_run.SMALL_SECONDS), (2, 120))
     self.assertEqual(self.most(), 2)
-    self.assertEqual(self.most(cpu_pressure=100.0, io_pressure=100.0, clusters=9), 2)
+    self.assertEqual(self.most(io_pressure=100.0, clusters=9), 2)
+    self.assertEqual([self.most(cpu_pressure=each) for each in (19.9, 20.0, 39.9, 40.0, None)], [2, 1, 1, 0, 1])
     self.assertEqual((self.most(memory_available=24.9), self.most(memory_pressure=10.0), self.most(memory_available=None)), (1, 1, 1))
     self.assertEqual((self.most(memory_available=9.9), self.most(memory_pressure=30.0), self.most(memory_full_pressure=5.0)), (0, 0, 0))
 
@@ -1829,20 +1830,21 @@ class Runs(unittest.TestCase):
     self.assertRegex(said[-1], r"^heavy-run: running in no slot after \d+s$")
     self.assertIsNone(waiting.poll(), "the suite took a slot that was held")
 
-  def test_a_small_command_waits_for_the_memory_rules_alone(self):
+  def test_a_small_command_waits_for_the_memory_rules_and_the_cpu_pressure(self):
     for changes, reason in (
       ({"memory_available": 5.0}, r"at most 0 because memory available 5\.0% \(under 10%: pause\)|paused: memory available 5\.0%"),
       ({"memory_pressure": 30.0}, r"paused: memory pressure 30\.0%"),
       ({"memory_full_pressure": 5.0}, r"paused: memory full pressure 5\.0%"),
       ({"memory_available": 21.0}, r"held because memory reserved 0\.0 GiB"),
+      ({"cpu_pressure": 40.0}, r"cpu pressure 40\.0%"),
     ):
       with self.subTest(changes=changes):
         result = self.heavy_run("--max-wait", "0", "--", "touch", "ran", small=True, **changes)
         self.assertEqual(result.returncode, GAVE_UP)
         self.assertRegex(result.stderr.splitlines()[0], reason)
         self.assertFalse((self.work / "ran").exists(), "the command ran")
-    result = self.heavy_run("--max-wait", "0", "--", "echo", "ran", small=True, cpu_pressure=100.0, io_pressure=100.0)
-    self.assertEqual((result.returncode, result.stdout), (0, "ran\n"), "the processor and the disk do not hold it")
+    result = self.heavy_run("--max-wait", "0", "--", "echo", "ran", small=True, cpu_pressure=39.9, io_pressure=100.0)
+    self.assertEqual((result.returncode, result.stdout), (0, "ran\n"), "the disk does not hold it, nor a cpu pressure under 40% with no other running")
 
   def test_a_small_command_s_memory_counts_for_a_suite_and_its_grant_settles_nothing(self):
     self.holder("sleep 30", small=True, settle=None)

@@ -17,6 +17,8 @@ claude-room-rejoin \
 
 It opens a tmux window that ends the agent's session once it is idle, joins the room there under the same name, accepts Claude Code's warning on development channels (that one only, matched whole), turns `/remote-control` on and types the prompt that points at the session prompt the ended session left. When the session does not get that far, `agent` starts in its place under the same name and tells the owner why. Nobody has to be at the machine (owner, 2026-12-23).
 
+**The title stays:** the Claude app goes on showing the session as `<agent>: <title>`. The script reads the title from the session it ends: the one it has now (a rename, in Claude Code's file of the session), else the one it was started with (`agent --title`, the name given to `--remote-control`, or `AGENT_TITLE` in its environment), and types it as `/remote-control <agent>: <title>` in the new session, which also gets it as `AGENT_TITLE` for the next restart. `/clear` keeps the process, so the title too. A session that shows its name alone keeps the name alone. The agent's name, the address in the room and for `SendMessage`, stays one word: never `--name` with a title. `--title "<words>"` gives the title by hand, for a session that lost it in an earlier restart or has already ended; `--dry-run` prints what the app would show.
+
 ## Steps
 
 1. **Check it is needed:** look for the join among the session's parents. `nereus rooms peer list` does not tell: a session that joined from inside is `Ready` too, and nothing wakes it.
@@ -31,7 +33,7 @@ It opens a tmux window that ends the agent's session once it is idle, joins the 
 
    **`--permission-mode`:** the default is `bypassPermissions`, as `agent` opens every anchored session (owner, 2026-12-23), fit for a room only the owner and their agents write in. In a room other people or their agents write in, a message that tricks the agent runs commands with no approval in the way: tell the owner and propose `--permission-mode auto`, and never pick `bypassPermissions` there without their word.
 3. **Save the session prompt first** (`/next save`), only for this session. The new session reads nothing of this skill, so the prompt says what it does at the start: prove the connection (`nereus rooms peer list` shows its row `Ready`), create again what died with the session (timers of `CronCreate`, background waits, subagents) and tell the owner in one line that it is back. Work in another tmux window goes on: name the window and its log.
-4. **Run** the script with `--dry-run` and read it, then without. The script checks the room before it changes anything.
+4. **Run** the script with `--dry-run` and read it (its last line is what the Claude app will show), then without. The script checks the room before it changes anything.
 5. **Tell the owner** in one line, in pt-BR, that the session restarts now and comes back under the same name, and **finish the turn**: the script ends the session only after five seconds idle, and a background command or subagent still running dies with it, as does a text the owner left typed and not sent.
 
 `--end-session` is for this session, on the owner's word to restart it. For another agent's session, leave it out unless the owner named that session: the script then waits (two hours, `--wait <seconds>`) for the `/exit` typed there, and that agent saves its own prompt first.

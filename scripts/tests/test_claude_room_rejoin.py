@@ -1,7 +1,8 @@
 """claude-room-rejoin: outside, it checks the room and opens one window that runs itself with --inside; it changes nothing
 on --dry-run, on a value it refuses or on a room it cannot read. Inside, it ends the agent's session only with
 --end-session and only while idle, joins under the same name, accepts the development channels warning and no other
-dialog, hands over the prompt that very session left, and starts agent in its place when the join gets nowhere."""
+dialog, hands over the prompt that very session left, and starts agent in its place when the join gets nowhere. The title
+the ended session showed in the Claude app, "<agent>: <title>", goes to the new one, by either way."""
 
 import json
 import os
@@ -50,7 +51,7 @@ case "$1" in
       [ -n "$FAKE_DIALOG" ] && cp "$FAKE/dialog" "$FAKE/screen" || echo "❯ $5" >> "$FAKE/screen"
     elif grep -q 'Loading development' "$FAKE/screen"; then
       cp "$FAKE/footer" "$FAKE/screen"
-    elif grep -q '^/remote-control$' "$FAKE/typed" && [ -z "$FAKE_NO_REMOTE" ]; then
+    elif grep -q '^/remote-control' "$FAKE/typed" && [ -z "$FAKE_NO_REMOTE" ]; then
       echo "  /remote-control is active" >> "$FAKE/screen"
     fi ;;
 esac
@@ -62,6 +63,7 @@ echo "nereus $*" >> "$FAKE/calls"
 case "$2" in
   get|list) [ -z "$FAKE_NO_ROOM" ] || { echo "no room" >&2; exit 1; } ;;
   join)
+    [ -z "$AGENT_TITLE" ] || echo "the join's AGENT_TITLE: $AGENT_TITLE" >> "$FAKE/calls"
     [ -z "$FAKE_JOIN_FAILS" ] || exit 7
     while [ "$(pgrep -P "$PPID" | wc -l)" -gt 1 ]; do /bin/sleep 0.02; done
     [ -z "$FAKE_EDITED" ] || echo 'echo leftover >> "$FAKE/calls"' >> "$FAKE_EDITED" ;;
@@ -111,7 +113,7 @@ class ClaudeRoomRejoin(unittest.TestCase):
     self.environment = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "HOME": str(self.home), "FAKE": str(self.root),
                         "TMUX": "fake", "TMUX_PANE": "%70", "AGENT_NAME_STATE_DIR": str(self.root / "agent-names"),
                         "AGENT_TIP_CHANCE": "0", "ARCHIVE": str(self.archive), "PROMPTS": str(self.prompts)}
-    for name in ("AGENT_NAME", "AGENT_REMOTE"):
+    for name in ("AGENT_NAME", "AGENT_REMOTE", "AGENT_TITLE"):
       self.environment.pop(name, None)
 
   def write(self, name, text):
@@ -121,9 +123,11 @@ class ClaudeRoomRejoin(unittest.TestCase):
     servers = {"nereus-local": {}} if registered else {}
     (self.home / ".claude.json").write_text(json.dumps({"mcpServers": servers}))
 
-  def hold_session(self):
-    """A live session of enid in the pane %5."""
-    session = subprocess.Popen(["bash", "-c", SESSION], env=self.environment, stdout=subprocess.PIPE, text=True)
+  def hold_session(self, *arguments, opened_with=None, named=None):
+    """A live session of enid in the pane %5: started with these arguments, opened with that title in its environment,
+    and named so in Claude Code's own file of the session."""
+    environment = self.environment | ({"AGENT_TITLE": opened_with} if opened_with else {})
+    session = subprocess.Popen(["bash", "-c", SESSION, "claude", *arguments], env=environment, stdout=subprocess.PIPE, text=True)
     session.stdout.readline()
     self.addCleanup(session.stdout.close)
     # Waited for at once: a zombie would still count as alive
@@ -134,6 +138,10 @@ class ClaudeRoomRejoin(unittest.TestCase):
     subprocess.run([str(BIN / "agent-name"), "acquire", "--session-id", "held-session", "--pid", str(session.pid), "--name",
                     "enid", "--exact"], env=self.environment, check=True, capture_output=True)
     self.write("panes", f"1 %1\n{session.pid} %5\n")
+    if named is not None:
+      sessions = self.home / ".claude" / "sessions"
+      sessions.mkdir(parents=True, exist_ok=True)
+      (sessions / f"{session.pid}.json").write_text(json.dumps({"pid": session.pid, "sessionId": "held-session", "name": named}))
     return session
 
   def run_script(self, *arguments, agent="enid"):
@@ -318,6 +326,104 @@ class ClaudeRoomRejoin(unittest.TestCase):
     result = self.run_script("--inside")
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertIn("Remote Control did not turn on", self.typed()[-1])
+
+  # The title
+
+  def remote_control(self):
+    return [line for line in self.typed() if line.startswith("/remote-control")]
+
+  def test_the_title_the_session_was_started_with_goes_to_the_new_one(self):
+    for arguments in (("--name", "enid", "--remote-control", "enid: release notes"), ("--remote-control=enid: release notes",)):
+      with self.subTest(arguments=arguments):
+        (self.root / "calls").unlink(missing_ok=True)
+        self.write("screen", CHANNELS)
+        self.hold_session(*arguments)
+        result = self.run_script("--inside", "--end-session")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.remote_control(), ["/remote-control enid: release notes"])
+        # The name, the address in the room and for the other sessions, stays one word
+        self.assertEqual(self.starting("nereus"), ["nereus rooms join nereus --name enid --permission-mode bypassPermissions --tmux"])
+        # The next restart, and whoever asks the session what it is about, find it in the environment
+        self.assertEqual(self.starting("the join's"), ["the join's AGENT_TITLE: release notes"])
+
+  def test_the_title_of_the_environment_goes_to_the_new_one(self):
+    self.hold_session("--name", "enid", opened_with="release notes")
+    result = self.run_script("--inside", "--end-session")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.remote_control(), ["/remote-control enid: release notes"])
+
+  def test_the_title_the_session_has_now_wins_over_the_one_it_started_with(self):
+    self.hold_session("--remote-control", "enid: release notes", opened_with="older words", named="enid: billing reef")
+    result = self.run_script("--inside", "--end-session")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.remote_control(), ["/remote-control enid: billing reef"])
+
+  def test_a_session_with_no_title_keeps_the_name_alone(self):
+    for arguments, named in ((("--name", "enid", "--remote-control", "enid"), "enid"), (("--remote-control",), None),
+                             (("--remote-control", "ellie: release notes"), "ellie: release notes"),
+                             (("--remote-control", "enid:  "), "enid: ")):
+      with self.subTest(arguments=arguments):
+        (self.root / "calls").unlink(missing_ok=True)
+        self.write("screen", CHANNELS)
+        self.hold_session(*arguments, named=named)
+        result = self.run_script("--inside", "--end-session")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.remote_control(), ["/remote-control"])
+        self.assertEqual(self.starting("the join's"), [])
+
+  def test_the_file_of_another_session_gives_no_title(self):
+    session = self.hold_session(named="enid: billing reef")
+    path = self.home / ".claude" / "sessions" / f"{session.pid}.json"
+    path.write_text(path.read_text().replace("held-session", "an-older-one"))
+    result = self.run_script("--inside", "--end-session")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.remote_control(), ["/remote-control"])
+
+  def test_a_title_is_typed_as_it_is_on_one_line(self):
+    title = "it's \"here\" $(id) `id` #{pane_id} \\ %s; a & b;"
+    self.hold_session(named=f"enid: {title[:20]}\n\t{title[20:]}")
+    result = self.run_script("--inside", "--end-session")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    # tmux takes a last ; for the end of its own command, unless it is escaped
+    self.assertEqual(self.remote_control(), [f"/remote-control enid: {title[:20]} {title[20:-1]}\\;"])
+    self.assertEqual(self.starting("the join's"), [f"the join's AGENT_TITLE: {title[:20]} {title[20:]}"])
+
+  def test_the_title_given_wins_and_travels_to_the_window(self):
+    self.hold_session("--remote-control", "enid: release notes")
+    result = self.run_script("--title", "it's the billing reef")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("--title it\\'s\\ the\\ billing\\ reef ", self.starting("tmux new-window")[0])
+    result = self.run_script("--inside", "--end-session", "--title", "it's the billing reef")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.remote_control(), ["/remote-control enid: it's the billing reef"])
+
+  def test_a_title_out_of_shape_opens_no_window(self):
+    for title in ("  ", "two\nlines", "x" * 41):
+      with self.subTest(title=title):
+        result = self.run_script("--title", title)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--title takes one line", result.stderr)
+        self.assertEqual(self.starting(""), [])
+
+  def test_dry_run_says_the_title(self):
+    self.hold_session("--remote-control", "enid: release notes")
+    result = self.run_script("--dry-run")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("would show in the Claude app: enid: release notes", result.stdout)
+    self.assertEqual(self.starting(""), [])
+
+  def test_the_fallback_keeps_the_title(self):
+    self.environment["FAKE_JOIN_FAILS"] = "1"
+    for title, shown in (("release notes", "release notes"), ("x" * 39 + " yz", "x" * 39)):
+      with self.subTest(title=title):
+        (self.root / "calls").unlink(missing_ok=True)
+        self.hold_session(named=f"enid: {title}")
+        result = self.run_script("--inside", "--end-session")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sessions = self.starting("claude")
+        self.assertEqual(len(sessions), 1, result.stderr)
+        self.assertIn("--name enid ", sessions[0])
+        self.assertTrue(sessions[0].endswith(f"--remote-control enid: {shown}"), sessions[0])
 
   # Inside: what fails
 

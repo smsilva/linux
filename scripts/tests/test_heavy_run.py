@@ -72,30 +72,30 @@ class Decision(unittest.TestCase):
   def slots(self, **changes):
     return self.decide(**changes).slots
 
-  def test_the_base_is_one_slot_per_4_cores_and_at_least_one(self):
-    for cores, slots in ((1, 1), (2, 1), (4, 1), (7, 1), (8, 2), (12, 3), (16, 4)):
+  def test_the_base_is_one_slot_per_3_cores_and_at_least_one(self):
+    for cores, slots in ((1, 1), (2, 1), (4, 1), (5, 1), (6, 2), (8, 2), (12, 4), (16, 5)):
       with self.subTest(cores=cores):
         self.assertEqual(self.slots(cores=cores), slots)
 
   def test_each_row_of_the_table(self):
-    # 16 cores: a base of 4
+    # 16 cores: a base of 5
     rows = (
-      ({}, 4),
-      ({"memory_available": 25.0}, 4),
+      ({}, 5),
+      ({"memory_available": 25.0}, 5),
       ({"memory_available": 24.9}, 1),
       ({"memory_available": 10.0}, 1),
       ({"memory_available": 9.9}, 0),   # pause
-      ({"cpu_pressure": 19.9}, 4),
+      ({"cpu_pressure": 19.9}, 5),
       ({"cpu_pressure": 20.0}, 2),
       ({"cpu_pressure": 39.9}, 2),
       ({"cpu_pressure": 40.0}, 1),
-      ({"memory_pressure": 9.9}, 4),
+      ({"memory_pressure": 9.9}, 5),
       ({"memory_pressure": 10.0}, 1),
       ({"memory_pressure": 29.9}, 1),
       ({"memory_pressure": 30.0}, 0),   # pause
-      ({"memory_full_pressure": 4.9}, 4),
+      ({"memory_full_pressure": 4.9}, 5),
       ({"memory_full_pressure": 5.0}, 0),  # pause: every task waited on memory for 5% of the last 10 seconds
-      ({"io_pressure": 39.9}, 4),
+      ({"io_pressure": 39.9}, 5),
       ({"io_pressure": 40.0}, 1),
     )
     for changes, slots in rows:
@@ -103,7 +103,7 @@ class Decision(unittest.TestCase):
         self.assertEqual(self.slots(cores=16, **changes), slots)
 
   def test_the_slots_are_the_lowest_any_reading_allows(self):
-    self.assertEqual(self.slots(cores=16), 4)
+    self.assertEqual(self.slots(cores=16), 5)
     self.assertEqual(self.slots(cores=16, cpu_pressure=25.0), 2)
     self.assertEqual(self.slots(cores=16, cpu_pressure=25.0, io_pressure=50.0), 1)
     self.assertEqual(self.slots(cores=16, cpu_pressure=25.0, io_pressure=50.0, memory_available=5.0), 0)
@@ -548,7 +548,7 @@ class Small(unittest.TestCase):
     self.assertEqual((self.most(memory_available=9.9), self.most(memory_pressure=30.0), self.most(memory_full_pressure=5.0)), (0, 0, 0))
 
   def test_the_long_ones_past_the_slots_take_the_places_of_the_short_ones(self):
-    self.assertEqual([self.most(held) for held in (0, 3, 4, 5, 6, 9)], [2, 2, 2, 1, 0, 0])
+    self.assertEqual([self.most(held) for held in (0, 4, 5, 6, 7, 9)], [2, 2, 2, 1, 0, 0])
 
   def test_a_small_command_counts_after_2_minutes_unless_a_run_inside_it_does(self):
     small = {1: {"pid": 10, "since": 880.0, "class": "small"}, 2: {"pid": 20, "since": 880.1, "class": "small"}, 3: None}
@@ -1701,10 +1701,10 @@ class Runs(unittest.TestCase):
     return (self.work / "order").read_text().split()
 
   def test_a_run_that_counts_as_two_waits_for_two_slots_and_the_status_says_so(self):
-    self.holder("until test -e end; do sleep 0.05; done", name=["make test"], cores=12)
-    second = self.waiter("echo second >> order", name=["make checks"], cores=12)
-    self.assertRegex(self.heavy_run("--status", cores=12).stdout, r"(?s)^Slots: 3 now, 2 held\n  slot 1: .*, counts as 2 slots\nWaiting: 1\n")
-    one = self.heavy_run("--max-wait", "0", "--", *AS_SUITE, "sh", "-c", "echo one >> order", cores=12)
+    self.holder("until test -e end; do sleep 0.05; done", name=["make test"], cores=9)
+    second = self.waiter("echo second >> order", name=["make checks"], cores=9)
+    self.assertRegex(self.heavy_run("--status", cores=9).stdout, r"(?s)^Slots: 3 now, 2 held\n  slot 1: .*, counts as 2 slots\nWaiting: 1\n")
+    one = self.heavy_run("--max-wait", "0", "--", *AS_SUITE, "sh", "-c", "echo one >> order", cores=9)
     self.assertEqual((one.returncode, one.stderr), (0, ""), "a run that counts as one was held")
     self.assertIsNone(second.poll(), "it ran with one slot free")
     (self.work / "end").touch()
@@ -1761,7 +1761,7 @@ class Runs(unittest.TestCase):
     self.holder("until test -e end; do sleep 0.05; done", name=["test/e2e/first"], cores=16)
     second = self.waiter("echo second >> order", name=["test/e2e/second"], cores=16)
     status = self.heavy_run("--status", cores=16).stdout
-    self.assertIn("Slots: 4 now, 1 held", status)
+    self.assertIn("Slots: 5 now, 1 held", status)
     self.assertRegex(status, r"(?m)^  place 1, entry 1: .*, scene, waits for its worktree \(slot 1\)$")
     result = self.heavy_run("--max-wait", "0", "--", "env", "-C", str(other), "sh", "-c", "echo other >> ../order", "make test", cores=16)
     self.assertEqual((result.returncode, result.stderr), (0, ""), "a run of another worktree behind it waited")

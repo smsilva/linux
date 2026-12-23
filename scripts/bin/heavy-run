@@ -83,7 +83,9 @@ LEAD_GRACE = 30
 
 # --- The table: `heavy-run --table` prints it from these, and a test compares that with the doc ---
 
-CORES_PER_SLOT = 4  # the base: one slot per 4 cores, at least 1
+# The base: one slot per this many cores, at least 1. 4 until 2026-12-23, when an hour at 4 slots on 16 cores had a p90 of
+# cpu pressure of 25% with 2.8 runs waiting on average (README.md, "The table"; getnereus/nereus#3840)
+CORES_PER_SLOT = 3
 PAUSE = 0
 UNKNOWN_ALLOWS = 1  # a machine reading that cannot be read never raises: it allows one
 

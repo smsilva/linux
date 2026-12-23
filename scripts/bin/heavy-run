@@ -106,8 +106,10 @@ SETTLE_SECONDS = 30
 # them run directly, test/core and test/e2e/<name> (getnereus/nereus#3465; its old make scene and scene-<name> now only
 # print a hint, so they are small); a suite is a test suite, a linter over the tree or a build (claude/heavy-run/commands).
 SCENE, SUITE, SMALL = "scene", "suite", "small"
-# A small command takes no slot: at most this many run at a time, held only by the memory rules (smsilva/linux#391)
+# A small command takes no slot: at most this many run at a time, held by the memory rules and SMALL_CPU (smsilva/linux#391)
 SMALL_AT_ONCE = 2
+# The cpu pressure holds them earlier than a slot: 40% or more starts none, 20% or more one (smsilva/linux#390)
+SMALL_CPU = ((40, PAUSE), (20, 1))
 # A class read from words says nothing of a script: on 2026-12-22, 15 of 75 small commands were agents' scripts of 5 to 16
 # minutes with suites inside. So a small command still running after this many seconds counts as a slot and leaves its
 # place to the next small one, as a job past its quantum goes down a queue (the multilevel feedback queue of CTSS, 1962).
@@ -329,15 +331,15 @@ def long_small(small, slots, line, now):
 
 
 def decide_small(readings, held=0):
-  """How many small commands may run at a time, in no slot, and what each memory reading says. Pure, as decide is: the
-  memory rows of LIMITS alone, an unknown one allowing one, under SMALL_AT_ONCE. `held` is the slots held, the long
+  """How many small commands may run at a time, in no slot, and what each reading says. Pure, as decide is: the
+  memory rows of LIMITS and SMALL_CPU, an unknown one allowing one, under SMALL_AT_ONCE. `held` is the slots held, the long
   small commands counted: those past the base take the places of the short ones, so long ones never pile up."""
   most_now = max(0, SMALL_AT_ONCE - max(0, held - base_slots(readings.get("cores"))))
   rule = "in no slot, at most this many at a time" + ("" if most_now == SMALL_AT_ONCE else f": {SMALL_AT_ONCE} less the long ones past the slots")
   most = Verdict("small", "small commands", str(most_now), rule, None)
   verdicts = [most] + [
-    limit_verdict(name, label, unit, high_is_bad, rows, readings.get(name))
-    for name, label, unit, _, high_is_bad, rows in LIMITS if name.startswith("memory-")
+    limit_verdict(name, label, unit, high_is_bad, SMALL_CPU if name == "cpu-pressure" else rows, readings.get(name))
+    for name, label, unit, _, high_is_bad, rows in LIMITS if name.startswith("memory-") or name == "cpu-pressure"
   ]
   number = min([most_now] + [verdict.limit for verdict in verdicts if verdict.limit is not None])
   deciding = ([most] if number == most_now else []) + [verdict for verdict in verdicts if verdict.limit == number]
@@ -737,7 +739,7 @@ def table():
     ("clusters", f"the running k3d clusters named `{CLUSTER_PREFIX}*`, the scenes' throwaway ones (`docker ps`), less the orphans whose test has ended (getnereus/nereus#2640), or the scenes holding a slot when they are more (a cluster shows only once its scene brings it up)", "the cluster limit or more", "pause for a scene, no limit for the rest"),
     ("", "", "under the cluster limit", "no limit"),
     ("", "", "unknown", f"{allows(UNKNOWN_ALLOWS)} for a scene, no limit for the rest"),
-    ("small commands", "the class of the command: neither a scene nor a suite", "small", f"no slot: at most {SMALL_AT_ONCE} at a time, held only by the memory rows, the reserved one included"),
+    ("small commands", "the class of the command: neither a scene nor a suite", "small", f"no slot: at most {SMALL_AT_ONCE} at a time, held by the memory rows, the reserved one included, and by cpu pressure: 20% or more allows 1, 40% or more none"),
     ("", "", f"small, still running after {SMALL_SECONDS:g} seconds, with no run inside it that holds a slot or waits for one", "counts as a slot, and leaves its place to the next small one"),
     ("memory reserved", f"`MemAvailable` less the memory reserved by the slots granted in the last {RESERVE_MINUTES} minutes and by the run that asks: a scene {RESERVE_GIB[SCENE]:g} GiB, a suite {RESERVE_GIB[SUITE]:g} GiB, anything else {RESERVE_GIB[SMALL]:g} GiB", f"under {MEMORY_FLOOR}% of `MemTotal`", "no new slot"),
     ("", "", f"{MEMORY_FLOOR}% of `MemTotal` or more", "no limit"),

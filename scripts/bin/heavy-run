@@ -4,6 +4,7 @@
   heavy-run <command...>   run the command once it holds a slot; until then wait, saying why on stderr in one line
   heavy-run --status       the slots now, who holds them, and each reading with the rule it triggered
   heavy-run --status --output table   the slots and the runs that wait, as two tables, without the readings
+  heavy-run --status --output json    the same, for a program
   heavy-run --status -- <command...>   the same as --status, for a run of that command's class (scene, suite or small)
   heavy-run --table        the decision table, as claude/heavy-run/README.md shows it
   heavy-run --history [--since <duration>]   the decisions recorded: when the slots were fewer, why, and the waits
@@ -1477,6 +1478,36 @@ def print_tables(held, beside, line, now):
   print("\n" + aligned(("PLACE", "ENTRY", "AGENT", "WAITS TO RUN", "FOLDER", "CLASS", "FOR"), places))
 
 
+def waited_before(command):
+  """How long the runs of this command line waited for their slot, from the events log: how many, the median and the
+  longest, in seconds. make's --no-print-directory, which a script adds, makes no other command."""
+  def plain(text):
+    return str(text).replace(" --no-print-directory", "")
+
+  waits = []
+  for path in (EVENTS.with_name(EVENTS.name + ".1"), EVENTS):
+    for text in read_text(path).splitlines():
+      if '"grant"' not in text:
+        continue
+      with contextlib.suppress(ValueError, AttributeError):
+        event = json.loads(text)
+        if event.get("event") == "grant" and plain(event.get("command")) == plain(command) and is_number(event.get("waited")):
+          waits.append(event["waited"])
+  return {"runs": len(waits), "median": statistics.median(waits) if waits else None, "longest": max(waits, default=None)}
+
+
+def as_json(slots, held, beside, line):
+  """--status --output json: what the tables say, for a program (Nereus's merge queue panel): the times as seconds since
+  the epoch, a small command in no slot with slot null, a slot held by a plain flock with nothing but its number."""
+  def told(record, *more):
+    return {**{name: record.get(name) for name in ("holder", "pid", "command", "cwd", *more)}, "class": record_class(record)}
+
+  running = [{"slot": number if number < LONG else None, **(told(record, "since") if record else {})} for number, record in sorted(held.items())]
+  running += [{"slot": None, **told(record, "since")} for _, record in sorted(beside.items()) if record]
+  waiting_runs = [{"place": place, "entry": waiter["ticket"], **told(waiter, "asked"), "waits": waited_before(waiter.get("command"))} for place, waiter in enumerate(line, 1)]
+  return json.dumps({"slots": slots, "held": used(held), "running": running, "waiting": waiting_runs})
+
+
 def status(given, settle_seconds, kind=SMALL, output="text"):
   measured = readings(given)
   held, beside, last_grant, line = {}, {}, None, []
@@ -1497,6 +1528,9 @@ def status(given, settle_seconds, kind=SMALL, output="text"):
   deciding = decision.deciding + (
     [settling.verdict] if settling.wait and free else [admission.verdict] if admission.holds and free else []
   )
+  if output == "json":
+    print(as_json(decision.slots, held, beside, line))
+    return 0
   print(f"Slots: {decision.slots} now{' (paused)' if decision.slots == PAUSE else ''}, {used(held)} held")
   banned = measured.get("cluster-banned")
   if banned:
@@ -1738,7 +1772,7 @@ def lead(command):
 def main():
   parser = argparse.ArgumentParser(prog="heavy-run", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--status", action="store_true", help="print the slots now, who holds them, and each reading with the rule it triggered")
-  parser.add_argument("-o", "--output", choices=("text", "table"), help="with --status: text (default), or table, who holds each slot and who waits, as two tables without the readings")
+  parser.add_argument("-o", "--output", choices=("text", "table", "json"), help="with --status: text (default), table, who holds each slot and who waits, as two tables without the readings, or json, the same for a program")
   parser.add_argument("--table", action="store_true", help="print the decision table in markdown")
   parser.add_argument("--history", action="store_true", help="print the decisions recorded in the events log: when the slots were fewer, why, and how long each run waited and held its slot")
   parser.add_argument("--unban", type=int, metavar="<clusters>", help="take a banned number of scene clusters off, so the cluster ceiling may climb to it again")

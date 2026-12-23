@@ -1,6 +1,35 @@
 #!/bin/bash
+show_usage() {
+  cat <<USAGE
+
+  Removes the local docker images, except the ones kept by name (the list below) and the ones a container uses
+
+    The names go to containerd in batches (ctr images rm, with sudo), since docker rmi waits for a garbage collection per
+    image. containerd frees the disk afterwards, on its own. No container and no volume is ever removed.
+
+    Options:
+
+      -h,  --help     Show this help
+      -dr, --dry-run  Only list the images it would remove
+
+    Examples:
+
+      ${0##*/} --dry-run
+
+      ${0##*/}
+USAGE
+}
+
+dry_run=false
+case "${1}" in
+  "" ) ;;
+  -h | --help ) show_usage; exit 0 ;;
+  -dr | --dry-run ) dry_run=true ;;
+  * ) echo "Invalid option: ${1}" >&2; show_usage >&2; exit 1 ;;
+esac
+
 image_name_expression=$(
-  tr "\n" "|" <<EOF | sed 's/|$//'
+  tr "\n" "|" <<EXPRESSION | sed 's/|$//'
 artifacts
 commitizen
 gitea
@@ -16,21 +45,52 @@ pgadmin
 postgres
 sops
 ubuntu
-EOF
+EXPRESSION
 )
 
-docker images --format '{{.Repository}}\t{{.Tag}}\t{{.ID}}' \
-| grep --extended-regexp --invert-match "${image_name_expression?}" \
-| while read -r image_repository image_tag image_id; do
-  if [[ -n "${image_id}" ]]; then
-    docker rmi -f "${image_id?}" &> /dev/null
+# containerd would drop the image of a running container, which docker rmi refuses: skip every image a container uses
+set -o pipefail
+used_image_ids="$(docker ps --all --quiet --no-trunc | xargs --no-run-if-empty docker inspect --format '{{.Image}}')" || {
+  echo "cannot tell which images the containers use: nothing removed" >&2
+  exit 1
+}
+
+# docker shortens the names of Docker Hub, containerd does not: busybox:1 is docker.io/library/busybox:1
+full_name() {
+  local first="${1%%/*}"
+
+  if [[ "${1}" != */* ]]; then
+    echo "docker.io/library/${1}"
+  elif [[ "${first}" == *.* || "${first}" == *:* || "${first}" == "localhost" ]]; then
+    echo "${1}"
+  else
+    echo "docker.io/${1}"
   fi
-done
+}
 
-docker system prune -f &> /dev/null
+images_to_remove() {
+  local image_id
+  local image_name
 
-docker volume ls --format '{{.Name}}' \
-| sed 1d \
-| xargs -I {} docker volume rm {} &> /dev/null
+  docker image ls --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}' \
+  | while read -r image_id image_name; do
+    [[ "${image_name}" != *"<none>"* ]] || continue
+    [[ ! "${image_name}" =~ ${image_name_expression} ]] || continue
+    [[ $'\n'"${used_image_ids}"$'\n' != *$'\n'"${image_id}"$'\n'* ]] || continue
+    full_name "${image_name}"
+  done
+}
 
-docker images
+if [[ "${dry_run}" == "true" ]]; then
+  images_to_remove
+  exit
+fi
+
+images_to_remove | xargs --no-run-if-empty --max-args 500 sudo ctr --namespace moby images rm > /dev/null
+code=$?
+
+# The images with no tag
+docker image prune --force > /dev/null
+
+docker image ls
+exit "${code}"

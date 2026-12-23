@@ -6,9 +6,12 @@ stamp="${state_folder}/last-success"
 show_usage() {
   cat <<EOF
 
-  Runs Nereus's scripts/registry/cleanup --apply once a day, at an hour when no end-to-end test uses the registry
+  Runs Nereus's scripts/registry/cleanup --apply: the local docker images every hour, the registry once a day
 
-    The timer calls it every hour. It does nothing when the last cleanup that worked is under 23 hours old. Else it asks
+    The timer calls it every hour. The docker images go first and need no lock, so a test that holds the registry never
+    lets them pile up.
+
+    The registry is left alone when its last cleanup that worked is under 23 hours old. Else it asks
     for the resource registry of scripts/lock/resource and gives up at once while a test holds it, so no later test waits
     behind it. Past 72 hours it waits for up to 15 minutes instead, so a busy machine is still cleaned.
 
@@ -33,14 +36,17 @@ elif [[ -n "${1}" ]]; then
   exit 1
 fi
 
+"${nereus_folder}/scripts/registry/cleanup" --apply --only docker
+docker_code=$?
+
 mkdir --parents "${state_folder}" || exit 1
 # With no cleanup on record one is due now, and its age counts from here, so it is overdue in 48 hours
 [[ -e "${stamp}" ]] || touch --date "24 hours ago" "${stamp}" || exit 1
 
 age_hours=$(( ( $(date +%s) - $(stat --format %Y "${stamp}") ) / 3600 ))
 if (( age_hours < 23 )); then
-  echo "cleaned ${age_hours}h ago: nothing to do"
-  exit 0
+  echo "registry cleaned ${age_hours}h ago: nothing to do"
+  exit "${docker_code}"
 fi
 
 max_wait=0
@@ -52,14 +58,15 @@ fi
 "${nereus_folder}/scripts/lock/resource" \
   --max-wait "${max_wait}" \
   registry \
-  -- "${nereus_folder}/scripts/registry/cleanup" --apply
+  -- "${nereus_folder}/scripts/registry/cleanup" --apply --only registry
 code=$?
 
 if (( code == 75 )); then
   echo "the registry is in use: tried again in an hour (last cleaned ${age_hours}h ago)"
-  exit 0
+  exit "${docker_code}"
 fi
 if (( code == 0 )); then
   touch "${stamp}"
+  exit "${docker_code}"
 fi
 exit "${code}"

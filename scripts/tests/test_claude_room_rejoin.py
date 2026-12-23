@@ -1,0 +1,378 @@
+"""claude-room-rejoin: outside, it checks the room and opens one window that runs itself with --inside; it changes nothing
+on --dry-run, on a value it refuses or on a room it cannot read. Inside, it ends the agent's session only with
+--end-session and only while idle, joins under the same name, accepts the development channels warning and no other
+dialog, hands over the prompt that very session left, and starts agent in its place when the join gets nowhere."""
+
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+
+BIN = pathlib.Path(__file__).resolve().parents[1] / "bin"
+SCRIPT = BIN / "claude-room-rejoin"
+
+# The screens of Claude Code 2.1.357, as tmux capture-pane gives them
+FOOTER = "  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+BUSY = "  ⏵⏵ bypass permissions on · esc to interrupt\n"
+CHANNELS = """  WARNING: Loading development channels
+  Channels: server:nereus-local
+  ❯ 1. I am using this for local development
+    2. Exit
+  enter to confirm · esc to cancel
+"""
+BYPASS = """  WARNING: Claude Code running in Bypass Permissions mode
+  ❯ No, exit
+    Yes, I accept
+  enter to confirm · esc to cancel
+"""
+TRUST = """ Trust this folder?
+ ❯ No, exit
+   Yes, I trust this folder
+ enter to confirm · esc to cancel
+"""
+
+# %70 is the script's window, %5 the one of the session to end
+TMUX = r"""#!/bin/sh
+echo "tmux $*" >> "$FAKE/calls"
+case "$1" in
+  new-window) echo "window: main:7 pane: %70" ;;
+  display-message) echo "${FAKE_WIDTH:-184}" ;;
+  list-panes) cat "$FAKE/panes" ;;
+  capture-pane) case "$*" in *%5) cat "$FAKE/old-screen" ;; *) cat "$FAKE/screen" ;; esac ;;
+  send-keys)
+    if [ "$4" = -l ]; then
+      echo "$5" > "$FAKE/typed"
+      [ -n "$FAKE_DIALOG" ] && cp "$FAKE/dialog" "$FAKE/screen" || echo "❯ $5" >> "$FAKE/screen"
+    elif grep -q 'Loading development' "$FAKE/screen"; then
+      cp "$FAKE/footer" "$FAKE/screen"
+    elif grep -q '^/remote-control$' "$FAKE/typed" && [ -z "$FAKE_NO_REMOTE" ]; then
+      echo "  /remote-control is active" >> "$FAKE/screen"
+    fi ;;
+esac
+"""
+
+# The join lives until the script's helper beside it is done, as a session outlives the keys typed at its start
+NEREUS = r"""#!/bin/sh
+echo "nereus $*" >> "$FAKE/calls"
+case "$2" in
+  get|list) [ -z "$FAKE_NO_ROOM" ] || { echo "no room" >&2; exit 1; } ;;
+  join)
+    [ -z "$FAKE_JOIN_FAILS" ] || exit 7
+    while [ "$(pgrep -P "$PPID" | wc -l)" -gt 1 ]; do /bin/sleep 0.02; done
+    [ -z "$FAKE_EDITED" ] || echo 'echo leftover >> "$FAKE/calls"' >> "$FAKE_EDITED" ;;
+esac
+"""
+
+# No waiting, but for the session's slower hook
+SLEEP = """#!/bin/sh
+[ ! -e "$PROMPTS/late" ] || /bin/sleep 0.05
+"""
+
+# A session: on SIGTERM one SessionEnd hook frees the name, and a slower one records the prompt it archived
+SESSION = r"""
+trap 'touch "$PROMPTS/late"; agent-name release --session-id held-session; /bin/sleep 0.2; [ -n "$FAKE_NO_RECORD" ] || printf "session_id=held-session\narchive=%s\nstarted=1\n" "$ARCHIVE" > "$PROMPTS/enid.ended"; rm "$PROMPTS/late"; exit 0' TERM
+echo ready
+while :; do /bin/sleep 0.02; done
+"""
+
+
+class ClaudeRoomRejoin(unittest.TestCase):
+  def setUp(self):
+    folder = tempfile.TemporaryDirectory()
+    self.addCleanup(folder.cleanup)
+    self.root = pathlib.Path(folder.name).resolve()
+    self.home = self.root / "home"
+    self.home.mkdir()
+    self.register(True)
+    self.directory = self.root / "reef"
+    subprocess.run(["git", "init", "--quiet", str(self.directory)], check=True, capture_output=True)
+    self.prompts = self.directory / ".git" / "session-prompts"
+    self.prompts.mkdir()
+    (self.prompts / "enid.md").write_text("prompt\n")
+    self.archive = self.root / "enid-2026-12-23.md"
+    self.archive.write_text("prompt\n")
+    fake = self.root / "fake-bin"
+    fake.mkdir()
+    self.write("panes", "")
+    self.write("typed", "")
+    self.write("footer", FOOTER)
+    self.write("screen", CHANNELS)
+    self.write("old-screen", FOOTER)
+    for name, body in (("tmux", TMUX), ("nereus", NEREUS), ("sleep", SLEEP),
+                       ("claude", '#!/bin/sh\necho "claude $*" >> "$FAKE/calls"\n')):
+      (fake / name).write_text(body)
+      (fake / name).chmod(0o755)
+    # agent and agent-name are the real ones (the script puts its own folder first on the PATH), with a state of their own.
+    self.environment = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "HOME": str(self.home), "FAKE": str(self.root),
+                        "TMUX": "fake", "TMUX_PANE": "%70", "AGENT_NAME_STATE_DIR": str(self.root / "agent-names"),
+                        "AGENT_TIP_CHANCE": "0", "ARCHIVE": str(self.archive), "PROMPTS": str(self.prompts)}
+    for name in ("AGENT_NAME", "AGENT_REMOTE"):
+      self.environment.pop(name, None)
+
+  def write(self, name, text):
+    (self.root / name).write_text(text)
+
+  def register(self, registered):
+    servers = {"nereus-local": {}} if registered else {}
+    (self.home / ".claude.json").write_text(json.dumps({"mcpServers": servers}))
+
+  def hold_session(self):
+    """A live session of enid in the pane %5."""
+    session = subprocess.Popen(["bash", "-c", SESSION], env=self.environment, stdout=subprocess.PIPE, text=True)
+    session.stdout.readline()
+    self.addCleanup(session.stdout.close)
+    # Waited for at once: a zombie would still count as alive
+    waiter = threading.Thread(target=session.wait)
+    waiter.start()
+    self.addCleanup(waiter.join)
+    self.addCleanup(lambda: session.poll() is None and session.kill())
+    subprocess.run([str(BIN / "agent-name"), "acquire", "--session-id", "held-session", "--pid", str(session.pid), "--name",
+                    "enid", "--exact"], env=self.environment, check=True, capture_output=True)
+    self.write("panes", f"1 %1\n{session.pid} %5\n")
+    return session
+
+  def run_script(self, *arguments, agent="enid"):
+    return subprocess.run([str(SCRIPT), "--agent", agent, "--room", "nereus", "--directory", str(self.directory), *arguments],
+                          env=self.environment, capture_output=True, text=True, timeout=60)
+
+  def starting(self, prefix):
+    calls = self.root / "calls"
+    return [call for call in calls.read_text().splitlines() if call.startswith(prefix)] if calls.exists() else []
+
+  def typed(self):
+    return [call.split(" -l ", 1)[1] for call in self.starting("tmux send-keys") if " -l " in call]
+
+  def changes(self):
+    """What was called apart from reading a screen, the panes or a room."""
+    reads = ("tmux capture-pane", "tmux list-sessions", "tmux display-message", "tmux list-panes", "nereus rooms get")
+    return [call for call in self.starting("") if not call.startswith(reads)]
+
+  # Outside
+
+  def test_dry_run_changes_nothing(self):
+    self.register(False)
+    self.hold_session()
+    result = self.run_script("--dry-run")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("would run: nereus mcp local add", result.stdout)
+    self.assertIn("would wait: up to 7200s for the session of enid to end", result.stdout)
+    self.assertIn("nereus rooms join nereus --name enid --permission-mode bypassPermissions --tmux", result.stdout)
+    self.assertEqual(self.starting(""), [])
+
+  def test_a_value_out_of_shape_opens_no_window(self):
+    for arguments, message in (({"agent": "enid;id"}, "give the agent's name"), ({}, "not a permission mode: none")):
+      with self.subTest(message=message):
+        result = self.run_script(*([] if arguments else ["--permission-mode", "none"]), **arguments)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(message, result.stderr)
+        self.assertEqual(self.starting(""), [])
+
+  def test_a_room_that_is_not_read_changes_nothing(self):
+    self.environment["FAKE_NO_ROOM"] = "1"
+    session = self.hold_session()
+    result = self.run_script("--end-session")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("nothing changed", result.stderr)
+    self.assertEqual(self.changes(), [])
+    self.assertIsNone(session.poll())
+
+  def test_the_window_runs_the_script_inside_and_asks_for_the_exit(self):
+    self.hold_session()
+    result = self.run_script()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("type /exit in the session of enid", result.stdout)
+    windows = self.starting("tmux new-window")
+    self.assertEqual(len(windows), 1)
+    self.assertIn("-n enid-rejoin ", windows[0])
+    self.assertIn(f"--inside --agent enid --directory {self.directory} --permission-mode bypassPermissions --wait 7200 "
+                  "--room nereus ;", windows[0])
+
+  def test_the_options_travel_to_the_window(self):
+    result = self.run_script("--permission-mode", "auto", "--end-session")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("--permission-mode auto --wait 7200 --room nereus --end-session ;", self.starting("tmux new-window")[0])
+
+  def test_the_local_server_is_registered_when_missing(self):
+    self.register(False)
+    result = self.run_script()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.starting("nereus mcp"), ["nereus mcp local add"])
+
+  # Inside: the end of the old session
+
+  def test_without_end_session_a_live_session_is_left_alone(self):
+    session = self.hold_session()
+    result = self.run_script("--inside", "--wait", "0")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("did not end in 0s: nothing started", result.stderr)
+    self.assertEqual(self.changes(), [])
+    self.assertIsNone(session.poll())
+
+  def test_a_busy_session_or_one_with_a_dialog_open_is_not_ended(self):
+    session = self.hold_session()
+    for screen in ("  esc to interrupt\n" + BUSY, BYPASS):
+      with self.subTest(screen=screen):
+        self.write("old-screen", screen)
+        result = self.run_script("--inside", "--end-session", "--wait", "1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("nothing started", result.stderr)
+        self.assertEqual(self.changes(), [])
+        self.assertIsNone(session.poll())
+
+  def test_words_of_the_conversation_do_not_make_it_busy(self):
+    self.hold_session()
+    self.write("old-screen", "● it says esc to interrupt\n" + FOOTER)
+    result = self.run_script("--inside", "--end-session", "--wait", "20")
+    self.assertEqual(result.returncode, 0, result.stderr)
+
+  def test_a_session_in_a_narrow_pane_is_not_ended(self):
+    self.environment["FAKE_WIDTH"] = "60"
+    session = self.hold_session()
+    result = self.run_script("--inside", "--end-session")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("too narrow", result.stderr)
+    self.assertIsNone(session.poll())
+
+  def test_a_session_in_no_pane_is_not_ended(self):
+    session = self.hold_session()
+    self.write("panes", "999999999 %5\n")
+    result = self.run_script("--inside", "--end-session")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("in no tmux pane", result.stderr)
+    self.assertIsNone(session.poll())
+
+  def test_another_session_that_takes_the_name_is_not_ended(self):
+    self.hold_session()
+    self.write("old-screen", BUSY)
+    # An agent-name whose second answer gives the name to another process
+    (self.root / "fake-bin" / "agent-name").write_text(
+      '#!/bin/sh\n[ -e "$FAKE/seen" ] && pid=102 || pid=101\ntouch "$FAKE/seen"\necho "enid s $pid alive now"\n')
+    (self.root / "fake-bin" / "agent-name").chmod(0o755)
+    copy = self.root / "claude-room-rejoin"
+    shutil.copy(SCRIPT, copy)
+    self.write("panes", "101 %5\n")
+    result = subprocess.run([str(copy), "--inside", "--end-session", "--agent", "enid", "--directory", str(self.directory)],
+                            env=self.environment, capture_output=True, text=True, timeout=60)
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("another session took the name enid", result.stderr)
+    self.assertEqual(self.changes(), [])
+
+  # Inside: the whole way
+
+  def test_an_idle_session_ends_and_the_new_one_gets_its_prompt(self):
+    self.hold_session()
+    result = self.run_script("--inside", "--end-session")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.changes(), [
+      "tmux rename-window -t %70 enid",
+      "nereus rooms join nereus --name enid --permission-mode bypassPermissions --tmux",
+      "tmux send-keys -t %70 Enter",
+      "tmux send-keys -t %70 -l /remote-control",
+      "tmux send-keys -t %70 Enter",
+      f"tmux send-keys -t %70 -l Follow the session prompt your last session left: {self.archive}",
+      "tmux send-keys -t %70 Enter"])
+
+  def test_a_prompt_the_session_did_not_rewrite_is_said_stale(self):
+    self.hold_session()
+    (self.prompts / "enid.md").write_text("old\n")
+    (self.prompts / "enid.session").write_text(f"{int(time.time()) + 60}\n")
+    result = self.run_script("--inside", "--end-session")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn(f"{self.archive} (STALE: ", self.typed()[-1])
+
+  def test_the_prompt_of_another_session_is_not_handed_over(self):
+    (self.prompts / "enid.ended").write_text(f"session_id=older\narchive={self.archive}\nstarted=1\n")
+    result = self.run_script("--inside")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("left no session prompt", self.typed()[-1])
+    self.assertNotIn(str(self.archive), self.typed()[-1])
+
+  def test_a_prompt_whose_record_never_comes_is_said(self):
+    self.environment["FAKE_NO_RECORD"] = "1"
+    self.hold_session()
+    result = self.run_script("--inside", "--end-session")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("was not found: tell the owner", self.typed()[-1])
+
+  def test_every_permission_mode_joins_with_it_and_hands_over(self):
+    footers = {"auto": "  ⏵⏵ auto mode on (shift+tab to cycle)\n", "acceptEdits": "  ⏵⏵ accept edits on (shift+tab to cycle)\n",
+               "manual": "  ⏸ manual mode on · ? for shortcuts\n", "plan": "  ⏸ plan mode on (shift+tab to cycle)\n"}
+    for mode, footer in footers.items():
+      with self.subTest(mode=mode):
+        (self.root / "calls").unlink(missing_ok=True)
+        self.write("screen", CHANNELS)
+        self.write("footer", footer)
+        result = self.run_script("--inside", "--permission-mode", mode)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.starting("nereus"),
+                         [f"nereus rooms join nereus --name enid --permission-mode {mode} --tmux"])
+        self.assertEqual(len(self.typed()), 2)
+
+  def test_remote_control_that_stays_off_is_said_in_the_prompt(self):
+    self.environment["FAKE_NO_REMOTE"] = "1"
+    result = self.run_script("--inside")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("Remote Control did not turn on", self.typed()[-1])
+
+  # Inside: what fails
+
+  def assert_fell_back(self, result, reason):
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.starting("tmux send-keys"), [])
+    sessions = self.starting("claude")
+    self.assertEqual(len(sessions), 1)
+    self.assertIn("--name enid", sessions[0])
+    self.assertIn("--remote-control enid", sessions[0])
+    self.assertIn(reason, sessions[0])
+
+  def test_a_join_that_fails_types_nothing_and_starts_agent(self):
+    self.environment["FAKE_JOIN_FAILS"] = "1"
+    self.hold_session()
+    result = self.run_script("--inside", "--end-session")
+    self.assert_fell_back(result, "nereus rooms join ended with code 7")
+    self.assertIn(str(self.archive), self.starting("claude")[0])
+
+  def test_another_dialog_gets_no_key_and_starts_agent(self):
+    for screen in (BYPASS, TRUST, CHANNELS.replace("nereus-local", "other"), CHANNELS.replace("❯ 1.", "  1.")):
+      with self.subTest(screen=screen):
+        (self.root / "calls").unlink(missing_ok=True)
+        self.write("screen", screen)
+        self.assert_fell_back(self.run_script("--inside"), "did not reach its prompt")
+
+  def test_a_dialog_that_opens_while_typing_gets_no_enter(self):
+    self.environment["FAKE_DIALOG"] = "1"
+    self.write("dialog", TRUST)
+    result = self.run_script("--inside")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    # The one Enter is the channels warning's
+    self.assertEqual(self.starting("tmux send-keys"),
+                     ["tmux send-keys -t %70 Enter", "tmux send-keys -t %70 -l /remote-control"])
+    self.assertEqual(len(self.starting("claude")), 1)
+
+  def test_the_fallback_keeps_the_permission_mode(self):
+    self.environment["FAKE_JOIN_FAILS"] = "1"
+    result = self.run_script("--inside", "--permission-mode", "manual")
+    self.assert_fell_back(result, "code 7")
+    modes = [word for before, word in zip(self.starting("claude")[0].split(), self.starting("claude")[0].split()[1:])
+             if before == "--permission-mode"]
+    self.assertEqual(modes[-1], "manual")
+
+  def test_an_edit_of_the_script_while_the_session_lives_runs_nothing(self):
+    copy = self.root / "claude-room-rejoin"
+    shutil.copy(SCRIPT, copy)
+    self.environment |= {"FAKE_EDITED": str(copy), "PATH": f"{self.environment['PATH']}:{BIN}"}
+    result = subprocess.run([str(copy), "--inside", "--agent", "enid", "--directory", str(self.directory)],
+                            env=self.environment, capture_output=True, text=True, timeout=60)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(len(self.typed()), 2)
+    self.assertIn("leftover", copy.read_text().splitlines()[-1])
+    self.assertEqual(self.starting("leftover"), [])
+
+
+if __name__ == "__main__":
+  unittest.main()

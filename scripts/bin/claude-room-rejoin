@@ -1,0 +1,464 @@
+#!/bin/bash
+this_script_path="$(realpath "${0}")"
+this_script_name="${this_script_path##*/}"
+this_script_directory="${this_script_path%/*}"
+
+PATH="${this_script_directory}:${PATH}"
+
+show_usage() {
+  cat <<EOF
+
+  Restarts an agent's Claude Code session connected to a Triton room. Opens a
+  new tmux window that waits for the agent's session to end, runs "nereus rooms
+  join" there under the same name, accepts Claude Code's warning on development
+  channels, turns Remote Control on and hands over the session prompt the ended
+  session left. When the session does not get that far, "agent" starts in its
+  place under the same name and says why.
+
+    Options:
+
+      -h,  --help          Show this help
+      -a,  --agent         Agent name to keep (default: AGENT_NAME)
+      -r,  --room          Room to join (default: the one of the folder's git origin)
+      -d,  --directory     Folder the session starts in (default: current folder)
+      -p,  --permission-mode  bypassPermissions, auto, acceptEdits, manual or plan
+                           (default: bypassPermissions, as agent; a room other
+                           people write in calls for one that asks)
+      -e,  --end-session   End the agent's session once it is idle; without it, type
+                           /exit in that session (default: false)
+      -w,  --wait          Seconds to wait for the session to end (default: 7200)
+      -dr, --dry-run       Show what would run, and change nothing (default: false)
+
+    Examples:
+
+      ${this_script_name} --agent enid --room nereus
+
+      ${this_script_name} --agent enid --room nereus --end-session
+
+      ${this_script_name} --agent enid --room nereus --directory ~/git/getnereus/nereus --dry-run
+
+EOF
+}
+
+fail() {
+  echo "${this_script_name}: ${1}" >&2
+  exit 1
+}
+
+agent="${AGENT_NAME}"
+room=""
+directory="${PWD}"
+permission_mode="bypassPermissions"
+wait_seconds="7200"
+end_session="false"
+dry_run="false"
+inside="false"
+
+while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
+  case "${1}" in
+    -h | --help )
+      show_usage
+      exit 1
+      ;;
+
+    -a | --agent )
+      shift
+      agent="${1?}"
+      ;;
+
+    -r | --room )
+      shift
+      room="${1?}"
+      ;;
+
+    -d | --directory )
+      shift
+      directory="${1?}"
+      ;;
+
+    -p | --permission-mode )
+      shift
+      permission_mode="${1?}"
+      ;;
+
+    -e | --end-session )
+      end_session="true"
+      ;;
+
+    -w | --wait )
+      shift
+      wait_seconds="${1?}"
+      ;;
+
+    -dr | --dry-run )
+      if [[ "${2}" =~ ^(true|false)$ ]]; then
+        dry_run="${2}"
+        shift
+      else
+        dry_run="true"
+      fi
+      ;;
+
+    --inside )
+      # Internal: this run is the one in the new window
+      inside="true"
+      ;;
+
+    * )
+      echo "Invalid option: ${1}" >&2
+      show_usage
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+[[ "${agent}" =~ ^[a-z][a-z0-9-]*$ ]] || fail "give the agent's name with --agent (lowercase letters, digits and dashes)"
+[[ -z "${room}" || "${room}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || fail "not a room's name: ${room}"
+[[ "${permission_mode}" =~ ^(bypassPermissions|auto|acceptEdits|manual|plan)$ ]] \
+  || fail "not a permission mode: ${permission_mode}"
+[[ "${wait_seconds}" =~ ^[0-9]+$ ]] || fail "--wait takes a number of seconds"
+[[ -d "${directory}" ]] || fail "no such folder: ${directory}"
+directory="$(realpath "${directory}")"
+
+room_option=()
+if [[ -n "${room}" ]]; then
+  room_option=("${room}")
+fi
+
+join_command=(
+  nereus rooms join
+  "${room_option[@]}"
+  --name "${agent}"
+  --permission-mode "${permission_mode}"
+  --tmux
+)
+
+# "<session id> <pid>" of the live session that holds the agent's name, nothing when there is none
+agent_session() {
+  agent-name list 2> /dev/null \
+    | awk -v name="${agent}" '$1 == name && $4 == "alive" { print $2, $3 }'
+}
+
+# The registration puts the room's tools and hooks in Claude Code's user scope; once per machine
+local_server_registered() {
+  jq --exit-status '.mcpServers["nereus-local"]' "${HOME}/.claude.json" > /dev/null 2>&1
+}
+
+# The API answers for the room, with no login to open: checked before anything changes
+room_is_readable() {
+  if [[ -n "${room}" ]]; then
+    timeout 30 nereus rooms get "${room}" < /dev/null > /dev/null
+  else
+    timeout 30 nereus rooms list < /dev/null > /dev/null
+  fi
+}
+
+screen_of() {
+  tmux capture-pane -p -J -t "${1?}"
+}
+
+# The footer Claude Code shows when its prompt takes text, and no dialog is open: the last one on the screen
+footer_of() {
+  screen_of "${1?}" \
+    | grep --extended-regexp '^ *(⏵⏵|⏸) (bypass permissions|accept edits|(auto|manual|plan) mode) on' \
+    | tail -1
+}
+
+prompt_shows() {
+  [[ -n "$(footer_of "${1?}")" ]]
+}
+
+# The footer itself says when a turn runs; the same words in the conversation above it say nothing
+is_idle() {
+  local footer
+
+  footer="$(footer_of "${1?}")"
+  [[ -n "${footer}" && "${footer}" != *"esc to interrupt"* ]]
+}
+
+# The tmux pane a process runs in
+pane_of() {
+  local pid="${1?}"
+  local panes
+
+  panes="$(tmux list-panes -a -F '#{pane_pid} #{pane_id}')"
+  while [[ "${pid}" =~ ^[0-9]+$ ]] && (( pid > 1 )); do
+    awk -v pid="${pid}" '$1 == pid { print $2; found = 1 } END { exit !found }' <<< "${panes}" && return 0
+    pid="$(ps -o ppid= -p "${pid}" | tr -d ' ')"
+  done
+
+  return 1
+}
+
+# Only the development channels warning, whole, about the room's own server, with the choice that accepts it marked. The
+# other dialogs (folder trust, bypass permissions) look alike and mark "No, exit": they never get a key.
+channels_warning_shows() {
+  local screen
+  screen="$(screen_of "${TMUX_PANE}")"
+
+  grep --quiet --fixed-strings 'WARNING: Loading development channels' <<< "${screen}" \
+    && grep --quiet --extended-regexp '^ *Channels: server:nereus-local *$' <<< "${screen}" \
+    && grep --quiet --extended-regexp '^ *❯ 1\. I am using this for local development *$' <<< "${screen}"
+}
+
+# Types a line in this pane, only while Claude Code's prompt takes it. Enter goes only to a screen that shows the line
+# and no dialog, which could have opened meanwhile
+type_line() {
+  local text="${1?}"
+  local screen
+  local tries
+
+  for (( tries = 0; tries < 30; tries++ )); do
+    if prompt_shows "${TMUX_PANE}"; then
+      tmux send-keys -t "${TMUX_PANE}" -l "${text}"
+      sleep 1
+      screen="$(screen_of "${TMUX_PANE}")"
+      [[ "${screen}" == *"${text:0:15}"* && "${screen}" != *"esc to cancel"* ]] || return 1
+      tmux send-keys -t "${TMUX_PANE}" Enter
+      return 0
+    fi
+    sleep 1
+  done
+
+  return 1
+}
+
+# Ends what the join started, so the run goes on to the fallback: Claude Code first, the join when it stays
+give_up() {
+  local child
+  local tries
+
+  echo "${1?}" > "${state_directory}/reason"
+  for child in $(pgrep --parent "${$}"); do
+    [[ "${child}" == "${BASHPID}" ]] && continue
+    pkill -TERM --parent "${child}"
+    for (( tries = 0; tries < 10; tries++ )); do
+      kill -0 "${child}" 2> /dev/null || break
+      sleep 1
+    done
+    kill -TERM "${child}" 2> /dev/null
+  done
+}
+
+# Runs beside the join and types in its pane
+hand_over() {
+  local prompt_line="${1}"
+  local accepted="false"
+  local remote="false"
+  local tries
+
+  for (( tries = 0; tries < 300; tries++ )); do
+    if [[ "${accepted}" == "false" ]] && channels_warning_shows; then
+      tmux send-keys -t "${TMUX_PANE}" Enter
+      accepted="true"
+    elif prompt_shows "${TMUX_PANE}"; then
+      break
+    fi
+    sleep 1
+  done
+  if (( tries == 300 )); then
+    give_up "Claude Code did not reach its prompt in 5 minutes"
+    return
+  fi
+
+  sleep 2
+  if ! type_line '/remote-control'; then
+    give_up "Claude Code's prompt was gone before Remote Control could be turned on"
+    return
+  fi
+  for (( tries = 0; tries < 30; tries++ )); do
+    if screen_of "${TMUX_PANE}" | grep --quiet --fixed-strings '/remote-control is active'; then
+      remote="true"
+      break
+    fi
+    sleep 1
+  done
+
+  # From here on the session is the owner's: its end is an end, not a failure
+  touch "${state_directory}/ready"
+  if [[ "${remote}" == "false" ]]; then
+    prompt_line="Remote Control did not turn on in this session: tell the owner. ${prompt_line}"
+  fi
+  type_line "${prompt_line}"
+}
+
+# Waits for the agent's session to end, ending it when asked, and sets prompt_line to what the new one is told
+wait_for_the_end() {
+  local deadline=$(( SECONDS + wait_seconds ))
+  local git_directory
+  local prompts
+  local session_id
+  local pid
+  local first_pid=""
+  local last_session_id=""
+  local pane=""
+  local idle=0
+  local asked="false"
+  local saved=0
+  local started=0
+  local archive
+  local tries
+
+  prompt_line="You are back, restarted by claude-room-rejoin, and your last session left no session prompt: tell the owner."
+  git_directory="$(git -C "${directory}" rev-parse --path-format=absolute --git-common-dir 2> /dev/null)"
+  prompts="${git_directory}/session-prompts/${agent}"
+
+  while read -r session_id pid <<< "$(agent_session)" && [[ -n "${pid}" ]]; do
+    if [[ -z "${first_pid}" ]]; then
+      first_pid="${pid}"
+      if [[ "${end_session}" == "true" ]]; then
+        pane="$(pane_of "${pid}")" || fail "the session of ${agent} is in no tmux pane: nothing ended, nothing started"
+        # A narrow pane cuts the footer, which says whether a turn runs
+        (( $(tmux display-message -p -t "${pane}" '#{pane_width}') >= 100 )) \
+          || fail "the pane ${pane} of ${agent} is too narrow to tell whether it is idle: nothing ended, nothing started"
+        echo "waiting for the session of ${agent} (${pane}) to be idle, to end it"
+      else
+        echo "waiting for the session of ${agent} to end: type /exit in it"
+      fi
+    fi
+    if [[ "${pid}" != "${first_pid}" ]]; then
+      [[ "${asked}" == "true" ]] && fall_back "the name ${agent} was taken by another session" unnamed
+      fail "another session took the name ${agent}: nothing started"
+    fi
+    (( SECONDS < deadline )) || fail "the session of ${agent} did not end in ${wait_seconds}s: nothing started"
+    # /clear gives the same process another session id
+    last_session_id="${session_id}"
+    saved="$(stat --format %Y "${prompts}.md" 2> /dev/null || echo 0)"
+    started="$(cat "${prompts}.session" 2> /dev/null || echo 0)"
+
+    if [[ "${end_session}" == "true" && "${asked}" == "false" ]]; then
+      if is_idle "${pane}"; then
+        idle=$(( idle + 1 ))
+      else
+        idle=0
+      fi
+      if (( idle >= 5 )); then
+        # Claude Code runs its SessionEnd hooks on SIGTERM; no key goes to the session
+        kill -TERM "${pid}"
+        asked="true"
+      fi
+    fi
+    sleep 1
+  done
+
+  # What session-prompt's SessionEnd hook records for this very session: it runs beside the hook that frees the name, so
+  # its record may come later
+  [[ -n "${last_session_id}" && "${saved}" != "0" ]] || return 0
+  for (( tries = 0; tries < 10; tries++ )); do
+    grep --quiet --line-regexp --fixed-strings "session_id=${last_session_id}" "${prompts}.ended" 2> /dev/null && break
+    sleep 1
+  done
+  if (( tries == 10 )); then
+    prompt_line="You are back, restarted by claude-room-rejoin, but the archive of your last session's prompt was not found: tell the owner, and look for it in ~/.claude/prompts and in ${prompts}.md."
+    return 0
+  fi
+  archive="$(sed --quiet 's/^archive=//p' "${prompts}.ended")"
+  [[ -r "${archive}" ]] || return 0
+  prompt_line="Follow the session prompt your last session left: ${archive}"
+  if [[ "${saved}" =~ ^[0-9]+$ && "${started}" =~ ^[0-9]+$ ]] && (( saved < started )); then
+    prompt_line+=" (STALE: that session did not rewrite it; tell the owner before following it)"
+  fi
+}
+
+# agent in place of the session in the room: the owner is never left without one. It takes this process's place, so the
+# name reserved here is its own.
+fall_back() {
+  local reason="${1?}"
+  local name_options=(--name "${agent}")
+
+  [[ "${2:-}" == "unnamed" ]] && name_options=()
+  echo "${this_script_name}: ${reason}; starting agent in its place" >&2
+  rm --recursive --force "${state_directory}"
+  exec agent \
+    "${name_options[@]}" \
+    --permission-mode "${permission_mode}" \
+    "The restart of ${agent} into the Triton room failed: ${reason}. This session is not in the room. Tell the owner first, with a PushNotification. ${prompt_line}"
+}
+
+run_inside() {
+  local helper
+  local code
+
+  state_directory="$(mktemp --directory)"
+  trap 'rm --recursive --force "${state_directory}"' EXIT
+  cd "${directory}" || fail "cannot enter ${directory}"
+
+  wait_for_the_end
+
+  # The new session's hook takes the reservation over from this process, its ancestor
+  agent-name acquire --session-id "launcher-${$}" --pid "${$}" --name "${agent}" --exact > /dev/null \
+    || fall_back "the name ${agent} was taken by another session" unnamed
+  # agent-name leaves a window named by hand alone, and <agent>-rejoin counts as one: the name is given here
+  tmux rename-window -t "${TMUX_PANE}" "${agent}"
+
+  hand_over "${prompt_line}" &
+  helper="${!}"
+  "${join_command[@]}"
+  code="${?}"
+  # Nothing is typed in this pane once the join is over
+  kill "${helper}" 2> /dev/null
+  wait "${helper}" 2> /dev/null
+
+  [[ -e "${state_directory}/ready" ]] && return "${code}"
+  fall_back "$(cat "${state_directory}/reason" 2> /dev/null || echo "nereus rooms join ended with code ${code} before the session was ready")"
+}
+
+if [[ "${dry_run}" == "true" ]]; then
+  local_server_registered || echo "would run: nereus mcp local add"
+  if [[ -n "$(agent_session)" ]]; then
+    if [[ "${end_session}" == "true" ]]; then
+      echo "would end: the session of ${agent}, once idle, within ${wait_seconds}s"
+    else
+      echo "would wait: up to ${wait_seconds}s for the session of ${agent} to end"
+    fi
+  fi
+  echo "would run in ${directory}: ${join_command[*]}"
+  exit 0
+fi
+
+if [[ "${inside}" == "false" ]]; then
+  tmux list-sessions > /dev/null 2>&1 || fail "no tmux server is running"
+  command -v nereus > /dev/null || fail "nereus is not on the PATH"
+  if ! local_server_registered; then
+    nereus mcp local add || fail "nereus mcp local add failed"
+  fi
+  room_is_readable || fail "the room was not read (see above): nothing changed"
+
+  inside_command=(
+    "${this_script_path}"
+    --inside
+    --agent "${agent}"
+    --directory "${directory}"
+    --permission-mode "${permission_mode}"
+    --wait "${wait_seconds}"
+  )
+  if [[ -n "${room}" ]]; then
+    inside_command+=(--room "${room}")
+  fi
+  if [[ "${end_session}" == "true" ]]; then
+    inside_command+=(--end-session)
+  fi
+  # A login shell for the PATH, and a shell left behind so a failure stays on the screen. The command goes to tmux as
+  # separate arguments, which it runs with no shell of its own, and the folder never as -c, which tmux expands as a
+  # format (#(...) runs a command): the run inside enters it.
+  inner="$(printf '%q ' "${inside_command[@]}"); exec bash"
+  tmux new-window \
+    -d \
+    -P \
+    -F 'window: #{session_name}:#{window_index} pane: #{pane_id}' \
+    -n "${agent}-rejoin" \
+    bash -lc "${inner}" || fail "tmux opened no window"
+  if [[ -n "$(agent_session)" ]]; then
+    if [[ "${end_session}" == "true" ]]; then
+      echo "the session of ${agent} ends once idle: finish the turn now, the new one starts in that window"
+    else
+      echo "now type /exit in the session of ${agent}: the new one starts in that window"
+    fi
+  fi
+  exit 0
+fi
+
+# One line, read whole before it runs: the window keeps this script open for the session's whole life, and bash would go on
+# with whatever an edit of the file left after this point
+run_inside; exit

@@ -15,10 +15,10 @@ show_usage() {
   session left. When the session does not get that far, "agent" starts in its
   place under the same name and says why.
 
-  The Claude app shows the new session by the agent's name alone: "nereus rooms
-  join" has no way to give it a title yet. The title of the ended session ("<agent>:
-  <title>") stays in the new one's environment as AGENT_TITLE, for a later restart,
-  and the app shows it when "agent" starts in the room's place.
+  The Claude app goes on showing the session as "<agent>: <title>" when "nereus
+  rooms join" has --title; with an older nereus it shows the agent's name alone,
+  and the title stays in the new session's environment as AGENT_TITLE for a later
+  restart.
 
     Options:
 
@@ -156,11 +156,33 @@ join_command=(
   --permission-mode "${permission_mode}"
   --tmux
 )
+titled_join="false"
 
 # "<session id> <pid>" of the live session that holds the agent's name, nothing when there is none
 agent_session() {
   agent-name list 2> /dev/null \
     | awk -v name="${agent}" '$1 == name && $4 == "alive" { print $2, $3 }'
+}
+
+# Whether the installed nereus gives Claude Code a title: with it the join turns Remote Control on by itself
+join_takes_a_title() {
+  [[ "$(nereus rooms join --help 2> /dev/null)" == *"--title"* ]]
+}
+
+# Hands the title over to the join, when there is one and the join takes it; at most the 40 characters it accepts
+give_title_to_the_join() {
+  [[ -n "${title}" ]] && join_takes_a_title || return 0
+  join_command+=(--title "$(one_line "${title:0:40}")")
+  titled_join="true"
+}
+
+# Claude Code records the Remote Control session in its own file of the process
+remote_control_is_on() {
+  local pid
+
+  read -r _ pid <<< "$(agent_session)"
+  [[ -n "${pid}" ]] || return 1
+  jq --exit-status '.bridgeSessionId // empty' "${HOME}/.claude/sessions/${pid}.json" > /dev/null 2>&1
 }
 
 # Free text as one line with nothing a terminal would take for a key: a line break typed in a prompt sends it
@@ -335,14 +357,17 @@ hand_over() {
   fi
 
   # Never with the title after it: Claude Code turns Remote Control on under the session's name and sends the words as a
-  # prompt, which the agent acts on. Only --remote-control on claude's command line names it
+  # prompt, which the agent acts on. Only --remote-control on claude's command line names it, as a join with a title does;
+  # typed after that join, the command would open its dialog
   sleep 2
-  if ! type_line '/remote-control'; then
+  if [[ "${titled_join}" == "false" ]] && ! type_line '/remote-control'; then
     give_up "Claude Code's prompt was gone before Remote Control could be turned on"
     return
   fi
   for (( tries = 0; tries < 30; tries++ )); do
-    if screen_of "${TMUX_PANE}" | grep --quiet --fixed-strings '/remote-control is active'; then
+    if [[ "${titled_join}" == "true" ]]; then
+      remote_control_is_on && remote="true" && break
+    elif screen_of "${TMUX_PANE}" | grep --quiet --fixed-strings '/remote-control is active'; then
       remote="true"
       break
     fi
@@ -482,6 +507,7 @@ run_inside() {
   else
     unset AGENT_TITLE
   fi
+  give_title_to_the_join
 
   hand_over "${prompt_line}" &
   helper="${!}"
@@ -504,11 +530,16 @@ if [[ "${dry_run}" == "true" ]]; then
       echo "would wait: up to ${wait_seconds}s for the session of ${agent} to end"
     fi
   fi
-  echo "would run in ${directory}: ${join_command[*]}"
   if [[ "${title_given}" == "false" ]] && read -r session_id pid <<< "$(agent_session)" && [[ -n "${pid}" ]]; then
     title="$(title_of_session "${session_id}" "${pid}")"
   fi
-  echo "title kept for a later restart: ${title:-none}"
+  give_title_to_the_join
+  echo "would run in ${directory}:$(printf ' %q' "${join_command[@]}")"
+  if [[ "${titled_join}" == "true" ]]; then
+    echo "would show in the Claude app: ${agent}: ${join_command[-1]}"
+  else
+    echo "title kept for a later restart: ${title:-none}"
+  fi
   exit 0
 fi
 

@@ -15,10 +15,10 @@ show_usage() {
   session left. When the session does not get that far, "agent" starts in its
   place under the same name and says why.
 
-  The Claude app goes on showing the session as "<agent>: <title>": the title is
-  the one the ended session has (a rename), else the one it was started with
-  (agent --title), and none when it shows its name alone. The agent's name, the
-  address in the room, stays one word.
+  The Claude app shows the new session by the agent's name alone: "nereus rooms
+  join" has no way to give it a title yet. The title of the ended session ("<agent>:
+  <title>") stays in the new one's environment as AGENT_TITLE, for a later restart,
+  and the app shows it when "agent" starts in the room's place.
 
     Options:
 
@@ -29,9 +29,9 @@ show_usage() {
       -p,  --permission-mode  bypassPermissions, auto, acceptEdits, manual or plan
                            (default: bypassPermissions, as agent; a room other
                            people write in calls for one that asks)
-      -t,  --title         Words the Claude app shows after the agent's name, one line
-                           of at most 40 characters (default: the ones of the
-                           session that ends)
+      -t,  --title         Words to keep as the session's title, one line of at most
+                           40 characters (default: the ones of the session that
+                           ends)
       -e,  --end-session   End the agent's session once it is idle; without it, type
                            /exit in that session (default: false)
       -w,  --wait          Seconds to wait for the session to end (default: 7200)
@@ -318,7 +318,6 @@ hand_over() {
   local prompt_line="${1}"
   local accepted="false"
   local remote="false"
-  local remote_command="/remote-control"
   local tries
 
   for (( tries = 0; tries < 300; tries++ )); do
@@ -335,12 +334,10 @@ hand_over() {
     return
   fi
 
-  # With a name, Remote Control shows the session under it; without one, under the session's name, the agent's
-  if [[ -n "${title}" ]]; then
-    remote_command+=" ${agent}: ${title}"
-  fi
+  # Never with the title after it: Claude Code turns Remote Control on under the session's name and sends the words as a
+  # prompt, which the agent acts on. Only --remote-control on claude's command line names it
   sleep 2
-  if ! type_line "${remote_command}"; then
+  if ! type_line '/remote-control'; then
     give_up "Claude Code's prompt was gone before Remote Control could be turned on"
     return
   fi
@@ -511,7 +508,7 @@ if [[ "${dry_run}" == "true" ]]; then
   if [[ "${title_given}" == "false" ]] && read -r session_id pid <<< "$(agent_session)" && [[ -n "${pid}" ]]; then
     title="$(title_of_session "${session_id}" "${pid}")"
   fi
-  echo "would show in the Claude app: ${agent}${title:+: ${title}}"
+  echo "title kept for a later restart: ${title:-none}"
   exit 0
 fi
 

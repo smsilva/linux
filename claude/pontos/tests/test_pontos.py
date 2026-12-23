@@ -563,6 +563,18 @@ class Pontos(unittest.TestCase):
     blocked = self.pontos.load(self.root / f"state/sessions/{self.session}/state.json")["blocked"]
     self.assertIn("the log shrank", blocked["2026-10-29/x.md"][0])
 
+  def test_the_name_of_a_git_setting_is_not_a_live_value(self):
+    name = "core.settingName"
+    with mock.patch.dict(os.environ, {"GIT_CONFIG_KEY_0": name, "GIT_CONFIG_KEY_12": name}):
+      self.assertEqual(self.pontos.check(f"git config {name}"), [])
+      self.assertEqual(self.pontos.redact(f"git config {name}"), (f"git config {name}", 0))
+
+  def test_a_variable_that_only_looks_like_a_git_setting_stays_checked(self):
+    live = "live-value-of-the-key-1234567890"
+    for variable in ("GIT_CONFIG_KEY", "GIT_CONFIG_KEY_FILE", "MY_GIT_CONFIG_KEY_0", "API_KEY_0"):
+      with mock.patch.dict(os.environ, {variable: live}):
+        self.assertIn(f"the live value of ${variable}", self.pontos.check(f"a {live} b"), variable)
+
   def blocked_by_a_live_value(self, extra=""):
     live = "live-value-of-the-token-1234567890"
     with mock.patch.dict(os.environ, {"GITHUB_TOKEN": live}):

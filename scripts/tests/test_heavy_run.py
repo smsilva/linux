@@ -28,7 +28,7 @@ import unittest.mock
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "bin" / "heavy-run"
 README = pathlib.Path(__file__).resolve().parents[2] / "claude" / "heavy-run" / "README.md"
 GAVE_UP = 75
-AS_SUITE = ("env", "RUN=make test")  # before a command: it runs the same, in the class of a suite, so it takes a slot
+AS_SUITE = ("env", "RUN=make deck-test")  # before a command: it runs the same, in the class of a suite, so it takes a slot
 CANCELLED = 79
 
 # A machine with nothing to say: 8 cores, every machine reading on its quiet side.
@@ -242,10 +242,10 @@ class Decision(unittest.TestCase):
       "scene": (["make", "test-e2e"], ["make", "test-e2e-idp"], ["make", "-C", "nereus", "test-e2e-platform"], ["make", "test-contract"],
                 ["sh", "-c", "make lint test-e2e-foo"], ["test/core", "--level", "e2e"], ["./test/core"], ["test/e2e/platform", "--keep-cluster"],
                 ["/home/u/git/nereus/test/e2e/presentations"], ["k3d", "cluster", "create", "nereus-scn-1"]),
-      "suite": (["make", "checks"], ["make", "test"], ["make", "lint", "test"], ["make", "deck-test"], ["make", "docs-build"],
+      "suite": (["make", "checks"], ["make", "test"], ["make", "lint", "test"], ["make", "deck-test"], ["make", "docs-build", "shellcheck"],
                 ["make", "test-integration-kube"], ["make", "test-contracts-list"], ["make", "checks", "CHECKS=lint"], ["uv", "run", "pytest"], ["python3", "-m", "unittest", "discover"],
                 ["docker", "build", "."]),
-      "small": (["sleep", "5"], ["make", "build"], ["sh", "-c", "touch started"], ["python3", "-m", "unittest", "scripts/tests/test_x.py"],
+      "small": (["sleep", "5"], ["make", "lint"], ["make", "docs-build"], ["make", "-C", "nereus", "lint", "docs-build"], ["make", "build"], ["sh", "-c", "touch started"], ["python3", "-m", "unittest", "scripts/tests/test_x.py"],
                 ["cat", "scenes"], ["make", "scenes-list"], ["scripts/checks/scenes"], ["cat", "test/scene-timing.md"],
                 # Nereus's old scene targets only print a hint now (getnereus/nereus#3465)
                 ["make", "scene"], ["make", "-C", "nereus", "scene-core"], ["make", "scene-presentations"],
@@ -255,6 +255,23 @@ class Decision(unittest.TestCase):
       for command in commands:
         with self.subTest(command=command):
           self.assertEqual(self.heavy_run.classify(command), expected)
+
+  def test_the_suites_that_keep_the_most_cores_busy_count_as_two_slots(self):
+    weights = {
+      2: ("make test", "make checks", "make --no-print-directory test-integration-browser", "make -C nereus lint test", "sh -c 'make test'"),
+      1: ("make deck-test", "make test-integration-kube", "make test-contract", "make test-e2e-presentations", "uv run pytest", "make tests", None),
+    }
+    for expected, commands in weights.items():
+      for command in commands:
+        with self.subTest(command=command):
+          self.assertEqual(self.heavy_run.weight({"command": command}), expected)
+    self.assertEqual(self.heavy_run.weight(None), 1, "a lock taken outside heavy-run")
+    self.assertEqual(self.heavy_run.used({1: {"command": "make test"}, 2: {"command": "make test-contract"}, 3: None}), 4)
+
+  def test_a_run_that_counts_as_two_needs_two_free_or_all_there_are(self):
+    fits = lambda command: [[self.heavy_run.fits({"command": command}, taken, slots) for taken in range(slots + 1)] for slots in (1, 2, 4)]
+    self.assertEqual(fits("make test"), [[True, False], [True, False, False], [True, True, True, False, False]])
+    self.assertEqual(fits("make test-contract"), [[True, False], [True, True, False], [True, True, True, True, False]])
 
   def test_the_same_readings_always_give_the_same_number(self):
     readings = with_changes({"cpu_pressure": 25.0, "cores": 16})
@@ -408,6 +425,14 @@ class Line(unittest.TestCase):
 
   def test_the_bounds(self):
     self.assertEqual((self.heavy_run.QUEUE_STALE, self.heavy_run.PASS_SECONDS), (60, 600))
+
+  def test_a_run_that_counts_as_two_is_passed_for_10_minutes_at_most(self):
+    checks = {**self.waiter(1, kind="suite", slots=4), "command": "make checks"}
+    self.assertEqual(self.ahead(checks, held=2), 1, "its two slots are free")
+    self.assertIsNone(self.ahead(checks, held=3), "one is free: a run that needs one goes first")
+    aged = {**checks, "asked": self.NOW - 600.0}
+    self.assertEqual(self.ahead(aged, held=3), 1, "the free slot is kept for it")
+    self.assertIsNone(self.ahead(aged, held=4))
 
   def test_a_run_yields_to_the_first_earlier_run_that_could_take_a_slot(self):
     self.assertIsNone(self.ahead())
@@ -940,7 +965,7 @@ class Runs(unittest.TestCase):
     waiting, running = result.stderr.splitlines()
     self.assertRegex(
       waiting,
-      r"^heavy-run: waiting: 1 of 1 slot held by pid \d+ \(env 'RUN=make test' sh -c 'touch started; sleep 2; touch ended', \d+s\); "
+      r"^heavy-run: waiting: 1 of 1 slot held by pid \d+ \(env 'RUN=make deck-test' sh -c 'touch started; sleep 2; touch ended', \d+s\); "
       r"1 slot because cores 4 \(base 1\)$",
     )
     self.assertRegex(running, r"^heavy-run: running in slot 1 after \d+s$")
@@ -968,7 +993,7 @@ class Runs(unittest.TestCase):
     waiting, running = result.stderr.splitlines()
     self.assertRegex(
       waiting,
-      r"^heavy-run: waiting: 1 of 2 slots held by pid \d+ \(env 'RUN=make test' sh -c 'touch started; sleep 8; touch ended', \d+s\); "
+      r"^heavy-run: waiting: 1 of 2 slots held by pid \d+ \(env 'RUN=make deck-test' sh -c 'touch started; sleep 8; touch ended', \d+s\); "
       r"no new slot because last grant [012]s ago \(under 3s ago, with a slot held: no new slot\)$",
     )
     self.assertRegex(running, r"^heavy-run: running in slot 2 after [123]s$")
@@ -1065,7 +1090,7 @@ class Runs(unittest.TestCase):
     self.assertEqual(result.returncode, 0)
     lines = result.stdout.splitlines()
     self.assertEqual(lines[0], "Slots: 1 now, 1 held")
-    self.assertRegex(lines[1], rf"^  slot 1: tester, pid {holder.pid}, \d+s, env 'RUN=make test' sh -c 'touch started; sleep 5' \({self.work}\), suite: 2\.0 GiB reserved for \d+m\d+s more$")
+    self.assertRegex(lines[1], rf"^  slot 1: tester, pid {holder.pid}, \d+s, env 'RUN=make deck-test' sh -c 'touch started; sleep 5' \({self.work}\), suite: 2\.0 GiB reserved for \d+m\d+s more$")
     self.assertEqual(lines[2:13], [
       "Readings:",
       "  cores                 8        base 2",
@@ -1099,7 +1124,7 @@ class Runs(unittest.TestCase):
     result = self.heavy_run("--", "sh", "-c", "exit 3", environment={"AGENT_NAME": "tester"})
     self.assertEqual(result.returncode, 3)
     grant, released = self.events()
-    expected = {"holder": "tester", "class": "suite", "command": "env 'RUN=make test' sh -c 'exit 3'", "slots": 2,
+    expected = {"holder": "tester", "class": "suite", "command": "env 'RUN=make deck-test' sh -c 'exit 3'", "slots": 2,
                 "rule": "cores 8 (base 2)", "readings": {**CALM, "scenes": 0}}
     for line, kind in ((grant, "grant"), (released, "release")):
       with self.subTest(event=kind):
@@ -1405,8 +1430,8 @@ class Runs(unittest.TestCase):
       r"no new slot because memory reserved 4\.0 GiB \(12\.8 GiB available - 4\.0 reserved - 4\.0 for a scene = 4\.8 GiB, "
       r"under the floor of 6\.4: no new slot\)$"
     ))
-    result = self.heavy_run("--max-wait", "0", "--", "make", "checks", environment=environment, memory_available=40.0)
-    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "make checks\n", ""), "a suite leaves 6.8 GiB")
+    result = self.heavy_run("--max-wait", "0", "--", "make", "deck-test", environment=environment, memory_available=40.0)
+    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "make deck-test\n", ""), "a suite leaves 6.8 GiB")
     # Ten minutes after its grant the scene's use shows in MemAvailable: its reservation no longer counts
     (self.state / "heavy-run" / "slot-1.lock").write_text(json.dumps({**record, "since": time.time() - 601}))
     result = self.heavy_run("--max-wait", "0", "--", "make", "test-e2e-second", environment=environment, memory_available=40.0)
@@ -1675,6 +1700,18 @@ class Runs(unittest.TestCase):
   def order(self):
     return (self.work / "order").read_text().split()
 
+  def test_a_run_that_counts_as_two_waits_for_two_slots_and_the_status_says_so(self):
+    self.holder("until test -e end; do sleep 0.05; done", name=["make test"], cores=12)
+    second = self.waiter("echo second >> order", name=["make checks"], cores=12)
+    self.assertRegex(self.heavy_run("--status", cores=12).stdout, r"(?s)^Slots: 3 now, 2 held\n  slot 1: .*, counts as 2 slots\nWaiting: 1\n")
+    one = self.heavy_run("--max-wait", "0", "--", *AS_SUITE, "sh", "-c", "echo one >> order", cores=12)
+    self.assertEqual((one.returncode, one.stderr), (0, ""), "a run that counts as one was held")
+    self.assertIsNone(second.poll(), "it ran with one slot free")
+    (self.work / "end").touch()
+    self.assertEqual(second.wait(timeout=15), 0)
+    self.assertIn("no new slot because weight 2 slots (this run counts as 2, 1 slot free: no new slot)", second.stderr.read())
+    self.assertEqual(self.order(), ["one", "second"])
+
   def test_a_waiting_run_is_not_overtaken_by_runs_that_asked_later(self):
     # The starvation of 2026-12-22: a slot held, a run waiting for the settle time, and later runs that took the free
     # slot first, each grant starting the settle time again. Here the later runs have a shorter settle time, so
@@ -1689,7 +1726,7 @@ class Runs(unittest.TestCase):
     self.assertLess(time.monotonic() - began, 10)
     self.assertRegex(
       later[0].stderr,
-      rf"; no new slot because earlier run pid {waiter.pid} \(env 'RUN=make test' sh -c 'echo waiter >> order', waiting \ds\) "
+      rf"; no new slot because earlier run pid {waiter.pid} \(env 'RUN=make deck-test' sh -c 'echo waiter >> order', waiting \ds\) "
       r"\(asked first and a slot is free for it: no new slot\); place 2 in line\n",
     )
     self.assertEqual(self.queue(), [], "a run that got its slot left its place in line behind")
@@ -1769,10 +1806,10 @@ class Runs(unittest.TestCase):
       self.assertEqual(lines[0], "Slots: 1 now, 1 held")
       rows = [re.split(r"  +", line) for line in lines]
       self.assertEqual(rows[2], ["SLOT", "AGENT", "RUNS", "FOLDER", "CLASS", "FOR"])
-      self.assertEqual(rows[3][:5], ["1", "tester", "env 'RUN=make test' sh -c 'touch started; sleep 30'", self.work.name, "suite"])
+      self.assertEqual(rows[3][:5], ["1", "tester", "env 'RUN=make deck-test' sh -c 'touch started; sleep 30'", self.work.name, "suite"])
       self.assertRegex(rows[3][5], r"^\d+s$")
       self.assertEqual(rows[5], ["PLACE", "ENTRY", "AGENT", "WAITS TO RUN", "FOLDER", "CLASS", "FOR"])
-      self.assertEqual(rows[6][:6], ["1", "1", f"pid {waiter.pid}", "env 'RUN=make test' sh -c true", self.work.name, "suite"])
+      self.assertEqual(rows[6][:6], ["1", "1", f"pid {waiter.pid}", "env 'RUN=make deck-test' sh -c true", self.work.name, "suite"])
       self.assertEqual(len(lines), 7, "the readings stay out of the tables")
       self.assertEqual(lines[2].index("RUNS"), lines[3].index("env "), "each column starts under its heading")
     self.assertIsNone(holder.poll())
@@ -1794,8 +1831,8 @@ class Runs(unittest.TestCase):
     lines = self.heavy_run("--status", cores=4).stdout.splitlines()
     self.assertEqual(lines[0], "Slots: 1 now, 1 held")
     self.assertEqual(lines[2], "Waiting: 2")
-    self.assertRegex(lines[3], rf"^  place 1, entry 1: pid {first.pid}, \d+s, env 'RUN=make test' sh -c true \({self.work}\), suite$")
-    self.assertRegex(lines[4], rf"^  place 2, entry 2: pid {second.pid}, \d+s, env 'RUN=make test' sh -c true \({self.work}\), suite$")
+    self.assertRegex(lines[3], rf"^  place 1, entry 1: pid {first.pid}, \d+s, env 'RUN=make deck-test' sh -c true \({self.work}\), suite$")
+    self.assertRegex(lines[4], rf"^  place 2, entry 2: pid {second.pid}, \d+s, env 'RUN=make deck-test' sh -c true \({self.work}\), suite$")
     self.assertEqual(lines[5], "Readings:")
     os.killpg(second.pid, signal.SIGKILL)
     self.assertRegex(second.communicate()[1], r"; 1 slot because cores 4 \(base 1\); place 2 in line\n$")
@@ -1860,7 +1897,7 @@ class Runs(unittest.TestCase):
     self.holder("sleep 30", cores=4)
     inner = shlex.join([str(SCRIPT), *self.readings(cores=4), "--max-wait", "0", "--"])
     script = self.work / "script"
-    script.write_text(f"#!/bin/sh\n{inner} echo inner-small\n{inner} env 'RUN=make test' echo inner-suite\n")
+    script.write_text(f"#!/bin/sh\n{inner} echo inner-small\n{inner} env 'RUN=make deck-test' echo inner-suite\n")
     script.chmod(0o755)
     result = self.heavy_run("--", str(script), small=True, cores=4)
     self.assertEqual((result.returncode, result.stdout), (GAVE_UP, "inner-small\n"), "the suite ran with no slot")
@@ -1899,7 +1936,7 @@ class Runs(unittest.TestCase):
     # On one slot, two such scripts would wait for each other for ever if they counted
     quick = {"HEAVY_RUN_SMALL_SECONDS": "0.2"}
     inner = shlex.join([str(SCRIPT), *self.readings(cores=4), "--settle", "0", "--poll", "0.1", "--"])
-    script = f"sleep 0.5; {inner} env 'RUN=make test' sh -c 'sleep 0.5; echo suite'"
+    script = f"sleep 0.5; {inner} env 'RUN=make deck-test' sh -c 'sleep 0.5; echo suite'"
     path = self.work / "script"
     path.write_text(f"#!/bin/sh\n{script}\n")
     path.chmod(0o755)
@@ -1919,11 +1956,11 @@ class Runs(unittest.TestCase):
     first = self.waiter("touch ran-first", "--poll", "3", environment={"AGENT_NAME": "tester"}, cores=4)
     second = self.waiter("true", cores=4)
     lines = self.heavy_run("--status", cores=4).stdout.splitlines()
-    self.assertRegex(lines[3], rf"^  place 1, entry 1: tester, pid {first.pid}, \d+s, env 'RUN=make test' sh -c 'touch ran-first' \({self.work}\), suite$")
-    self.assertRegex(lines[4], rf"^  place 2, entry 2: pid {second.pid}, \d+s, env 'RUN=make test' sh -c true \({self.work}\), suite$")
+    self.assertRegex(lines[3], rf"^  place 1, entry 1: tester, pid {first.pid}, \d+s, env 'RUN=make deck-test' sh -c 'touch ran-first' \({self.work}\), suite$")
+    self.assertRegex(lines[4], rf"^  place 2, entry 2: pid {second.pid}, \d+s, env 'RUN=make deck-test' sh -c true \({self.work}\), suite$")
     result = self.cancel(1, agent="tester")
     self.assertEqual((result.returncode, result.stderr), (0, ""))
-    self.assertRegex(result.stdout, rf"^Cancelled entry 1: tester, pid {first.pid}, env 'RUN=make test' sh -c 'touch ran-first' \({self.work}\), waited \d+s; it ends at its next reading, within 3s\n$")
+    self.assertRegex(result.stdout, rf"^Cancelled entry 1: tester, pid {first.pid}, env 'RUN=make deck-test' sh -c 'touch ran-first' \({self.work}\), waited \d+s; it ends at its next reading, within 3s\n$")
     # At once: the cancelled run has not read yet, and the line no longer has it
     lines = self.heavy_run("--status", cores=4).stdout.splitlines()
     self.assertEqual(lines[2], "Waiting: 1")
@@ -1945,9 +1982,9 @@ class Runs(unittest.TestCase):
     named = self.waiter("touch ran", environment={"AGENT_NAME": "tester"}, cores=4)
     unnamed = self.waiter("touch ran", cores=4)
     for entry, agent, message in (
-      (1, "other", "entry 1 is tester's (env 'RUN=make test' sh -c 'touch ran'), not yours (other): only the agent that queued a run cancels it"),
-      (1, None, "entry 1 is tester's (env 'RUN=make test' sh -c 'touch ran'), not yours (no agent name): only the agent that queued a run cancels it"),
-      (2, "other", "entry 2 was queued with no agent name (env 'RUN=make test' sh -c 'touch ran'), not by you (other): only the agent that queued a run cancels it"),
+      (1, "other", "entry 1 is tester's (env 'RUN=make deck-test' sh -c 'touch ran'), not yours (other): only the agent that queued a run cancels it"),
+      (1, None, "entry 1 is tester's (env 'RUN=make deck-test' sh -c 'touch ran'), not yours (no agent name): only the agent that queued a run cancels it"),
+      (2, "other", "entry 2 was queued with no agent name (env 'RUN=make deck-test' sh -c 'touch ran'), not by you (other): only the agent that queued a run cancels it"),
     ):
       with self.subTest(entry=entry, agent=agent):
         result = self.cancel(entry, agent=agent)
@@ -1966,7 +2003,7 @@ class Runs(unittest.TestCase):
     self.started(waiter, "got-slot")
     result = self.cancel(1, agent="tester")
     self.assertEqual((result.returncode, result.stdout), (1, ""))
-    self.assertEqual(result.stderr, "heavy-run: entry 1 already holds slot 1 (env 'RUN=make test' sh -c 'touch got-slot; sleep 30'): it keeps running\n")
+    self.assertEqual(result.stderr, "heavy-run: entry 1 already holds slot 1 (env 'RUN=make deck-test' sh -c 'touch got-slot; sleep 30'): it keeps running\n")
     self.assertIsNone(waiter.poll(), "the run ended")
 
   def test_cancel_of_a_machine_that_never_ran_one_writes_nothing(self):

@@ -1818,6 +1818,33 @@ class Runs(unittest.TestCase):
     result = self.heavy_run("--status", "--output", "table")
     self.assertEqual(result.stdout, "Slots: 2 now, 0 held\nWaiting: 0\n")
 
+  def test_status_output_json_gives_the_slots_and_the_line_to_a_program(self):
+    holder = self.holder("sleep 30", cores=4, environment={"AGENT_NAME": "tester"})
+    waiter = self.waiter("true", cores=4)
+    before = time.time()
+    told = json.loads(self.heavy_run("--status", "--output", "json", cores=4).stdout)
+    self.assertEqual((told["slots"], told["held"]), (1, 1))
+    (running,), (waiting,) = told["running"], told["waiting"]
+    self.assertAlmostEqual(running.pop("since"), before, delta=20)
+    self.assertAlmostEqual(waiting.pop("asked"), before, delta=20)
+    self.assertEqual(running, {"slot": 1, "holder": "tester", "pid": holder.pid, "command": "env 'RUN=make deck-test' sh -c 'touch started; sleep 30'", "cwd": str(self.work), "class": "suite"})
+    self.assertEqual(waiting, {"place": 1, "entry": 1, "holder": None, "pid": waiter.pid, "command": "env 'RUN=make deck-test' sh -c true", "cwd": str(self.work), "class": "suite", "waits": {"runs": 0, "median": None, "longest": None}})
+
+  def test_status_output_json_says_how_long_that_command_waited_before(self):
+    self.holder("sleep 30", cores=4)
+    self.waiter("true", cores=4)
+    command = "env 'RUN=make deck-test' sh -c true"
+    events = [{"event": "grant", "command": command, "waited": seconds} for seconds in (10, 600, 60)]
+    events += [{"event": "pause", "command": command, "waited": 9000}, {"event": "grant", "command": "make other", "waited": 9000}]
+    with (self.state / "heavy-run" / "events.jsonl").open("a") as log:
+      log.write("".join(json.dumps(event) + "\n" for event in events) + "not json\n")
+    (waiting,) = json.loads(self.heavy_run("--status", "--output", "json", cores=4).stdout)["waiting"]
+    self.assertEqual(waiting["waits"], {"runs": 3, "median": 60, "longest": 600})
+
+  def test_status_output_json_with_no_run_is_two_empty_lists(self):
+    told = json.loads(self.heavy_run("--status", "--output", "json").stdout)
+    self.assertEqual(told, {"slots": 2, "held": 0, "running": [], "waiting": []})
+
   def test_output_goes_with_status_alone(self):
     result = self.heavy_run("--output", "table", "--", "touch", "ran")
     self.assertEqual(result.returncode, 2)

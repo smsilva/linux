@@ -17,6 +17,9 @@ heavy-run --status
 # Who holds each slot and who waits, in order, as two tables without the readings
 heavy-run --status --output table
 
+# The same for a program, as JSON: `running` (slot, holder, command, cwd, since) and `waiting` (place, entry, cwd, asked, and how long that command waited before)
+heavy-run --status --output json
+
 # What the table says for readings you give instead of measuring
 heavy-run --status --reading cpu-pressure=45 --reading memory-available=20
 

@@ -70,6 +70,9 @@ CGROUP = pathlib.Path(os.environ.get("HEAVY_RUN_CGROUP") or "/sys/fs/cgroup")
 EVENTS = STATE / "events.jsonl"
 EVENTS_BYTES = 5 * 1024 * 1024
 INSIDE = "HEAVY_RUN_SLOT"  # set for the command: a heavy-run started inside it is covered by its slot
+# Set for a small command, which holds no slot: only a small heavy-run started inside it runs at once, so a script never
+# brings a suite or a scene past the slots. Its value is the small one's pid.
+INSIDE_SMALL = "HEAVY_RUN_SMALL"
 GAVE_UP = 75               # EX_TEMPFAIL
 NO_STATE = 73              # EX_CANTCREAT
 CANCELLED = 79             # cancelled in the line (heavy-run --cancel): past sysexits.h, so none of its meanings
@@ -103,6 +106,14 @@ SETTLE_SECONDS = 30
 # them run directly, test/core and test/e2e/<name> (getnereus/nereus#3465; its old make scene and scene-<name> now only
 # print a hint, so they are small); a suite is a test suite, a linter over the tree or a build (claude/heavy-run/commands).
 SCENE, SUITE, SMALL = "scene", "suite", "small"
+# A small command takes no slot: at most this many run at a time, held only by the memory rules (smsilva/linux#391)
+SMALL_AT_ONCE = 2
+# A class read from words says nothing of a script: on 2026-12-22, 15 of 75 small commands were agents' scripts of 5 to 16
+# minutes with suites inside. So a small command still running after this many seconds counts as a slot and leaves its
+# place to the next small one, as a job past its quantum goes down a queue (the multilevel feedback queue of CTSS, 1962).
+# HEAVY_RUN_SMALL_SECONDS changes it, for tests.
+SMALL_SECONDS = float(os.environ.get("HEAVY_RUN_SMALL_SECONDS") or 120)
+LONG = 1000  # a small command that counts as a slot is held under this plus its number, past any slot's
 CLASSES = (
   (SCENE, (r"\bmake\b(?:\s+\S+)*?\s+(?:test-e2e(?:-[\w-]+)?|test-contract)(?![\w-])", r"(?:^|[\s/])test/(?:core|e2e/[\w-]+)(?![\w./-])", r"\bk3d\s+cluster\s+create\b")),
   (SUITE, (
@@ -302,14 +313,45 @@ def clusters_verdict(readings, kind, limit):
   return Verdict("clusters", "clusters", value, f"under {limit}: no limit", None)
 
 
-def decide(readings, kind=SMALL):
+def base_slots(cores):
+  """The base: one slot per CORES_PER_SLOT cores, at least one, and one when the cores are unknown."""
+  return max(1, cores // CORES_PER_SLOT) if cores else 1
+
+
+def long_small(small, slots, line, now):
+  """The numbers of the small commands that count as a slot: those past SMALL_SECONDS, unless a run started inside them
+  holds a slot or waits for one, which already counts (and two such scripts would wait for each other for ever). Pure."""
+  inside = {record.get("inside") for record in [*slots.values(), *line] if record and lane_of(record) == "slot"}
+  return {
+    number for number, record in small.items()
+    if record and is_number(record.get("since")) and now - record["since"] >= SMALL_SECONDS and record.get("pid") not in inside
+  }
+
+
+def decide_small(readings, held=0):
+  """How many small commands may run at a time, in no slot, and what each memory reading says. Pure, as decide is: the
+  memory rows of LIMITS alone, an unknown one allowing one, under SMALL_AT_ONCE. `held` is the slots held, the long
+  small commands counted: those past the base take the places of the short ones, so long ones never pile up."""
+  most_now = max(0, SMALL_AT_ONCE - max(0, held - base_slots(readings.get("cores"))))
+  rule = "in no slot, at most this many at a time" + ("" if most_now == SMALL_AT_ONCE else f": {SMALL_AT_ONCE} less the long ones past the slots")
+  most = Verdict("small", "small commands", str(most_now), rule, None)
+  verdicts = [most] + [
+    limit_verdict(name, label, unit, high_is_bad, rows, readings.get(name))
+    for name, label, unit, _, high_is_bad, rows in LIMITS if name.startswith("memory-")
+  ]
+  number = min([most_now] + [verdict.limit for verdict in verdicts if verdict.limit is not None])
+  deciding = ([most] if number == most_now else []) + [verdict for verdict in verdicts if verdict.limit == number]
+  return Decision(number, verdicts, deciding)
+
+
+def decide(readings, kind=SUITE):
   """The slots these readings give a run of this class, and what each reading says.
 
   Pure: it reads no clock, file or process, so the same readings always give the same number. A reading that is None
   is unknown. The cores give the base, each machine reading allows a most, and the slots are the lowest of them.
   """
   cores = readings.get("cores")
-  base = max(1, cores // CORES_PER_SLOT) if cores else 1
+  base = base_slots(cores)
   cores_verdict = Verdict("cores", "cores", str(cores) if cores else "unknown", f"base {base}", None)
   verdicts = [cores_verdict]
   for name, label, unit, _, high_is_bad, rows in LIMITS:
@@ -695,6 +737,8 @@ def table():
     ("clusters", f"the running k3d clusters named `{CLUSTER_PREFIX}*`, the scenes' throwaway ones (`docker ps`), less the orphans whose test has ended (getnereus/nereus#2640), or the scenes holding a slot when they are more (a cluster shows only once its scene brings it up)", "the cluster limit or more", "pause for a scene, no limit for the rest"),
     ("", "", "under the cluster limit", "no limit"),
     ("", "", "unknown", f"{allows(UNKNOWN_ALLOWS)} for a scene, no limit for the rest"),
+    ("small commands", "the class of the command: neither a scene nor a suite", "small", f"no slot: at most {SMALL_AT_ONCE} at a time, held only by the memory rows, the reserved one included"),
+    ("", "", f"small, still running after {SMALL_SECONDS:g} seconds, with no run inside it that holds a slot or waits for one", "counts as a slot, and leaves its place to the next small one"),
     ("memory reserved", f"`MemAvailable` less the memory reserved by the slots granted in the last {RESERVE_MINUTES} minutes and by the run that asks: a scene {RESERVE_GIB[SCENE]:g} GiB, a suite {RESERVE_GIB[SUITE]:g} GiB, anything else {RESERVE_GIB[SMALL]:g} GiB", f"under {MEMORY_FLOOR}% of `MemTotal`", "no new slot"),
     ("", "", f"{MEMORY_FLOOR}% of `MemTotal` or more", "no limit"),
     ("", "", "unknown", "no limit"),
@@ -953,8 +997,9 @@ def gate():
     yield
 
 
-def slot_file(number):
-  return STATE / f"slot-{number}.lock"
+def slot_file(number, lane="slot"):
+  """The lock of a slot, or of one of the small commands that run in none (the lane "small")."""
+  return STATE / f"{lane}-{number}.lock"
 
 
 def read_record(path):
@@ -969,11 +1014,12 @@ def read_record(path):
   return record
 
 
-def held_slots():
-  """Under the gate: each held slot's number and its holder's record."""
+def held_slots(lane="slot"):
+  """Under the gate: each held slot's number and its holder's record; in the lane "small", those of the small commands
+  that run."""
   held = {}
-  for path in STATE.glob("slot-*.lock"):
-    number = path.name[len("slot-"):-len(".lock")]
+  for path in STATE.glob(f"{lane}-*.lock"):
+    number = path.name[len(f"{lane}-"):-len(".lock")]
     if not number.isdigit():
       continue
     handle = try_lock(path)
@@ -982,6 +1028,24 @@ def held_slots():
     else:
       held[int(number)] = read_record(path)
   return held
+
+
+def lane_of(record):
+  """Where a run goes: "small" for a small command, which takes no slot, else "slot"."""
+  return "small" if record_class(record) == SMALL else "slot"
+
+
+def lanes(line, now):
+  """Under the gate: what holds the slots, the long small commands among them, and the other small commands."""
+  slots, small = held_slots(), held_slots("small")
+  long = long_small(small, slots, line, now)
+  counted = {**slots, **{LONG + number: small[number] for number in long}}
+  return counted, {number: record for number, record in small.items() if number not in long}
+
+
+def with_beside(held, beside):
+  """The records of both lanes in one dictionary, for what counts them all (the memory reserved, the entries)."""
+  return {**held, **{("beside", number): record for number, record in beside.items()}}
 
 
 def since_last_grant(held):
@@ -1003,11 +1067,11 @@ def since_last_grant(held):
   return max(0.0, time.time() - granted)
 
 
-def holding(held, record, settle_seconds, memory, first=None):
+def holding(held, record, settle_seconds, memory, first=None, beside=None):
   """Under the gate: what holds a new grant back, as a Settle: a run that holds this one's worktree, else the last grant
   while it settles, else the memory
   reserved when it leaves too little for this run, else `first`, the run that asked earlier and could take a slot (both
-  asked again at the next reading), else nothing (wait 0)."""
+  asked again at the next reading), else nothing (wait 0). `beside` are the runs of the other lane."""
   taken = busy(record, held)
   if taken:
     folder = shown(os.path.basename(record["worktree"]), 48)
@@ -1016,7 +1080,7 @@ def holding(held, record, settle_seconds, memory, first=None):
   if settling.wait:
     return settling
   now = time.time()
-  admission = admit(record["class"], memory.get("memory-available"), memory.get("memory-total"), reserved(held, now))
+  admission = admit(record["class"], memory.get("memory-available"), memory.get("memory-total"), reserved(with_beside(held, beside or {}), now))
   if admission.holds:
     return Settle(admission.verdict, math.inf)
   if first:
@@ -1030,27 +1094,31 @@ def scenes_held(held):
   return sum(1 for record in held.values() if record and record_class(record) == SCENE)
 
 
-def take_slot(slots, record, settle_seconds, memory, held=None, first=None):
+def take_slot(slots, record, settle_seconds, memory, held=None, first=None, beside=None):
   """Under the gate: the held slots, what holds a grant back, and the number and the lock of the slot taken, when
   fewer than `slots` are held, the last grant has settled, the memory has room for this run's reservation and no run
   that asked earlier could take the slot (`first`)."""
-  held = held_slots() if held is None else held
-  settling = holding(held, record, settle_seconds, memory, first)
+  lane = lane_of(record)
+  held = held_slots(lane) if held is None else held
+  settling = holding(held, record, settle_seconds, memory, first, beside)
   number = 0
   while len(held) < slots and not settling.wait:
     number += 1
     if number in held:
       continue
-    handle = try_lock(slot_file(number))
+    handle = try_lock(slot_file(number, lane))
+    if handle is None and lane == "small":
+      continue  # a long one, which counts as a slot
     if handle is None:  # taken since the count, by a process that does not use the gate
       held[number] = None
-      settling = holding(held, record, settle_seconds, memory, first)
+      settling = holding(held, record, settle_seconds, memory, first, beside)
       continue
     now = round(time.time(), 3)  # one time for the holder's record and for the last grant, so the two read the same
     handle.truncate(0)
     handle.write(json.dumps({**record, "since": now}))
     handle.flush()
-    LAST_GRANT.write_text(f"{now}\n")
+    if lane == "slot":  # a small command settles nothing
+      LAST_GRANT.write_text(f"{now}\n")
     return held, settling, number, handle
   return held, settling, None, None
 
@@ -1137,6 +1205,10 @@ def cancel(entry):
         if record and record.get("entry") == entry:
           say(f"entry {entry} already holds slot {number} ({shown(record.get('command'))}): it keeps running")
           return 1
+      for record in held_slots("small").values():
+        if record and record.get("entry") == entry:
+          say(f"entry {entry} already runs, in no slot ({shown(record.get('command'))}): it keeps running")
+          return 1
       say(none)
       return 1
     if not is_number(waiter.get("pid")):
@@ -1195,7 +1267,7 @@ def decided(record, decision, held, settling, measured):
   """What every line of a run says about the decision: who asks, for what, and what the readings gave."""
   return {
     "pid": record["pid"], "holder": record["holder"], "class": record["class"], "command": record["command"],
-    "slots": decision.slots, "rule": rules(decision, held, settling), "readings": measured,
+    **({"lane": "small"} if lane_of(record) == "small" else {}), "slots": decision.slots, "rule": rules(decision, held, settling), "readings": measured,
   }
 
 
@@ -1245,13 +1317,15 @@ def history(since=None):
           rule = f"{outcome['kind']}: {outcome.get('cause')}"
       elif line.get("event") == "ceiling":
         spent, rule = f"ceiling {line.get('from')} -> {line.get('to')}", line.get("cause")
+      elif line.get("event") == "long":
+        spent = f"past {duration(SMALL_SECONDS)}"
       elif line.get("event") in ("ban", "unban"):
         spent, rule = f"{line['event']}ned {line.get('banned')}", line.get("cause")
       else:
         spent = f"waited {duration(line.get('waited') or 0)}"
       rows.append((
         moment.strftime("%Y-%m-%d %H:%M:%S"), shown(line.get("event"), 10), who(line), shown(line.get("class") or "-", 10),
-        "-" if line.get("slots") is None else str(line["slots"]), spent, shown(rule, 200),
+        "-" if line.get("slots") is None else f"{line['slots']} small" if line.get("lane") == "small" else str(line["slots"]), spent, shown(rule, 200),
       ))
   widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]) - 1)]
   for row in rows:
@@ -1291,14 +1365,14 @@ def plural(count):
   return f"{count} slot{'' if count == 1 else 's'}"
 
 
-def why(decision, held, settling, place=1):
+def why(decision, held, settling, place=1, small=False):
   """Why a run waits, in one line: no slot at all, every slot held, or a free slot and a grant still settling, the
   memory reserved or a run that asked earlier; then its place in line, when it is not the first."""
   line = f"; place {place} in line" if place > 1 else ""
-  return why_now(decision, held, settling) + line
+  return why_now(decision, held, settling, small) + line
 
 
-def why_now(decision, held, settling):
+def why_now(decision, held, settling, small=False):
   reasons = ", ".join(f"{verdict.label} {verdict.value} ({verdict.rule})" for verdict in decision.deciding)
   if decision.slots == PAUSE:
     return f"paused: {reasons}"
@@ -1306,6 +1380,11 @@ def why_now(decision, held, settling):
     f"{who(record)} ({shown(record.get('command'))}, {since(record)})" if record else "a lock taken outside heavy-run"
     for _, record in sorted(held.items())
   )
+  if small:
+    waiting = f"waiting: {len(held)} of {decision.slots} small command{'' if decision.slots == 1 else 's'} running" + (f": {holders}" if holders else "")
+    if len(held) >= decision.slots:
+      return f"{waiting}; at most {decision.slots} because {reasons}"
+    return f"{waiting}; held because {settling.verdict.label} {settling.verdict.value} ({settling.verdict.rule})"
   waiting = f"waiting: {len(held)} of {plural(decision.slots)} held" + (f" by {holders}" if holders else "")
   if len(held) < decision.slots:
     last = settling.verdict
@@ -1346,16 +1425,16 @@ def aligned(heading, rows):
   return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in [heading, *rows])
 
 
-def print_tables(held, line, now):
+def print_tables(held, beside, line, now):
   """--status --output table: who holds each slot, then who waits, in the order of the line."""
   def cells(record):
     folder = shown(os.path.basename(str(record.get("cwd"))), 48)
     return shown(record.get("command"), 60), folder, record_class(record) or "unknown"
 
   slots = [
-    (str(number), who(record), *cells(record), since(record)) if record else (str(number), "-", "held outside heavy-run", "-", "-", "?")
+    (str(number) if number < LONG else "counts", who(record), *cells(record), since(record)) if record else (str(number), "-", "held outside heavy-run", "-", "-", "?")
     for number, record in sorted(held.items())
-  ]
+  ] + [("none", who(record), *cells(record), since(record)) for _, record in sorted(beside.items()) if record]
   if slots:
     print("\n" + aligned(("SLOT", "AGENT", "RUNS", "FOLDER", "CLASS", "FOR"), slots))
   if not line:
@@ -1367,17 +1446,17 @@ def print_tables(held, line, now):
 
 def status(given, settle_seconds, kind=SMALL, output="text"):
   measured = readings(given)
-  held, last_grant, line = {}, None, []
+  held, beside, last_grant, line = {}, {}, None, []
   if STATE.is_dir():
     with gate():
-      held = held_slots()
-      last_grant = since_last_grant(held)
       line = waiting()
+      held, beside = lanes(line, time.time())
+      last_grant = since_last_grant(held)
   measured["scenes"] = scenes_held(held)
-  decision = decide(measured, kind)
+  decision = decide(measured, SUITE if kind == SMALL else kind)
   now = time.time()
   settling = settle(len(held), last_grant, settle_seconds)
-  admission = admit(kind, measured.get("memory-available"), measured.get("memory-total"), reserved(held, now))
+  admission = admit(kind, measured.get("memory-available"), measured.get("memory-total"), reserved(with_beside(held, beside), now))
   verdicts = decision.verdicts + [admission.verdict, settling.verdict]
   # The last grant decides when it is what makes a run wait: a slot is free and the grant has not settled; else the
   # memory reserved, when it leaves too little for a run of this class
@@ -1391,14 +1470,20 @@ def status(given, settle_seconds, kind=SMALL, output="text"):
     print(f"Warning: {banned} scene clusters banned{banned_since(banned)} after {BAN_FAILURES} overloads in a row: "
           f"the cluster limit stays under {banned} (heavy-run --unban {banned} to try it again)")
   if output == "table":
-    print_tables(held, line, now)
+    print_tables(held, beside, line, now)
     return 0
   for number, record in sorted(held.items()):
     if record:
       name = f"{who(record)}, pid {record.get('pid')}" if record.get("holder") else who(record)
-      print(f"  slot {number}: {name}, {since(record)}, {shown(record.get('command'))} ({shown(record.get('cwd'))}), {reserving(record, now)}")
+      print(f"  {f'slot {number}' if number < LONG else 'counts as a slot'}: {name}, {since(record)}, {shown(record.get('command'))} ({shown(record.get('cwd'))}), {reserving(record, now)}")
     else:
       print(f"  slot {number}: held outside heavy-run (a plain flock on its file)")
+  if beside:
+    print(f"Small: {len(beside)} running in no slot, at most {decide_small(measured, len(held)).slots}")
+  for _, record in sorted(beside.items()):
+    if record:
+      name = f"{who(record)}, pid {record.get('pid')}" if record.get("holder") else who(record)
+      print(f"  small: {name}, {since(record)}, {shown(record.get('command'))} ({shown(record.get('cwd'))}), {reserving(record, now)}")
   if line:
     print(f"Waiting: {len(line)}")
   for place, waiter in enumerate(line, 1):
@@ -1419,6 +1504,9 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
   """The number and the lock of the slot taken, with what the decision said for the events log; None when max_wait
   passed with none, CANCELLED when its agent cancelled it in the line (read under the gate, before it could take a slot). Each grant, each change of the reason to wait and a timeout are recorded under the gate. A run
   that has to wait stands in line from then on, and leaves it with its slot or when it gives up."""
+  lane = lane_of(record)
+  small = lane == "small"
+  settle_seconds = 0 if small else settle_seconds  # a small command waits for no grant to settle
   started, asked = time.monotonic(), time.time()
   place = None
   said = None
@@ -1432,22 +1520,23 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
         record_event("cancel", {**{name: record[name] for name in ("pid", "holder", "class", "command")}, "entry": place[0], "by": order.get("by"), "waited": round(waited, 1)})
         leave(place)
         break
-      held = held_slots()
-      measured["scenes"] = scenes_held(held)  # a scene granted counts before its cluster shows
-      decision = decide(measured, record["class"])
       now = time.time()
       line = waiting()
-      earlier = [waiter for waiter in line if place is None or waiter["ticket"] < place[0]]
-      first = ahead(earlier, len(held), measured.get("memory-available"), measured.get("memory-total"), reserved(held, now), now, held)
+      slots_held, short = lanes(line, now)
+      held, beside = (short, slots_held) if small else (slots_held, short)
+      measured["scenes"] = scenes_held(beside if small else held)  # a scene granted counts before its cluster shows
+      decision = decide_small(measured, len(slots_held)) if small else decide(measured, record["class"])
+      earlier = [waiter for waiter in line if lane_of(waiter) == lane and (place is None or waiter["ticket"] < place[0])]
+      first = ahead(earlier, len(held), measured.get("memory-available"), measured.get("memory-total"), reserved(with_beside(held, beside), now), now, held)
       asking = {**record, "entry": place[0]} if place else record  # its entry stays in its slot's record: see cancel
-      held, settling, number, handle = take_slot(decision.slots, asking, settle_seconds, measured, held, first)
+      held, settling, number, handle = take_slot(decision.slots, asking, settle_seconds, measured, held, first, beside)
       waited = time.monotonic() - started
       fields = decided(record, decision, held, settling, measured)
       settles = len(held) < decision.slots  # a slot is free: the last grant is what makes this run wait
       reason = (decision.slots, tuple(verdict.name for verdict in decision.deciding), tuple(sorted(held)), settles and settling.verdict.name, len(earlier))
       spent = {"held": len(held), "waited": round(waited, 1), "place": len(earlier) + 1}
       if handle:
-        record_event("grant", {**fields, "slot": number, **spent})
+        record_event("grant", {**fields, **({} if small else {"slot": number}), **spent})
       elif reason != said:
         record_event("pause" if decision.slots == PAUSE else "wait", {**fields, **spent})
       gave_up = not handle and max_wait is not None and waited >= max_wait
@@ -1456,13 +1545,13 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
       if handle or gave_up:
         leave(place)
       else:
-        place = stand(place, line, held, {**record, "asked": asked, "seen": now, "slots": decision.slots, "poll": poll})
+        place = stand(place, line, with_beside(held, beside), {**record, "asked": asked, "seen": now, "slots": decision.slots, "poll": poll})
     if handle:
       if said is not None:
-        say(f"running in slot {number} after {duration(waited)}")
+        say(f"running {'in no slot' if small else f'in slot {number}'} after {duration(waited)}")
       return number, handle, fields
     if reason != said:  # once, and again only when the slots, the readings that decide, the holders or the cause change
-      say(why(decision, held, settling, len(earlier) + 1))
+      say(why(decision, held, settling, len(earlier) + 1, small))
       said = reason
     if not noticed and decision.slots == PAUSE and "clusters" in reason[1] and waited >= CLUSTER_NOTICE:
       say(cluster_notice(waited))
@@ -1484,6 +1573,24 @@ def cluster_notice(waited):
   if SEEN["orphans"]:
     line += f"; not counted, their test has ended: {', '.join(SEEN['orphans'])} (the next end-to-end test deletes them)"
   return line + "; never delete a cluster you did not create: ask the owner"
+
+
+def small_notice(number, fields):
+  """What a small command's run calls every SAMPLE_SECONDS: once it counts as a slot, says so and records it."""
+  told = []
+
+  def sample():
+    if told:
+      return
+    with gate():
+      small = held_slots("small")
+      if number not in long_small(small, held_slots(), waiting(), time.time()):
+        return
+      told.append(True)
+      record_event("long", {**fields, "rule": f"a small command past {duration(SMALL_SECONDS)}: it counts as a slot"})
+    say(f"still running after {duration(SMALL_SECONDS)}, so it counts as a slot from now on; start each suite inside it with heavy-run, and it takes a slot of its own")
+
+  return sample
 
 
 def die_with(parent):
@@ -1531,7 +1638,7 @@ def run(command, environment=None, sample=None):
     child.send_signal(received)
   while True:
     try:
-      code = child.wait(timeout=SAMPLE_SECONDS) if sample else child.wait()
+      code = child.wait(timeout=min(SAMPLE_SECONDS, SMALL_SECONDS)) if sample else child.wait()
       break
     except subprocess.TimeoutExpired:
       try:
@@ -1640,7 +1747,11 @@ def main():
 
   record = {"pid": os.getpid(), "holder": os.environ.get("AGENT_NAME") or None, "command": shlex.join(command), "cwd": os.getcwd()}
   record["class"] = classify(command)
+  if record["class"] == SMALL and os.environ.get(INSIDE_SMALL):
+    return run(command)
   record["worktree"] = worktree_of(command, record["cwd"])
+  with contextlib.suppress(KeyError, ValueError):
+    record["inside"] = int(os.environ[INSIDE_SMALL])
   record["reserve"] = RESERVE_GIB[record["class"]]
   slot = wait_for_slot(given, record, arguments.max_wait, max(0.05, arguments.poll), arguments.settle)
   if slot is None:
@@ -1650,12 +1761,14 @@ def main():
   number, handle, fields = slot
   granted, code = time.monotonic(), None
   watch = Watch(given, fields["readings"]) if record["class"] == SCENE else None
+  notice = small_notice(number, fields) if record["class"] == SMALL else None
   try:
-    code = run(command, {**os.environ, INSIDE: str(number)}, watch.sample if watch else None)
+    inside = {INSIDE_SMALL: str(os.getpid())} if record["class"] == SMALL else {INSIDE: str(number)}
+    code = run(command, {**os.environ, **inside}, watch.sample if watch else notice)
     return code
   finally:
     release(handle)
-    held = {"slot": number, "held_seconds": round(time.monotonic() - granted, 1), "exit": code}
+    held = {**({} if record["class"] == SMALL else {"slot": number}), "held_seconds": round(time.monotonic() - granted, 1), "exit": code}
     kills = None
     if watch and code is not None:
       try:

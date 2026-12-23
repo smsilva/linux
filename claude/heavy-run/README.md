@@ -127,6 +127,8 @@ The number of slots is a pure function of the readings (`decide` in the script):
 | clusters | the running k3d clusters named `nereus-scn-*`, the scenes' throwaway ones (`docker ps`), less the orphans whose test has ended (getnereus/nereus#2640), or the scenes holding a slot when they are more (a cluster shows only once its scene brings it up) | the cluster limit or more | pause for a scene, no limit for the rest |
 |  |  | under the cluster limit | no limit |
 |  |  | unknown | at most 1 for a scene, no limit for the rest |
+| small commands | the class of the command: neither a scene nor a suite | small | no slot: at most 2 at a time, held only by the memory rows, the reserved one included |
+|  |  | small, still running after 120 seconds, with no run inside it that holds a slot or waits for one | counts as a slot, and leaves its place to the next small one |
 | memory reserved | `MemAvailable` less the memory reserved by the slots granted in the last 10 minutes and by the run that asks: a scene 4 GiB, a suite 2 GiB, anything else 0.5 GiB | under 20% of `MemTotal` | no new slot |
 |  |  | 20% of `MemTotal` or more | no limit |
 |  |  | unknown | no limit |
@@ -227,6 +229,15 @@ A run that cannot start at once takes a ticket, the next number, and from then o
 - **Only a run that still waits is cancelled,** decided under the gate, where a run also gets its slot: an entry still in line has no slot, and its run reads the cancel under the same gate before it could take one. A run that already has its slot is refused and keeps running (`entry 3 already holds slot 2 (make docs-build): it keeps running`), and an entry that is not there says so (`no entry 3 in line: ...`). A run of an older `heavy-run` has no entry, so it cannot be cancelled this way.
 - **The settle time still holds everyone:** the first in line waits for it as any run does, and the ones behind wait for the settle time of its grant while its run lasts.
 - **An older `heavy-run`** (one started before the queue, still waiting) takes no ticket: it takes a free slot when it reads first, as before, and the runs in line do not wait for it. The files are the same but for `queue-*.lock`, which it does not read, and a `place` in the events.
+
+## The small commands
+
+A command that is neither a scene nor a suite takes no slot (owner, 2026-12-22, smsilva/linux#391): it starts at once, at most 2 at a time (`SMALL_AT_ONCE`), held only by the memory rows of the table, the reserved one included. In the log of that day small commands ran for a median of 39 seconds and one in four waited over 5 minutes behind suites of 15.
+
+- **They stand in line among themselves.** With 2 running, a third waits for one of them; a suite in line never holds a small command, nor the other way round. A small command waits for no grant to settle, and its own settles nothing. Its 0.5 GiB counts in the memory reserved for everyone.
+- **A small command still running after 2 minutes counts as a slot** (`SMALL_SECONDS`), and leaves its place to the next small one. The class comes from the words of the command, which say nothing of what a script does: that day 15 of 75 small commands were agents' scripts of 5 to 16 minutes with suites inside, 2.3 of the 2.8 hours. It goes on running and says once `still running after 2m0s, so it counts as a slot from now on; start each suite inside it with heavy-run, and it takes a slot of its own`; the log has a `long` event. It is what an operating system does with a job of unknown length: it starts in the quick queue and moves down when its quantum ends (the multilevel feedback queue of CTSS, Corbató, 1962). Long ones past the base take the places of the short ones, so they never pile up.
+- **A suite started with `heavy-run` inside a small command takes a slot of its own,** and while it holds one or waits for one the script around it does not count: two such scripts would otherwise wait for each other for ever. A small `heavy-run` inside a small one runs at once.
+- `--status` lists them after the slots (`Small: 1 running in no slot, at most 2`), a long one among the slots as `counts as a slot`; `--history` shows `2 small` in their `SLOTS` column.
 
 ## The slots
 

@@ -28,6 +28,7 @@ import unittest.mock
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "bin" / "heavy-run"
 README = pathlib.Path(__file__).resolve().parents[2] / "claude" / "heavy-run" / "README.md"
 GAVE_UP = 75
+AS_SUITE = ("env", "RUN=make test")  # before a command: it runs the same, in the class of a suite, so it takes a slot
 CANCELLED = 79
 
 # A machine with nothing to say: 8 cores, every machine reading on its quiet side.
@@ -503,6 +504,35 @@ class Worktree(unittest.TestCase):
           self.assertEqual(self.heavy_run.worktree_of(command, folder), expected)
 
 
+class Small(unittest.TestCase):
+  """The small commands, in no slot (decide_small, long_small; pure)."""
+
+  @classmethod
+  def setUpClass(cls):
+    cls.heavy_run = load()
+
+  def most(self, held=0, **changes):
+    return self.heavy_run.decide_small(with_changes({"cores": 16, **changes}), held).slots
+
+  def test_two_at_a_time_held_by_the_memory_rows_alone(self):
+    self.assertEqual((self.heavy_run.SMALL_AT_ONCE, self.heavy_run.SMALL_SECONDS), (2, 120))
+    self.assertEqual(self.most(), 2)
+    self.assertEqual(self.most(cpu_pressure=100.0, io_pressure=100.0, clusters=9), 2)
+    self.assertEqual((self.most(memory_available=24.9), self.most(memory_pressure=10.0), self.most(memory_available=None)), (1, 1, 1))
+    self.assertEqual((self.most(memory_available=9.9), self.most(memory_pressure=30.0), self.most(memory_full_pressure=5.0)), (0, 0, 0))
+
+  def test_the_long_ones_past_the_slots_take_the_places_of_the_short_ones(self):
+    self.assertEqual([self.most(held) for held in (0, 3, 4, 5, 6, 9)], [2, 2, 2, 1, 0, 0])
+
+  def test_a_small_command_counts_after_2_minutes_unless_a_run_inside_it_does(self):
+    small = {1: {"pid": 10, "since": 880.0, "class": "small"}, 2: {"pid": 20, "since": 880.1, "class": "small"}, 3: None}
+    self.assertEqual(self.heavy_run.long_small(small, {}, [], 1000.0), {1})
+    suite = {"class": "suite", "inside": 10}
+    self.assertEqual(self.heavy_run.long_small(small, {1: suite}, [], 1000.0), set(), "its suite holds a slot")
+    self.assertEqual(self.heavy_run.long_small(small, {1: None}, [suite], 1000.0), set(), "its suite waits for one")
+    self.assertEqual(self.heavy_run.long_small(small, {}, [{"class": "small", "inside": 10}], 1000.0), {1})
+
+
 class CancelRace(unittest.TestCase):
   """A cancel and a grant are decided under one gate: a cancel that says it cancelled is never followed by the run
   taking a slot, and one that comes right after the grant is refused. The script runs here as a module, in a state
@@ -523,10 +553,10 @@ class CancelRace(unittest.TestCase):
     os.environ.pop("AGENT_NAME", None)
     # The one slot of 4 cores, held by this process
     self.holder = self.heavy_run.try_lock(self.heavy_run.slot_file(1))
-    self.holder.write(json.dumps({"pid": os.getpid(), "command": "sleep 30", "class": "small", "since": time.time()}))
+    self.holder.write(json.dumps({"pid": os.getpid(), "command": "sleep 30", "class": "suite", "since": time.time()}))
     self.holder.flush()
     self.addCleanup(self.holder.close)
-    self.record = {"pid": os.getpid(), "holder": None, "command": "touch ran", "cwd": "/work", "class": "small", "reserve": 0.5}
+    self.record = {"pid": os.getpid(), "holder": None, "command": "touch ran", "cwd": "/work", "class": "suite", "reserve": 2.0}
 
   def wait_for_slot(self, before_gate, max_wait=5):
     """wait_for_slot with `before_gate(count)` called right before each taking of the gate, its stderr kept."""
@@ -828,7 +858,7 @@ class Runs(unittest.TestCase):
     self.state = pathlib.Path(state.name)
     self.work = pathlib.Path(work.name)
     # Outside any slot and with no session name, whatever runs these tests
-    self.environment = {name: value for name, value in os.environ.items() if name not in ("HEAVY_RUN_SLOT", "AGENT_NAME")}
+    self.environment = {name: value for name, value in os.environ.items() if name not in ("HEAVY_RUN_SLOT", "HEAVY_RUN_SMALL", "AGENT_NAME")}
     self.environment.update(XDG_STATE_HOME=state.name, HOME=state.name)
     # Nereus's end-to-end tests' reservations, never the real ones of whoever runs these tests (getnereus/nereus#2640)
     self.environment["HEAVY_RUN_RESERVATIONS"] = str(self.work / "reservations")
@@ -846,7 +876,10 @@ class Runs(unittest.TestCase):
     """No settle time unless the test is about it; None leaves the script's own."""
     return [] if seconds is None else ["--settle", str(seconds)]
 
-  def heavy_run(self, *arguments, environment=None, settle=0, **changes):
+  def heavy_run(self, *arguments, environment=None, settle=0, small=False, **changes):
+    if "--" in arguments and not small and not any(re.search(r"\bmake\b|test/", argument) for argument in arguments):
+      at = arguments.index("--") + 1
+      arguments = (*arguments[:at], *AS_SUITE, *arguments[at:]) if arguments[at:] else arguments
     return subprocess.run(
       [SCRIPT, *self.readings(**changes), *self.settle(settle), *arguments],
       capture_output=True, text=True, cwd=self.work, env={**self.environment, **(environment or {})}, timeout=30,
@@ -867,11 +900,11 @@ class Runs(unittest.TestCase):
       time.sleep(0.05)
     self.fail(f"the holder did not get to {mark}")
 
-  def holder(self, script, environment=None, settle=0, name=(), **changes):
+  def holder(self, script, environment=None, settle=0, name=(), small=False, **changes):
     """A heavy-run in the background, in its own process group, whose command has started. The name is the command's
     $0, which gives it a class: test/scene-<x> is a scene."""
     process = subprocess.Popen(
-      [SCRIPT, *self.readings(**changes), *self.settle(settle), "--", "sh", "-c", f"touch started; {script}", *name],
+      [SCRIPT, *self.readings(**changes), *self.settle(settle), "--", *(() if small or name else AS_SUITE), "sh", "-c", f"touch started; {script}", *name],
       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=self.work,
       env={**self.environment, **(environment or {})}, start_new_session=True,
     )
@@ -906,7 +939,7 @@ class Runs(unittest.TestCase):
     waiting, running = result.stderr.splitlines()
     self.assertRegex(
       waiting,
-      r"^heavy-run: waiting: 1 of 1 slot held by pid \d+ \(sh -c 'touch started; sleep 2; touch ended', \d+s\); "
+      r"^heavy-run: waiting: 1 of 1 slot held by pid \d+ \(env 'RUN=make test' sh -c 'touch started; sleep 2; touch ended', \d+s\); "
       r"1 slot because cores 4 \(base 1\)$",
     )
     self.assertRegex(running, r"^heavy-run: running in slot 1 after \d+s$")
@@ -934,7 +967,7 @@ class Runs(unittest.TestCase):
     waiting, running = result.stderr.splitlines()
     self.assertRegex(
       waiting,
-      r"^heavy-run: waiting: 1 of 2 slots held by pid \d+ \(sh -c 'touch started; sleep 8; touch ended', \d+s\); "
+      r"^heavy-run: waiting: 1 of 2 slots held by pid \d+ \(env 'RUN=make test' sh -c 'touch started; sleep 8; touch ended', \d+s\); "
       r"no new slot because last grant [012]s ago \(under 3s ago, with a slot held: no new slot\)$",
     )
     self.assertRegex(running, r"^heavy-run: running in slot 2 after [123]s$")
@@ -1031,7 +1064,7 @@ class Runs(unittest.TestCase):
     self.assertEqual(result.returncode, 0)
     lines = result.stdout.splitlines()
     self.assertEqual(lines[0], "Slots: 1 now, 1 held")
-    self.assertRegex(lines[1], rf"^  slot 1: tester, pid {holder.pid}, \d+s, sh -c 'touch started; sleep 5' \({self.work}\), small: 0\.5 GiB reserved for \d+m\d+s more$")
+    self.assertRegex(lines[1], rf"^  slot 1: tester, pid {holder.pid}, \d+s, env 'RUN=make test' sh -c 'touch started; sleep 5' \({self.work}\), suite: 2\.0 GiB reserved for \d+m\d+s more$")
     self.assertEqual(lines[2:13], [
       "Readings:",
       "  cores                 8        base 2",
@@ -1043,7 +1076,7 @@ class Runs(unittest.TestCase):
       "  cluster ceiling       3        learned from the scenes' runs, 1 to 5",
       "  cluster limit         1        lowest of memory 3 (12.8 GiB over the floor at 4.0 GiB a cluster: 3 more than 0 running), cpu pressure 59.8% (40% or more: 0 running), ceiling 3, at least 1",
       "  clusters              0        not a scene: no limit",
-      "  memory reserved       0.5 GiB  19.2 GiB available - 0.5 reserved - 0.5 for a small command = 18.2 GiB, the floor of 6.4 or more: no limit",
+      "  memory reserved       2.0 GiB  19.2 GiB available - 2.0 reserved - 0.5 for a small command = 16.7 GiB, the floor of 6.4 or more: no limit",
     ])
     # The one slot is held, so the readings decide the wait and the last grant's row has no mark
     self.assertRegex(lines[13], r"^  last grant            \ds ago   under 30s ago, with a slot held: no new slot$")
@@ -1065,7 +1098,7 @@ class Runs(unittest.TestCase):
     result = self.heavy_run("--", "sh", "-c", "exit 3", environment={"AGENT_NAME": "tester"})
     self.assertEqual(result.returncode, 3)
     grant, released = self.events()
-    expected = {"holder": "tester", "class": "small", "command": "sh -c 'exit 3'", "slots": 2,
+    expected = {"holder": "tester", "class": "suite", "command": "env 'RUN=make test' sh -c 'exit 3'", "slots": 2,
                 "rule": "cores 8 (base 2)", "readings": {**CALM, "scenes": 0}}
     for line, kind in ((grant, "grant"), (released, "release")):
       with self.subTest(event=kind):
@@ -1126,12 +1159,12 @@ class Runs(unittest.TestCase):
     every = self.heavy_run("--history").stdout.splitlines()
     self.assertEqual(re.split(r"\s{2,}", every[0]), ["TIME", "EVENT", "WHO", "CLASS", "SLOTS", "WAITED/HELD", "RULE"])
     self.assertEqual(len(every), 4, "the line that is not JSON is left out")
-    self.assertEqual(re.split(r"\s{2,}", every[1])[1:], ["grant", "pid 4242", "small", "1", "waited 0s", "cpu pressure 59.8% (40% or more: at most 1)"])
+    self.assertEqual(re.split(r"\s{2,}", every[1])[1:], ["grant", "pid 4242", "suite", "1", "waited 0s", "cpu pressure 59.8% (40% or more: at most 1)"])
     recent = self.heavy_run("--history", "--since", "1h").stdout.splitlines()
     self.assertEqual(len(recent), 3)
     self.assertRegex(recent[1], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d  grant ")
-    self.assertEqual(re.split(r"\s{2,}", recent[1])[1:6], ["grant", "tester", "small", "2", "waited 0s"])
-    self.assertEqual(re.split(r"\s{2,}", recent[2])[1:6], ["release", "tester", "small", "2", "held 0s, exit 0"])
+    self.assertEqual(re.split(r"\s{2,}", recent[1])[1:6], ["grant", "tester", "suite", "2", "waited 0s"])
+    self.assertEqual(re.split(r"\s{2,}", recent[2])[1:6], ["release", "tester", "suite", "2", "held 0s, exit 0"])
 
   def test_history_reads_the_rotated_generation_first(self):
     self.heavy_run("--", "true")
@@ -1624,10 +1657,10 @@ class Runs(unittest.TestCase):
   def queue(self):
     return sorted(path.name for path in (self.state / "heavy-run").glob("queue-*.lock"))
 
-  def waiter(self, script, *arguments, settle=0, name=(), environment=None, **changes):
+  def waiter(self, script, *arguments, settle=0, name=(), environment=None, small=False, **changes):
     """A heavy-run in the background that has said why it waits (its wait is in the events log)."""
     process = subprocess.Popen(
-      [SCRIPT, *self.readings(**changes), *self.settle(settle), "--poll", "0.1", *arguments, "--", "sh", "-c", script, *name],
+      [SCRIPT, *self.readings(**changes), *self.settle(settle), "--poll", "0.1", *arguments, "--", *(() if small or name else AS_SUITE), "sh", "-c", script, *name],
       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=self.work,
       env={**self.environment, **(environment or {})}, start_new_session=True,
     )
@@ -1655,7 +1688,7 @@ class Runs(unittest.TestCase):
     self.assertLess(time.monotonic() - began, 10)
     self.assertRegex(
       later[0].stderr,
-      rf"; no new slot because earlier run pid {waiter.pid} \(sh -c 'echo waiter >> order', waiting \ds\) "
+      rf"; no new slot because earlier run pid {waiter.pid} \(env 'RUN=make test' sh -c 'echo waiter >> order', waiting \ds\) "
       r"\(asked first and a slot is free for it: no new slot\); place 2 in line\n",
     )
     self.assertEqual(self.queue(), [], "a run that got its slot left its place in line behind")
@@ -1671,10 +1704,10 @@ class Runs(unittest.TestCase):
     self.assertIsNone(scene.poll(), "the scene ran over the cluster limit")
 
   def test_a_run_whose_reservation_does_not_fit_lets_a_smaller_one_behind_it_go(self):
-    # 30% of 32 GiB less the holder's 0.5: a scene's 4.0 would leave 5.1, under the floor of 6.4; a small command fits
+    # 34% of 32 GiB is 10.9, less the holder's 2.0: a scene's 4.0 leave 4.9, under the floor of 6.4, a suite's 2.0 leave 6.9
     self.holder("sleep 30")
-    scene = self.waiter("echo scene >> order", name=["test/e2e/first"], memory_available=30.0)
-    result = self.heavy_run("--max-wait", "0", "--", "sh", "-c", "echo small >> order", memory_available=30.0)
+    scene = self.waiter("echo scene >> order", name=["test/e2e/first"], memory_available=34.0)
+    result = self.heavy_run("--max-wait", "0", "--", "sh", "-c", "echo suite >> order", memory_available=34.0)
     self.assertEqual((result.returncode, result.stderr), (0, ""))
     self.assertIsNone(scene.poll(), "the scene ran with no room for its reservation")
 
@@ -1695,7 +1728,7 @@ class Runs(unittest.TestCase):
     result = self.heavy_run("--max-wait", "0", "--", "env", "-C", str(other), "sh", "-c", "echo other >> ../order", "make test", cores=16)
     self.assertEqual((result.returncode, result.stderr), (0, ""), "a run of another worktree behind it waited")
     self.assertIsNone(second.poll(), "it ran beside the first run of its worktree")
-    small = self.heavy_run("--max-wait", "0", "--", "sh", "-c", "echo small >> order", cores=16)
+    small = self.heavy_run("--max-wait", "0", "--", "sh", "-c", "echo small >> order", cores=16, small=True)
     self.assertEqual((small.returncode, small.stderr), (0, ""), "a small command was held")
     (self.work / "end").touch()
     self.assertEqual(second.wait(timeout=15), 0)
@@ -1735,12 +1768,12 @@ class Runs(unittest.TestCase):
       self.assertEqual(lines[0], "Slots: 1 now, 1 held")
       rows = [re.split(r"  +", line) for line in lines]
       self.assertEqual(rows[2], ["SLOT", "AGENT", "RUNS", "FOLDER", "CLASS", "FOR"])
-      self.assertEqual(rows[3][:5], ["1", "tester", "sh -c 'touch started; sleep 30'", self.work.name, "small"])
+      self.assertEqual(rows[3][:5], ["1", "tester", "env 'RUN=make test' sh -c 'touch started; sleep 30'", self.work.name, "suite"])
       self.assertRegex(rows[3][5], r"^\d+s$")
       self.assertEqual(rows[5], ["PLACE", "ENTRY", "AGENT", "WAITS TO RUN", "FOLDER", "CLASS", "FOR"])
-      self.assertEqual(rows[6][:6], ["1", "1", f"pid {waiter.pid}", "sh -c true", self.work.name, "small"])
+      self.assertEqual(rows[6][:6], ["1", "1", f"pid {waiter.pid}", "env 'RUN=make test' sh -c true", self.work.name, "suite"])
       self.assertEqual(len(lines), 7, "the readings stay out of the tables")
-      self.assertEqual(lines[2].index("RUNS"), lines[3].index("sh -c"), "each column starts under its heading")
+      self.assertEqual(lines[2].index("RUNS"), lines[3].index("env "), "each column starts under its heading")
     self.assertIsNone(holder.poll())
 
   def test_status_output_table_with_no_run_says_so(self):
@@ -1760,13 +1793,119 @@ class Runs(unittest.TestCase):
     lines = self.heavy_run("--status", cores=4).stdout.splitlines()
     self.assertEqual(lines[0], "Slots: 1 now, 1 held")
     self.assertEqual(lines[2], "Waiting: 2")
-    self.assertRegex(lines[3], rf"^  place 1, entry 1: pid {first.pid}, \d+s, sh -c true \({self.work}\), small$")
-    self.assertRegex(lines[4], rf"^  place 2, entry 2: pid {second.pid}, \d+s, sh -c true \({self.work}\), small$")
+    self.assertRegex(lines[3], rf"^  place 1, entry 1: pid {first.pid}, \d+s, env 'RUN=make test' sh -c true \({self.work}\), suite$")
+    self.assertRegex(lines[4], rf"^  place 2, entry 2: pid {second.pid}, \d+s, env 'RUN=make test' sh -c true \({self.work}\), suite$")
     self.assertEqual(lines[5], "Readings:")
     os.killpg(second.pid, signal.SIGKILL)
     self.assertRegex(second.communicate()[1], r"; 1 slot because cores 4 \(base 1\); place 2 in line\n$")
     os.killpg(first.pid, signal.SIGKILL)
     self.assertNotIn("in line", first.communicate()[1], "the first in line has nobody ahead to name")
+
+  # --- Small commands: no slot, two at a time (smsilva/linux#391) ---
+
+  def test_a_small_command_starts_at_once_with_every_slot_held_and_a_third_waits(self):
+    self.holder("sleep 30", settle=None, cores=4)
+    (self.work / "started").unlink()
+    waiting = self.waiter("true", cores=4)  # a suite in line, which a small command does not wait for
+    self.holder("until test -e end; do sleep 0.05; done", small=True, settle=None, cores=4)
+    second = self.heavy_run("--max-wait", "0", "--", "echo", "at once", small=True, settle=None, cores=4)
+    self.assertEqual((second.returncode, second.stdout, second.stderr), (0, "at once\n", ""))
+    (self.work / "started").unlink()
+    self.holder("sleep 30", small=True, cores=4)
+    third = self.waiter("echo third", small=True, cores=4)
+    status = self.heavy_run("--status", cores=4).stdout.splitlines()
+    self.assertEqual((status[0], status[2]), ("Slots: 1 now, 1 held", "Small: 2 running in no slot, at most 2"))
+    self.assertRegex(status[3], r"^  small: pid \d+, \d+s, sh -c 'touch started; until .*, small: 0\.5 GiB reserved for ")
+    self.assertEqual(status[5], "Waiting: 2")
+    table = self.heavy_run("--status", "--output", "table", cores=4).stdout
+    self.assertEqual(len(re.findall(r"(?m)^none  .*  small ", table)), 2)
+    self.assertIsNone(third.poll())
+    (self.work / "end").touch()
+    self.assertEqual(third.wait(timeout=10), 0)
+    output, errors = third.communicate()
+    self.assertEqual(output, "third\n")
+    said = errors.splitlines()
+    self.assertRegex(said[0], r"^heavy-run: waiting: 2 of 2 small commands running: pid .*; at most 2 because small commands 2 \(in no slot, at most this many at a time\)$")
+    self.assertRegex(said[-1], r"^heavy-run: running in no slot after \d+s$")
+    self.assertIsNone(waiting.poll(), "the suite took a slot that was held")
+
+  def test_a_small_command_waits_for_the_memory_rules_alone(self):
+    for changes, reason in (
+      ({"memory_available": 5.0}, r"at most 0 because memory available 5\.0% \(under 10%: pause\)|paused: memory available 5\.0%"),
+      ({"memory_pressure": 30.0}, r"paused: memory pressure 30\.0%"),
+      ({"memory_full_pressure": 5.0}, r"paused: memory full pressure 5\.0%"),
+      ({"memory_available": 21.0}, r"held because memory reserved 0\.0 GiB"),
+    ):
+      with self.subTest(changes=changes):
+        result = self.heavy_run("--max-wait", "0", "--", "touch", "ran", small=True, **changes)
+        self.assertEqual(result.returncode, GAVE_UP)
+        self.assertRegex(result.stderr.splitlines()[0], reason)
+        self.assertFalse((self.work / "ran").exists(), "the command ran")
+    result = self.heavy_run("--max-wait", "0", "--", "echo", "ran", small=True, cpu_pressure=100.0, io_pressure=100.0)
+    self.assertEqual((result.returncode, result.stdout), (0, "ran\n"), "the processor and the disk do not hold it")
+
+  def test_a_small_command_s_memory_counts_for_a_suite_and_its_grant_settles_nothing(self):
+    self.holder("sleep 30", small=True, settle=None)
+    self.assertFalse(self.last_grant().exists(), "a small command left a last grant")
+    result = self.heavy_run("--max-wait", "0", "--", "echo", "at once", settle=None)
+    self.assertEqual((result.returncode, result.stdout), (0, "at once\n"))
+    # 27% of 32 GiB is 8.6: less 0.5 of the small one and 2.0 of a suite leave 6.1, under the floor of 6.4
+    result = self.heavy_run("--max-wait", "0", "--", "touch", "ran", settle=None, memory_available=27.0)
+    self.assertEqual(result.returncode, GAVE_UP)
+    self.assertIn("memory reserved 0.5 GiB", result.stderr)
+
+  def test_a_suite_started_inside_a_small_command_takes_a_slot_of_its_own(self):
+    self.holder("sleep 30", cores=4)
+    inner = shlex.join([str(SCRIPT), *self.readings(cores=4), "--max-wait", "0", "--"])
+    script = self.work / "script"
+    script.write_text(f"#!/bin/sh\n{inner} echo inner-small\n{inner} env 'RUN=make test' echo inner-suite\n")
+    script.chmod(0o755)
+    result = self.heavy_run("--", str(script), small=True, cores=4)
+    self.assertEqual((result.returncode, result.stdout), (GAVE_UP, "inner-small\n"), "the suite ran with no slot")
+
+  def test_the_events_of_a_small_command_name_no_slot_and_history_tells_them_apart(self):
+    self.heavy_run("--", "true", small=True)
+    grant, released = self.events()
+    for event in (grant, released):
+      self.assertEqual((event["class"], event["lane"], event["slots"]), ("small", "small", 2))
+      self.assertNotIn("slot", event)
+    rows = self.heavy_run("--history").stdout.splitlines()
+    self.assertEqual(re.split(r"\s{2,}", rows[1])[3:5], ["small", "2 small"])
+
+  def test_a_long_small_command_counts_as_a_slot_says_so_and_leaves_its_place(self):
+    quick = {"HEAVY_RUN_SMALL_SECONDS": "0.5"}
+    holders = []
+    for _ in range(2):
+      holders.append(self.holder("sleep 30", small=True, environment=quick, cores=8))
+      (self.work / "started").unlink()
+    for _ in range(100):
+      if sum(event["event"] == "long" for event in self.events()) == 2:
+        break
+      time.sleep(0.05)
+    status = self.heavy_run("--status", environment=quick, cores=8).stdout.splitlines()
+    self.assertEqual(status[0], "Slots: 2 now, 2 held")
+    self.assertRegex(status[1], r"^  counts as a slot: pid \d+, ")
+    self.assertEqual(self.heavy_run("--max-wait", "0", "--", "touch", "ran", environment=quick, cores=8).returncode, GAVE_UP, "a suite took a third slot")
+    short = self.heavy_run("--max-wait", "0", "--", "echo", "short", small=True, environment=quick, cores=8)
+    self.assertEqual((short.returncode, short.stdout), (0, "short\n"), "the long ones kept the places of the short ones")
+    for holder in holders:
+      os.killpg(holder.pid, signal.SIGTERM)
+    said = holders[0].communicate(timeout=10)[1]
+    self.assertEqual(said, "heavy-run: still running after 0s, so it counts as a slot from now on; start each suite inside it with heavy-run, and it takes a slot of its own\n")
+
+  def test_a_script_whose_suite_goes_through_heavy_run_never_counts_as_a_slot(self):
+    # On one slot, two such scripts would wait for each other for ever if they counted
+    quick = {"HEAVY_RUN_SMALL_SECONDS": "0.2"}
+    inner = shlex.join([str(SCRIPT), *self.readings(cores=4), "--settle", "0", "--poll", "0.1", "--"])
+    script = f"sleep 0.5; {inner} env 'RUN=make test' sh -c 'sleep 0.5; echo suite'"
+    path = self.work / "script"
+    path.write_text(f"#!/bin/sh\n{script}\n")
+    path.chmod(0o755)
+    runs = [subprocess.Popen([SCRIPT, *self.readings(cores=4), "--settle", "0", "--", str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, cwd=self.work, env={**self.environment, **quick}, start_new_session=True) for _ in range(2)]
+    for run in runs:
+      self.addCleanup(self.stop, run)
+    self.assertEqual([run.communicate(timeout=20)[0] for run in runs], ["suite\n", "suite\n"])
 
   # --- Cancel: the agent that queued a run takes it out of the line ---
 
@@ -1778,11 +1917,11 @@ class Runs(unittest.TestCase):
     first = self.waiter("touch ran-first", "--poll", "3", environment={"AGENT_NAME": "tester"}, cores=4)
     second = self.waiter("true", cores=4)
     lines = self.heavy_run("--status", cores=4).stdout.splitlines()
-    self.assertRegex(lines[3], rf"^  place 1, entry 1: tester, pid {first.pid}, \d+s, sh -c 'touch ran-first' \({self.work}\), small$")
-    self.assertRegex(lines[4], rf"^  place 2, entry 2: pid {second.pid}, \d+s, sh -c true \({self.work}\), small$")
+    self.assertRegex(lines[3], rf"^  place 1, entry 1: tester, pid {first.pid}, \d+s, env 'RUN=make test' sh -c 'touch ran-first' \({self.work}\), suite$")
+    self.assertRegex(lines[4], rf"^  place 2, entry 2: pid {second.pid}, \d+s, env 'RUN=make test' sh -c true \({self.work}\), suite$")
     result = self.cancel(1, agent="tester")
     self.assertEqual((result.returncode, result.stderr), (0, ""))
-    self.assertRegex(result.stdout, rf"^Cancelled entry 1: tester, pid {first.pid}, sh -c 'touch ran-first' \({self.work}\), waited \d+s; it ends at its next reading, within 3s\n$")
+    self.assertRegex(result.stdout, rf"^Cancelled entry 1: tester, pid {first.pid}, env 'RUN=make test' sh -c 'touch ran-first' \({self.work}\), waited \d+s; it ends at its next reading, within 3s\n$")
     # At once: the cancelled run has not read yet, and the line no longer has it
     lines = self.heavy_run("--status", cores=4).stdout.splitlines()
     self.assertEqual(lines[2], "Waiting: 1")
@@ -1804,9 +1943,9 @@ class Runs(unittest.TestCase):
     named = self.waiter("touch ran", environment={"AGENT_NAME": "tester"}, cores=4)
     unnamed = self.waiter("touch ran", cores=4)
     for entry, agent, message in (
-      (1, "other", "entry 1 is tester's (sh -c 'touch ran'), not yours (other): only the agent that queued a run cancels it"),
-      (1, None, "entry 1 is tester's (sh -c 'touch ran'), not yours (no agent name): only the agent that queued a run cancels it"),
-      (2, "other", "entry 2 was queued with no agent name (sh -c 'touch ran'), not by you (other): only the agent that queued a run cancels it"),
+      (1, "other", "entry 1 is tester's (env 'RUN=make test' sh -c 'touch ran'), not yours (other): only the agent that queued a run cancels it"),
+      (1, None, "entry 1 is tester's (env 'RUN=make test' sh -c 'touch ran'), not yours (no agent name): only the agent that queued a run cancels it"),
+      (2, "other", "entry 2 was queued with no agent name (env 'RUN=make test' sh -c 'touch ran'), not by you (other): only the agent that queued a run cancels it"),
     ):
       with self.subTest(entry=entry, agent=agent):
         result = self.cancel(entry, agent=agent)
@@ -1825,7 +1964,7 @@ class Runs(unittest.TestCase):
     self.started(waiter, "got-slot")
     result = self.cancel(1, agent="tester")
     self.assertEqual((result.returncode, result.stdout), (1, ""))
-    self.assertEqual(result.stderr, "heavy-run: entry 1 already holds slot 1 (sh -c 'touch got-slot; sleep 30'): it keeps running\n")
+    self.assertEqual(result.stderr, "heavy-run: entry 1 already holds slot 1 (env 'RUN=make test' sh -c 'touch got-slot; sleep 30'): it keeps running\n")
     self.assertIsNone(waiter.poll(), "the run ended")
 
   def test_cancel_of_a_machine_that_never_ran_one_writes_nothing(self):

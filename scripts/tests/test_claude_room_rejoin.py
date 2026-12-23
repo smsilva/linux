@@ -2,7 +2,7 @@
 on --dry-run, on a value it refuses or on a room it cannot read. Inside, it ends the agent's session only with
 --end-session and only while idle, joins under the same name, accepts the development channels warning and no other
 dialog, hands over the prompt that very session left, and starts agent in its place when the join gets nowhere. The title
-the ended session showed in the Claude app, "<agent>: <title>", goes to the new one, by either way."""
+the ended session showed in the Claude app, "<agent>: <title>", is kept in the new one's environment, never typed in it."""
 
 import json
 import os
@@ -340,7 +340,8 @@ class ClaudeRoomRejoin(unittest.TestCase):
         self.hold_session(*arguments)
         result = self.run_script("--inside", "--end-session")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.remote_control(), ["/remote-control enid: release notes"])
+        # Claude Code takes words after /remote-control for a prompt: the agent would act on the title
+        self.assertEqual(self.remote_control(), ["/remote-control"])
         # The name, the address in the room and for the other sessions, stays one word
         self.assertEqual(self.starting("nereus"), ["nereus rooms join nereus --name enid --permission-mode bypassPermissions --tmux"])
         # The next restart, and whoever asks the session what it is about, find it in the environment
@@ -350,13 +351,15 @@ class ClaudeRoomRejoin(unittest.TestCase):
     self.hold_session("--name", "enid", opened_with="release notes")
     result = self.run_script("--inside", "--end-session")
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertEqual(self.remote_control(), ["/remote-control enid: release notes"])
+    self.assertEqual(self.remote_control(), ["/remote-control"])
+    self.assertEqual(self.starting("the join's"), ["the join's AGENT_TITLE: release notes"])
 
   def test_the_title_the_session_has_now_wins_over_the_one_it_started_with(self):
     self.hold_session("--remote-control", "enid: release notes", opened_with="older words", named="enid: billing reef")
     result = self.run_script("--inside", "--end-session")
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertEqual(self.remote_control(), ["/remote-control enid: billing reef"])
+    self.assertEqual(self.remote_control(), ["/remote-control"])
+    self.assertEqual(self.starting("the join's"), ["the join's AGENT_TITLE: billing reef"])
 
   def test_a_session_with_no_title_keeps_the_name_alone(self):
     for arguments, named in ((("--name", "enid", "--remote-control", "enid"), "enid"), (("--remote-control",), None),
@@ -379,13 +382,12 @@ class ClaudeRoomRejoin(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertEqual(self.remote_control(), ["/remote-control"])
 
-  def test_a_title_is_typed_as_it_is_on_one_line(self):
+  def test_a_title_is_kept_as_it_is_on_one_line(self):
     title = "it's \"here\" $(id) `id` #{pane_id} \\ %s; a & b;"
     self.hold_session(named=f"enid: {title[:20]}\n\t{title[20:]}")
     result = self.run_script("--inside", "--end-session")
     self.assertEqual(result.returncode, 0, result.stderr)
-    # tmux takes a last ; for the end of its own command, unless it is escaped
-    self.assertEqual(self.remote_control(), [f"/remote-control enid: {title[:20]} {title[20:-1]}\\;"])
+    self.assertEqual(self.remote_control(), ["/remote-control"])
     self.assertEqual(self.starting("the join's"), [f"the join's AGENT_TITLE: {title[:20]} {title[20:]}"])
 
   def test_the_title_given_wins_and_travels_to_the_window(self):
@@ -395,7 +397,8 @@ class ClaudeRoomRejoin(unittest.TestCase):
     self.assertIn("--title it\\'s\\ the\\ billing\\ reef ", self.starting("tmux new-window")[0])
     result = self.run_script("--inside", "--end-session", "--title", "it's the billing reef")
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertEqual(self.remote_control(), ["/remote-control enid: it's the billing reef"])
+    self.assertEqual(self.remote_control(), ["/remote-control"])
+    self.assertEqual(self.starting("the join's"), ["the join's AGENT_TITLE: it's the billing reef"])
 
   def test_a_title_out_of_shape_opens_no_window(self):
     for title in ("  ", "two\nlines", "x" * 41):
@@ -409,7 +412,7 @@ class ClaudeRoomRejoin(unittest.TestCase):
     self.hold_session("--remote-control", "enid: release notes")
     result = self.run_script("--dry-run")
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertIn("would show in the Claude app: enid: release notes", result.stdout)
+    self.assertIn("title kept for a later restart: release notes", result.stdout)
     self.assertEqual(self.starting(""), [])
 
   def test_the_fallback_keeps_the_title(self):

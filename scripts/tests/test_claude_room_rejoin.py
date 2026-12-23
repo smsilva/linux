@@ -59,12 +59,14 @@ esac
 
 # The join lives until the script's helper beside it is done, as a session outlives the keys typed at its start
 NEREUS = r"""#!/bin/sh
+case "$*" in *--help) [ -z "$FAKE_JOIN_TITLES" ] || echo "  -t, --title <str>  what it is about"; exit 0 ;; esac
 echo "nereus $*" >> "$FAKE/calls"
 case "$2" in
   get|list) [ -z "$FAKE_NO_ROOM" ] || { echo "no room" >&2; exit 1; } ;;
   join)
     [ -z "$AGENT_TITLE" ] || echo "the join's AGENT_TITLE: $AGENT_TITLE" >> "$FAKE/calls"
     [ -z "$FAKE_JOIN_FAILS" ] || exit 7
+    [ -z "$FAKE_BRIDGE" ] || { mkdir -p "$HOME/.claude/sessions"; echo '{"bridgeSessionId": "session_1"}' > "$HOME/.claude/sessions/$PPID.json"; }
     while [ "$(pgrep -P "$PPID" | wc -l)" -gt 1 ]; do /bin/sleep 0.02; done
     [ -z "$FAKE_EDITED" ] || echo 'echo leftover >> "$FAKE/calls"' >> "$FAKE_EDITED" ;;
 esac
@@ -414,6 +416,44 @@ class ClaudeRoomRejoin(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertIn("title kept for a later restart: release notes", result.stdout)
     self.assertEqual(self.starting(""), [])
+
+  def test_a_join_that_takes_a_title_gets_it_and_remote_control_is_not_typed(self):
+    """With a title the join turns Remote Control on: typed again, the command would open its dialog."""
+    self.environment |= {"FAKE_JOIN_TITLES": "1", "FAKE_BRIDGE": "1"}
+    for title, given in (("it's $(id); a", "it's $(id); a"), ("x" * 39 + " yz", "x" * 39)):
+      with self.subTest(title=title):
+        (self.root / "calls").unlink(missing_ok=True)
+        self.write("screen", CHANNELS)
+        self.hold_session(named=f"enid: {title}")
+        result = self.run_script("--inside", "--end-session")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.starting("nereus"), [f"nereus rooms join nereus --name enid --permission-mode bypassPermissions --tmux --title {given}"])
+        self.assertEqual(self.remote_control(), [])
+        self.assertEqual(self.typed(), [f"Follow the session prompt your last session left: {self.archive}"])
+
+  def test_a_titled_join_whose_remote_control_stays_off_is_told(self):
+    self.environment["FAKE_JOIN_TITLES"] = "1"
+    self.hold_session(named="enid: release notes")
+    result = self.run_script("--inside", "--end-session")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(len(self.typed()), 1)
+    self.assertTrue(self.typed()[0].startswith("Remote Control did not turn on in this session: tell the owner."))
+
+  def test_a_join_that_takes_a_title_gets_none_from_a_session_without_one(self):
+    self.environment["FAKE_JOIN_TITLES"] = "1"
+    self.hold_session(named="enid")
+    result = self.run_script("--inside", "--end-session")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.starting("nereus"), ["nereus rooms join nereus --name enid --permission-mode bypassPermissions --tmux"])
+    self.assertEqual(self.remote_control(), ["/remote-control"])
+
+  def test_dry_run_says_the_title_the_app_will_show(self):
+    self.environment["FAKE_JOIN_TITLES"] = "1"
+    self.hold_session("--remote-control", "enid: release notes")
+    result = self.run_script("--dry-run")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("would show in the Claude app: enid: release notes", result.stdout)
+    self.assertIn("--tmux --title release\\ notes", result.stdout)
 
   def test_the_fallback_keeps_the_title(self):
     self.environment["FAKE_JOIN_FAILS"] = "1"

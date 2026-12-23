@@ -15,6 +15,11 @@ show_usage() {
   session left. When the session does not get that far, "agent" starts in its
   place under the same name and says why.
 
+  The Claude app goes on showing the session as "<agent>: <title>": the title is
+  the one the ended session has (a rename), else the one it was started with
+  (agent --title), and none when it shows its name alone. The agent's name, the
+  address in the room, stays one word.
+
     Options:
 
       -h,  --help          Show this help
@@ -24,6 +29,9 @@ show_usage() {
       -p,  --permission-mode  bypassPermissions, auto, acceptEdits, manual or plan
                            (default: bypassPermissions, as agent; a room other
                            people write in calls for one that asks)
+      -t,  --title         Words the Claude app shows after the agent's name, one line
+                           of at most 40 characters (default: the ones of the
+                           session that ends)
       -e,  --end-session   End the agent's session once it is idle; without it, type
                            /exit in that session (default: false)
       -w,  --wait          Seconds to wait for the session to end (default: 7200)
@@ -34,6 +42,8 @@ show_usage() {
       ${this_script_name} --agent enid --room nereus
 
       ${this_script_name} --agent enid --room nereus --end-session
+
+      ${this_script_name} --agent enid --room nereus --title "release notes"
 
       ${this_script_name} --agent enid --room nereus --directory ~/git/getnereus/nereus --dry-run
 
@@ -49,6 +59,8 @@ agent="${AGENT_NAME}"
 room=""
 directory="${PWD}"
 permission_mode="bypassPermissions"
+title=""
+title_given="false"
 wait_seconds="7200"
 end_session="false"
 dry_run="false"
@@ -79,6 +91,12 @@ while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
     -p | --permission-mode )
       shift
       permission_mode="${1?}"
+      ;;
+
+    -t | --title )
+      shift
+      title="${1?}"
+      title_given="true"
       ;;
 
     -e | --end-session )
@@ -117,6 +135,11 @@ done
 [[ -z "${room}" || "${room}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || fail "not a room's name: ${room}"
 [[ "${permission_mode}" =~ ^(bypassPermissions|auto|acceptEdits|manual|plan)$ ]] \
   || fail "not a permission mode: ${permission_mode}"
+# As agent checks it, which the fallback starts with the same title
+if [[ "${title_given}" == "true" ]]; then
+  [[ -n "${title//[[:space:]]/}" && "${title}" != *[[:cntrl:]]* && "${#title}" -le 40 ]] \
+    || fail "--title takes one line of at most 40 characters, two or three words"
+fi
 [[ "${wait_seconds}" =~ ^[0-9]+$ ]] || fail "--wait takes a number of seconds"
 [[ -d "${directory}" ]] || fail "no such folder: ${directory}"
 directory="$(realpath "${directory}")"
@@ -138,6 +161,50 @@ join_command=(
 agent_session() {
   agent-name list 2> /dev/null \
     | awk -v name="${agent}" '$1 == name && $4 == "alive" { print $2, $3 }'
+}
+
+# Free text as one line with nothing a terminal would take for a key: a line break typed in a prompt sends it
+one_line() {
+  LC_ALL=C tr '[:cntrl:]' ' ' <<< "${1?}" | sed --regexp-extended 's/ +/ /g; s/^ //; s/ $//'
+}
+
+# The title a live session shows in the Claude app after the agent's name ("<agent>: <title>"), nothing when it shows the
+# name alone. A rename is in Claude Code's own file of the process, for that very session; the title it started with is
+# the name it gave Remote Control (agent --title), or AGENT_TITLE in its environment (claude-anchored-session, and this
+# script). Nothing else of the environment is read.
+title_of_session() {
+  local session_id="${1?}"
+  local pid="${2?}"
+  local shown=""
+  local opened=""
+  local words=()
+  local index
+
+  shown="$(jq --raw-output --arg id "${session_id}" 'select(.sessionId == $id) | .name | strings' \
+    "${HOME}/.claude/sessions/${pid}.json" 2> /dev/null)"
+  if [[ "${shown}" != "${agent}: "* ]]; then
+    shown=""
+    mapfile -d '' words < "/proc/${pid}/cmdline" 2> /dev/null
+    for (( index = 0; index < ${#words[@]}; index++ )); do
+      if [[ "${words[index]}" == "--remote-control" ]]; then
+        shown="${words[index + 1]:-}"
+      elif [[ "${words[index]}" == --remote-control=* ]]; then
+        shown="${words[index]#--remote-control=}"
+      fi
+    done
+  fi
+  if [[ "${shown}" == "${agent}: "* ]]; then
+    one_line "${shown#"${agent}: "}"
+    return 0
+  fi
+
+  mapfile -d '' words < "/proc/${pid}/environ" 2> /dev/null
+  for (( index = 0; index < ${#words[@]}; index++ )); do
+    if [[ "${words[index]}" == AGENT_TITLE=* ]]; then
+      opened="${words[index]#AGENT_TITLE=}"
+    fi
+  done
+  one_line "${opened}"
 }
 
 # The registration puts the room's tools and hooks in Claude Code's user scope; once per machine
@@ -211,7 +278,12 @@ type_line() {
 
   for (( tries = 0; tries < 30; tries++ )); do
     if prompt_shows "${TMUX_PANE}"; then
-      tmux send-keys -t "${TMUX_PANE}" -l "${text}"
+      # tmux takes a last ; of an argument for the end of its own command, unless it is escaped
+      if [[ "${text}" == *";" ]]; then
+        tmux send-keys -t "${TMUX_PANE}" -l "${text%;}\\;"
+      else
+        tmux send-keys -t "${TMUX_PANE}" -l "${text}"
+      fi
       sleep 1
       screen="$(screen_of "${TMUX_PANE}")"
       [[ "${screen}" == *"${text:0:15}"* && "${screen}" != *"esc to cancel"* ]] || return 1
@@ -246,6 +318,7 @@ hand_over() {
   local prompt_line="${1}"
   local accepted="false"
   local remote="false"
+  local remote_command="/remote-control"
   local tries
 
   for (( tries = 0; tries < 300; tries++ )); do
@@ -262,8 +335,12 @@ hand_over() {
     return
   fi
 
+  # With a name, Remote Control shows the session under it; without one, under the session's name, the agent's
+  if [[ -n "${title}" ]]; then
+    remote_command+=" ${agent}: ${title}"
+  fi
   sleep 2
-  if ! type_line '/remote-control'; then
+  if ! type_line "${remote_command}"; then
     give_up "Claude Code's prompt was gone before Remote Control could be turned on"
     return
   fi
@@ -324,6 +401,10 @@ wait_for_the_end() {
     (( SECONDS < deadline )) || fail "the session of ${agent} did not end in ${wait_seconds}s: nothing started"
     # /clear gives the same process another session id
     last_session_id="${session_id}"
+    # The title of the last look: a rename may come while this waits, and /clear keeps the process, so its title too
+    if [[ "${title_given}" == "false" ]]; then
+      title="$(title_of_session "${session_id}" "${pid}")"
+    fi
     saved="$(stat --format %Y "${prompts}.md" 2> /dev/null || echo 0)"
     started="$(cat "${prompts}.session" 2> /dev/null || echo 0)"
 
@@ -366,12 +447,18 @@ wait_for_the_end() {
 fall_back() {
   local reason="${1?}"
   local name_options=(--name "${agent}")
+  local title_options=()
 
   [[ "${2:-}" == "unnamed" ]] && name_options=()
+  # agent refuses a longer title, and would start nothing
+  if [[ -n "${title}" ]]; then
+    title_options=(--title "$(one_line "${title:0:40}")")
+  fi
   echo "${this_script_name}: ${reason}; starting agent in its place" >&2
   rm --recursive --force "${state_directory}"
   exec agent \
     "${name_options[@]}" \
+    "${title_options[@]}" \
     --permission-mode "${permission_mode}" \
     "The restart of ${agent} into the Triton room failed: ${reason}. This session is not in the room. Tell the owner first, with a PushNotification. ${prompt_line}"
 }
@@ -391,6 +478,13 @@ run_inside() {
     || fall_back "the name ${agent} was taken by another session" unnamed
   # agent-name leaves a window named by hand alone, and <agent>-rejoin counts as one: the name is given here
   tmux rename-window -t "${TMUX_PANE}" "${agent}"
+
+  # In the new session's environment for whoever asks what it is about, the next restart among them
+  if [[ -n "${title}" ]]; then
+    export AGENT_TITLE="${title}"
+  else
+    unset AGENT_TITLE
+  fi
 
   hand_over "${prompt_line}" &
   helper="${!}"
@@ -414,6 +508,10 @@ if [[ "${dry_run}" == "true" ]]; then
     fi
   fi
   echo "would run in ${directory}: ${join_command[*]}"
+  if [[ "${title_given}" == "false" ]] && read -r session_id pid <<< "$(agent_session)" && [[ -n "${pid}" ]]; then
+    title="$(title_of_session "${session_id}" "${pid}")"
+  fi
+  echo "would show in the Claude app: ${agent}${title:+: ${title}}"
   exit 0
 fi
 
@@ -438,6 +536,9 @@ if [[ "${inside}" == "false" ]]; then
   fi
   if [[ "${end_session}" == "true" ]]; then
     inside_command+=(--end-session)
+  fi
+  if [[ "${title_given}" == "true" ]]; then
+    inside_command+=(--title "${title}")
   fi
   # A login shell for the PATH, and a shell left behind so a failure stays on the screen. The command goes to tmux as
   # separate arguments, which it runs with no shell of its own, and the folder never as -c, which tmux expands as a

@@ -46,7 +46,9 @@ REFUSED = (
   ("timeout 590 uv run --project cli pytest -q cli > /tmp/task3-cli.log 2>&1", "run --project cli pytest"),
   ("timeout 300 pytest -q", "timeout 300 pytest"),
   ("python3 -m pytest", "-m pytest"),
-  ("python3 -m unittest discover -s scripts/tests -p 'test_*.py' 2>&1 | tail -3", "-m unittest discover"),
+  ("python3 -m unittest discover -s cli/tests -p 'test_*.py' 2>&1 | tail -3", "-m unittest discover"),
+  ("python3 -m unittest discover", "-m unittest discover"),
+  ("python3 -m unittest discover -s scripts/tests-e2e", "-m unittest discover"),
   ("k3d cluster create local --agents 2", "k3d cluster create"),
   ("docker build --tag api:dev .", "docker build"),
   # The lock the sessions agreed on by message is not heavy-run
@@ -101,6 +103,9 @@ ALLOWED = (
   "uv run --with pyyaml --with pytest pytest -q tests/test_portal.py 2>&1 | tail -5",
   "cd cli && uv run pytest tests/test_auth.py -q",
   "python3 -m unittest scripts/tests/test_stdin_guard.py",
+  # smsilva/linux's own suite is light
+  "python3 -m unittest discover -s scripts/tests -p 'test_*.py' > /tmp/enid-suite.log 2>&1",
+  "cd /home/u/git/linux && python3 -m unittest discover -s /home/u/git/linux/scripts/tests/",
   # A command that only names one
   "grep -c pytest pyproject.toml",
   "which pytest",

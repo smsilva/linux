@@ -13,8 +13,9 @@
 # pytest -q, uv run --project cli pytest cli/tests, python3 -m pytest
 (?:^|(?:^|\s)(?:run|-m|timeout\s+\S+)\s+(?:-{1,2}[\w-]+(?:[= ]\S+)?\s+)*?)pytest(?![\w.-])(?!.*\.py\b)
 
-# unittest discovery: every test file under a folder
-(?:^|\s)-m\s+unittest\s+discover\b
+# unittest discovery: every test file under a folder, but for smsilva/linux's own suite (-s scripts/tests), about 3 minutes
+# of light tests, which waits for no slot (owner, 2026-12-23)
+(?:^|\s)-m\s+unittest\s+discover\b(?!.*\s-s\s+(?:\S*/)?scripts/tests/?(?:\s|$))
 
 # Nereus's end-to-end and contract tests run directly (getnereus/nereus#3465): test/core, test/e2e/<name>
 ^(?:\S*/)?test/(?:core|e2e/[\w-]+)(?![\w./-])

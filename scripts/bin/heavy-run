@@ -196,6 +196,35 @@ def classify(command):
   return SMALL
 
 
+def worktree_of(command, folder):
+  """The linked git worktree a command (a list of words) runs in, or None: the one that holds `folder`, or the folder its
+  -C or --directory names (make, env, uv, git). A main clone is none: sessions start in it whatever worktree their
+  command works in, so two runs from there may have nothing in common. Reads the `.git` file, with no git process."""
+  for index, word in enumerate(command):
+    if word in ("-C", "--directory"):
+      named = command[index + 1] if index + 1 < len(command) else ""
+    elif word.startswith("--directory="):
+      named = word.partition("=")[2]
+    elif word.startswith("-C"):
+      named = word[2:]
+    else:
+      continue
+    if os.path.isdir(os.path.join(folder, named)):
+      folder = os.path.join(folder, named)
+    break
+  path = pathlib.Path(os.path.realpath(folder))
+  for parent in (path, *path.parents):
+    mark = parent / ".git"
+    if mark.is_file():
+      try:
+        return str(parent) if re.match(r"gitdir: .*/worktrees/[^/]+\s*$", mark.read_text()) else None
+      except (OSError, UnicodeDecodeError):
+        return None
+    if mark.exists():
+      return None
+  return None
+
+
 def ceiling_verdict(ceiling, banned=None):
   ban = f"; {banned} or more banned" if banned else ""
   if ceiling is None:
@@ -344,22 +373,37 @@ def admit(kind, available, total, reserved):
   return Admission(Verdict("memory-reserved", "memory reserved", value, f"{sums}, the floor of {floor:.1f} or more: no limit", None), False)
 
 
-def ahead(earlier, held, available, total, reserved_gib, now):
+def busy(record, held):
+  """The number of the held slot whose run already works in this run's worktree, or None. Pure, as decide is.
+
+  Two heavy runs of one worktree would test files the other may change, and a repository may let only one go at a time
+  (Nereus's `checks record`), so the second would hold a slot and do nothing (smsilva/linux#392). Only a suite or a
+  scene waits for its worktree, or holds it; a run whose worktree is not known, or an older record, does neither."""
+  worktree = record.get("worktree")
+  if not worktree or record_class(record) == SMALL:
+    return None
+  for number, other in sorted(held.items()):
+    if other and other.get("worktree") == worktree and record_class(other) != SMALL:
+      return number
+  return None
+
+
+def ahead(earlier, held, available, total, reserved_gib, now, slots_held=None):
   """The first of the runs that asked earlier, in their order, that a run yields to, or None.
 
   Pure, as decide is: `earlier` are the records of the runs in line before this one, each with what its run wrote when
   it last asked (`seen`, its `poll`, the `slots` its own readings gave, its `class` and when it first `asked`), `held`
-  the number of slots held, and the memory is as admit takes it. A run yields to an earlier one that could take a slot
+  the number of slots held, `slots_held` their records, and the memory is as admit takes it. A run yields to an earlier one that could take a slot
   now: it asked within QUEUE_STALE seconds past its poll, its own readings leave a slot free and its reservation fits
-  the memory. One that could not (a scene over the cluster limit, a reservation that does not fit) is passed, so it
-  never holds back the runs behind it. PASS_SECONDS after it first asked, the reservations no longer count against
+  the memory. One that could not (a scene over the cluster limit, a reservation that does not fit, a
+  worktree another run holds) is passed, so it never holds back the runs behind it. PASS_SECONDS after it first asked, the reservations no longer count against
   it: the runs behind it wait while they alone are what keeps it out. A record it cannot read holds no place.
   """
   for waiter in earlier:
     seen, poll, slots, asked, kind = (waiter.get(name) for name in ("seen", "poll", "slots", "asked", "class"))
     if not is_number(seen) or now - seen >= QUEUE_STALE + (poll if is_number(poll) else 0):
       continue
-    if not is_number(slots) or held >= slots:
+    if not is_number(slots) or held >= slots or busy(waiter, slots_held or {}):
       continue
     aged = is_number(asked) and now - asked >= PASS_SECONDS
     kind = kind if isinstance(kind, str) and kind in RESERVE_GIB else SUITE
@@ -960,9 +1004,14 @@ def since_last_grant(held):
 
 
 def holding(held, record, settle_seconds, memory, first=None):
-  """Under the gate: what holds a new grant back, as a Settle: the last grant while it settles, else the memory
+  """Under the gate: what holds a new grant back, as a Settle: a run that holds this one's worktree, else the last grant
+  while it settles, else the memory
   reserved when it leaves too little for this run, else `first`, the run that asked earlier and could take a slot (both
   asked again at the next reading), else nothing (wait 0)."""
+  taken = busy(record, held)
+  if taken:
+    folder = shown(os.path.basename(record["worktree"]), 48)
+    return Settle(Verdict("worktree", "worktree", folder, f"taken by slot {taken}: no slot until that run ends", None), math.inf)
   settling = settle(len(held), since_last_grant(held), settle_seconds)
   if settling.wait:
     return settling
@@ -1115,6 +1164,12 @@ def standing(waiter, now):
   """How long a run in line has waited, from when it first asked."""
   asked = waiter.get("asked")
   return duration(max(0, now - asked)) if is_number(asked) else "?"
+
+
+def waits_for(waiter, held):
+  """What --status adds to a run in line whose worktree another run holds."""
+  taken = busy(waiter, held)
+  return f", waits for its worktree (slot {taken})" if taken else ""
 
 
 def release(handle):
@@ -1348,7 +1403,7 @@ def status(given, settle_seconds, kind=SMALL, output="text"):
     print(f"Waiting: {len(line)}")
   for place, waiter in enumerate(line, 1):
     name = f"{who(waiter)}, pid {waiter.get('pid')}" if waiter.get("holder") else who(waiter)
-    print(f"  place {place}, entry {waiter['ticket']}: {name}, {standing(waiter, now)}, {shown(waiter.get('command'))} ({shown(waiter.get('cwd'))}), {record_class(waiter) or 'unknown class'}")
+    print(f"  place {place}, entry {waiter['ticket']}: {name}, {standing(waiter, now)}, {shown(waiter.get('command'))} ({shown(waiter.get('cwd'))}), {record_class(waiter) or 'unknown class'}{waits_for(waiter, held)}")
   print("Readings:")
   label_width = max(len(verdict.label) for verdict in verdicts)
   value_width = max(len(verdict.value) for verdict in verdicts)
@@ -1383,7 +1438,7 @@ def wait_for_slot(given, record, max_wait, poll, settle_seconds):
       now = time.time()
       line = waiting()
       earlier = [waiter for waiter in line if place is None or waiter["ticket"] < place[0]]
-      first = ahead(earlier, len(held), measured.get("memory-available"), measured.get("memory-total"), reserved(held, now), now)
+      first = ahead(earlier, len(held), measured.get("memory-available"), measured.get("memory-total"), reserved(held, now), now, held)
       asking = {**record, "entry": place[0]} if place else record  # its entry stays in its slot's record: see cancel
       held, settling, number, handle = take_slot(decision.slots, asking, settle_seconds, measured, held, first)
       waited = time.monotonic() - started
@@ -1585,6 +1640,7 @@ def main():
 
   record = {"pid": os.getpid(), "holder": os.environ.get("AGENT_NAME") or None, "command": shlex.join(command), "cwd": os.getcwd()}
   record["class"] = classify(command)
+  record["worktree"] = worktree_of(command, record["cwd"])
   record["reserve"] = RESERVE_GIB[record["class"]]
   slot = wait_for_slot(given, record, arguments.max_wait, max(0.05, arguments.poll), arguments.settle)
   if slot is None:

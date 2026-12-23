@@ -448,6 +448,61 @@ class Line(unittest.TestCase):
     self.assertEqual(self.heavy_run.ahead([self.waiter(1, kind="scene")], 1, None, None, 9.0, self.NOW)["ticket"], 1)
 
 
+class Worktree(unittest.TestCase):
+  """A run waits for its worktree before it takes a slot (smsilva/linux#392): busy and worktree_of."""
+
+  @classmethod
+  def setUpClass(cls):
+    cls.heavy_run = load()
+
+  def test_a_worktree_is_taken_by_a_suite_or_a_scene_that_holds_a_slot_there(self):
+    def busy(kind, held_kind, worktree="/work/a", held_worktree="/work/a"):
+      return self.heavy_run.busy({"class": kind, "worktree": worktree}, {1: None, 3: {"class": held_kind, "worktree": held_worktree}})
+    for kind in ("suite", "scene"):
+      for held_kind in ("suite", "scene"):
+        with self.subTest(kind=kind, held=held_kind):
+          self.assertEqual(busy(kind, held_kind), 3, "the slot that holds it")
+    self.assertIsNone(busy("small", "suite"), "a small command is not held by the rule")
+    self.assertIsNone(busy("suite", "small"), "nor does one hold a worktree")
+    self.assertIsNone(busy("suite", "suite", worktree="/work/b"), "another worktree")
+    self.assertIsNone(busy("suite", "suite", worktree=None, held_worktree=None), "no worktree known: never held")
+
+  def test_an_older_record_with_no_worktree_holds_none(self):
+    self.assertIsNone(self.heavy_run.busy({"class": "suite", "worktree": "/work/a"}, {1: {"class": "suite", "command": "make checks"}}))
+    self.assertIsNone(self.heavy_run.busy({"class": "suite", "command": "make checks"}, {1: {"class": "suite", "worktree": "/work/a"}}))
+
+  def test_an_earlier_run_whose_worktree_is_taken_is_passed(self):
+    now = 1000.0
+    waiter = {"ticket": 1, "class": "suite", "slots": 4, "asked": now - 5, "seen": now - 1, "poll": 5.0, "worktree": "/work/a"}
+    held = {1: {"class": "suite", "worktree": "/work/a"}}
+    self.assertIsNone(self.heavy_run.ahead([waiter], 1, 60.0, 32.0, 0.0, now, held))
+    self.assertEqual(self.heavy_run.ahead([{**waiter, "worktree": "/work/b"}], 1, 60.0, 32.0, 0.0, now, held)["ticket"], 1)
+
+  def test_the_worktree_is_the_linked_one_the_command_runs_in(self):
+    with tempfile.TemporaryDirectory() as name:
+      root = pathlib.Path(name).resolve()
+      for tree in ("one", "two"):
+        (root / tree / "docs").mkdir(parents=True)
+        (root / tree / ".git").write_text(f"gitdir: {root}/main/.git/worktrees/{tree}\n")
+      (root / "main" / ".git").mkdir(parents=True)
+      (root / "module").mkdir()
+      (root / "module" / ".git").write_text("gitdir: ../main/.git/modules/module\n")
+      one, two, main = (str(root / tree) for tree in ("one", "two", "main"))
+      for command, folder, expected in (
+        (["make", "checks"], one, one),
+        (["make", "checks"], f"{one}/docs", one),
+        (["make", "-C", two, "checks"], one, two),
+        (["make", "--directory", "../two", "checks"], one, two),
+        (["make", f"--directory={two}/docs", "checks"], main, two),
+        (["make", f"-C{two}", "checks"], main, two),
+        (["make", "checks"], main, None),    # the main clone: its sessions may work in any worktree
+        (["make", "checks"], str(root / "module"), None),
+        (["make", "checks"], str(root), None),
+      ):
+        with self.subTest(command=command, folder=folder):
+          self.assertEqual(self.heavy_run.worktree_of(command, folder), expected)
+
+
 class CancelRace(unittest.TestCase):
   """A cancel and a grant are decided under one gate: a cancel that says it cancelled is never followed by the run
   taking a slot, and one that comes right after the grant is refused. The script runs here as a module, in a state
@@ -1622,6 +1677,30 @@ class Runs(unittest.TestCase):
     result = self.heavy_run("--max-wait", "0", "--", "sh", "-c", "echo small >> order", memory_available=30.0)
     self.assertEqual((result.returncode, result.stderr), (0, ""))
     self.assertIsNone(scene.poll(), "the scene ran with no room for its reservation")
+
+  def linked_worktree(self):
+    """The folder the runs start in, as a linked worktree."""
+    (self.work / ".git").write_text("gitdir: /somewhere/.git/worktrees/one\n")
+
+  def test_a_second_run_of_a_worktree_takes_no_slot_and_one_of_another_worktree_goes_first(self):
+    self.linked_worktree()
+    other = self.work / "other"
+    other.mkdir()
+    (other / ".git").write_text("gitdir: /somewhere/.git/worktrees/other\n")
+    self.holder("until test -e end; do sleep 0.05; done", name=["test/e2e/first"], cores=16)
+    second = self.waiter("echo second >> order", name=["test/e2e/second"], cores=16)
+    status = self.heavy_run("--status", cores=16).stdout
+    self.assertIn("Slots: 4 now, 1 held", status)
+    self.assertRegex(status, r"(?m)^  place 1, entry 1: .*, scene, waits for its worktree \(slot 1\)$")
+    result = self.heavy_run("--max-wait", "0", "--", "env", "-C", str(other), "sh", "-c", "echo other >> ../order", "make test", cores=16)
+    self.assertEqual((result.returncode, result.stderr), (0, ""), "a run of another worktree behind it waited")
+    self.assertIsNone(second.poll(), "it ran beside the first run of its worktree")
+    small = self.heavy_run("--max-wait", "0", "--", "sh", "-c", "echo small >> order", cores=16)
+    self.assertEqual((small.returncode, small.stderr), (0, ""), "a small command was held")
+    (self.work / "end").touch()
+    self.assertEqual(second.wait(timeout=15), 0)
+    self.assertEqual(self.order(), ["other", "small", "second"])
+    self.assertRegex(second.communicate()[1].splitlines()[0], r"no new slot because worktree \S+ \(taken by slot 1: no slot until that run ends\)$")
 
   def test_a_killed_waiter_leaves_no_place_taken(self):
     self.holder("sleep 30")

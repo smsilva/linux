@@ -29,6 +29,7 @@ Take the working tree all the way to `main` in one go. Stop and report on any fa
    - When the branch's worktree holds a superpowers SDD workspace (`.superpowers/sdd/<plan>/progress.md`, git-ignored), copy it to the session's scratchpad before the merge and put every `Ruling:` line in the PR description under "Rulings the agent made" (owner, 2026-11-28): the worktree is removed after the merge, and in the Nereus machines run (#2400) the ledger and review files lived only there, so the deferred review minors were lost until rebuilt by hand into getnereus/nereus#2412.
 
 5. **Merge** — `gh pr merge <number> --rebase --delete-branch`. Never a merge commit.
+   - **A repository with a merge queue** (Nereus: `scripts/merge/queue`, getnereus/nereus#3839) — never `gh pr merge` there: once the PR's reviews ran and its body says so, `gh pr edit <number> --add-label merge-queue`, then wait in the background, 2 hours at most, until the PR is no longer open or the label is gone (`gh pr view <number> --json state,labels`). A draft waits forever: mark it ready first. Closed without a merge, or the 2 hours over: stop and report the output of `scripts/merge/queue status` (no session may be running `queue watch`). Label gone and PR still open: the queue left a comment with the failure lines; report it, fix it and label again. No push after the label, which takes the PR out of the queue. The queue announces the merge itself, so skip step 7.
 
 6. **Sync** — `git checkout main && git pull --ff-only`.
 

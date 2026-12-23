@@ -30,21 +30,15 @@ README = pathlib.Path(__file__).resolve().parents[2] / "claude" / "heavy-run" / 
 GAVE_UP = 75
 CANCELLED = 79
 
-# A machine with nothing to say: 8 cores, the window on pace, the weekly reset far, every machine reading on its quiet side.
+# A machine with nothing to say: 8 cores, every machine reading on its quiet side.
 CALM = {
   "cores": 8,
-  "window-forecast": 75.0,
-  "weekly-forecast": 80.0,
-  "weekly-reset": 72.0,
-  "load": 1.6,
   "memory-available": 60.0,
   "memory-total": 32.0,
   "cpu-pressure": 5.0,
   "memory-pressure": 0.0,
   "memory-full-pressure": 0.0,
-  "memory-pressure-60": 0.0,
   "io-pressure": 2.0,
-  "call": False,
   "clusters": 0,
   "cluster-memory": 0.0,
   "cluster-ceiling": 3,
@@ -80,131 +74,78 @@ class Decision(unittest.TestCase):
   def test_the_base_is_one_slot_per_4_cores_and_at_least_one(self):
     for cores, slots in ((1, 1), (2, 1), (4, 1), (7, 1), (8, 2), (12, 3), (16, 4)):
       with self.subTest(cores=cores):
-        self.assertEqual(self.slots(cores=cores, load=0.0), slots)
-
-  def test_the_window_ahead_of_pace_keeps_the_base_when_the_weekly_reset_is_near_with_room_left(self):
-    self.assertEqual(self.slots(window_forecast=126.0, weekly_reset=5.0, weekly_forecast=92.0), 2)
-    self.assertEqual(self.slots(window_forecast=126.0, weekly_reset=24.0, weekly_forecast=100.0), 2, "the limits are inclusive")
-    decision = self.decide(window_forecast=126.0, weekly_reset=5.0, weekly_forecast=92.0)
-    rules = {verdict.name: (verdict.value, verdict.rule) for verdict in decision.verdicts}
-    self.assertEqual(rules["window-forecast"], ("126.0%", "above 100%, ahead of pace, the weekly window resetting soon with room: base stays 2"))
-    self.assertEqual(rules["weekly-window"], ("92.0%, resets in 5h0m", "resets within 24h at 100% or less: a window forecast above 100% keeps the base"))
-    self.assertEqual([verdict.name for verdict in decision.deciding], ["window-forecast", "weekly-window"])
-
-  def test_the_window_ahead_of_pace_takes_one_slot_when_the_weekly_reset_is_far(self):
-    self.assertEqual(self.slots(window_forecast=126.0, weekly_reset=24.1, weekly_forecast=92.0), 1)
-    decision = self.decide(window_forecast=126.0, weekly_reset=30.0, weekly_forecast=92.0)
-    self.assertEqual(decision.verdicts[2].rule, "resets in more than 24h: the window forecast counts")
-    self.assertEqual([verdict.name for verdict in decision.deciding], ["window-forecast"])
-
-  def test_the_window_ahead_of_pace_takes_one_slot_when_the_weekly_forecast_is_above_100(self):
-    self.assertEqual(self.slots(window_forecast=126.0, weekly_reset=5.0, weekly_forecast=100.1), 1)
-    self.assertEqual(self.decide(window_forecast=126.0, weekly_reset=5.0, weekly_forecast=130.0).verdicts[2].rule, "above 100% at its reset: the window forecast counts")
-
-  def test_an_unknown_weekly_reading_takes_one_slot_as_before(self):
-    for changes in ({"weekly_forecast": None}, {"weekly_reset": None}, {"weekly_forecast": None, "weekly_reset": None}):
-      with self.subTest(changes=changes):
-        decision = self.decide(**{"window_forecast": 126.0, "weekly_reset": 5.0, "weekly_forecast": 92.0, **changes})
-        self.assertEqual(decision.slots, 1)
-        self.assertEqual(decision.verdicts[2].rule, "unknown: the window forecast counts")
-
-  def test_the_weekly_window_changes_nothing_when_the_window_is_not_ahead(self):
-    for forecast, slots in ((20.0, 3), (75.0, 2), (100.0, 2), (None, 2)):
-      with self.subTest(forecast=forecast):
-        self.assertEqual(self.slots(window_forecast=forecast, weekly_reset=5.0, weekly_forecast=92.0), slots)
-
-  def test_only_a_spend_reset_gives_a_weekly_reading(self):
-    saved = (90.0, time.time() + 7 * 3600)
-    self.assertEqual(self.heavy_run.measure_weekly_reset(saved), (saved[1], "spend"), "the saved reading's reset is a spend one")
-    self.assertIsNone(self.heavy_run.measure_weekly_reset(None))
-    for use, known in (("spend", True), ("strict", False)):
-      with self.subTest(use=use):
-        with unittest.mock.patch.object(self.heavy_run, "saved_weekly", return_value=None), \
-             unittest.mock.patch.object(self.heavy_run, "measure_weekly_reset", return_value=(saved[1], use)):
-          weekly = self.heavy_run.measure_weekly()
-        self.assertEqual(weekly["weekly-reset"] is not None, known)
-
-  def test_the_window_ahead_of_pace_lowers_and_room_to_spare_raises(self):
-    for forecast, slots in ((140.0, 1), (100.1, 1), (100.0, 2), (75.0, 2), (50.0, 2), (49.9, 3), (10.0, 3)):
-      with self.subTest(forecast=forecast):
-        self.assertEqual(self.slots(window_forecast=forecast), slots)
-
-  def test_ahead_of_pace_never_goes_under_one(self):
-    self.assertEqual(self.slots(cores=4, load=0.0, window_forecast=150.0), 1)
+        self.assertEqual(self.slots(cores=cores), slots)
 
   def test_each_row_of_the_table(self):
+    # 16 cores: a base of 4
     rows = (
-      ({"load": 4.7}, 2),               # 0.59 per core: no limit
-      ({"load": 4.8, "window_forecast": 20.0}, 2),  # 0.6 per core: at most 2, where the window alone gives 3
-      ({"load": 7.9, "window_forecast": 20.0}, 2),
-      ({"load": 8.0}, 1),               # 1.0 per core: at most 1
-      ({"load": 62.0}, 1),              # the load of 2026-12-03
-      ({"memory_available": 25.0}, 2),
+      ({}, 4),
+      ({"memory_available": 25.0}, 4),
       ({"memory_available": 24.9}, 1),
       ({"memory_available": 10.0}, 1),
       ({"memory_available": 9.9}, 0),   # pause
+      ({"cpu_pressure": 19.9}, 4),
+      ({"cpu_pressure": 20.0}, 2),
       ({"cpu_pressure": 39.9}, 2),
       ({"cpu_pressure": 40.0}, 1),
-      ({"memory_pressure": 9.9}, 2),
+      ({"memory_pressure": 9.9}, 4),
       ({"memory_pressure": 10.0}, 1),
       ({"memory_pressure": 29.9}, 1),
       ({"memory_pressure": 30.0}, 0),   # pause
-      ({"memory_full_pressure": 4.9}, 2),
+      ({"memory_full_pressure": 4.9}, 4),
       ({"memory_full_pressure": 5.0}, 0),  # pause: every task waited on memory for 5% of the last 10 seconds
-      ({"memory_pressure_60": 9.9}, 2),
-      ({"memory_pressure_60": 10.0}, 1),
-      ({"io_pressure": 39.9}, 2),
+      ({"io_pressure": 39.9}, 4),
       ({"io_pressure": 40.0}, 1),
-      ({"call": True}, 1),
     )
     for changes, slots in rows:
       with self.subTest(changes=changes):
-        self.assertEqual(self.slots(**changes), slots)
+        self.assertEqual(self.slots(cores=16, **changes), slots)
 
   def test_the_slots_are_the_lowest_any_reading_allows(self):
-    self.assertEqual(self.slots(window_forecast=20.0), 3)
-    self.assertEqual(self.slots(window_forecast=20.0, load=6.0), 2)
-    self.assertEqual(self.slots(window_forecast=20.0, load=6.0, call=True), 1)
-    self.assertEqual(self.slots(window_forecast=20.0, load=6.0, call=True, memory_available=5.0), 0)
+    self.assertEqual(self.slots(cores=16), 4)
+    self.assertEqual(self.slots(cores=16, cpu_pressure=25.0), 2)
+    self.assertEqual(self.slots(cores=16, cpu_pressure=25.0, io_pressure=50.0), 1)
+    self.assertEqual(self.slots(cores=16, cpu_pressure=25.0, io_pressure=50.0, memory_available=5.0), 0)
+    self.assertEqual(self.slots(cores=4, cpu_pressure=25.0), 1, "at most 2 never raises a base of 1")
 
   def test_a_worse_reading_never_gives_more_slots_and_its_worst_value_gives_fewer(self):
-    # The negative control of the table: each reading swept from its quiet side to its worst, with the window raising.
+    # The negative control of the table: each reading swept from its quiet side to its worst, on 16 cores
     sweeps = {
-      "window_forecast": (10.0, 49.0, 50.0, 80.0, 100.0, 101.0, 200.0),
-      "load": (0.0, 2.0, 4.0, 6.0, 8.0, 16.0, 62.0),
       "memory_available": (90.0, 40.0, 25.0, 20.0, 10.0, 9.0, 0.0),
-      "cpu_pressure": (0.0, 20.0, 39.0, 40.0, 70.0, 100.0),
+      "cpu_pressure": (0.0, 19.0, 20.0, 39.0, 40.0, 70.0, 100.0),
       "memory_pressure": (0.0, 5.0, 10.0, 20.0, 30.0, 80.0),
       "memory_full_pressure": (0.0, 2.0, 4.9, 5.0, 50.0),
-      "memory_pressure_60": (0.0, 5.0, 9.9, 10.0, 60.0),
       "io_pressure": (0.0, 20.0, 39.0, 40.0, 90.0),
-      "call": (False, True),
     }
     for name, values in sweeps.items():
       with self.subTest(reading=name):
-        context = {} if name == "window_forecast" else {"window_forecast": 20.0}
-        slots = [self.slots(**{**context, name: value}) for value in values]
+        slots = [self.slots(cores=16, **{name: value}) for value in values]
         self.assertEqual(slots, sorted(slots, reverse=True), "a worse value gave more slots")
         self.assertLess(slots[-1], slots[0], "the worst value did not lower the number")
 
   def test_only_memory_pauses(self):
-    worst = {"window_forecast": 500.0, "load": 620.0, "cpu_pressure": 100.0, "io_pressure": 100.0, "call": True}
-    self.assertEqual(self.slots(**worst), 1)
+    self.assertEqual(self.slots(cpu_pressure=100.0, io_pressure=100.0), 1)
     self.assertEqual(self.slots(memory_available=0.0), 0)
     self.assertEqual(self.slots(memory_pressure=100.0), 0)
     self.assertEqual(self.slots(memory_full_pressure=100.0), 0)
-    self.assertEqual(self.slots(memory_pressure_60=100.0), 1, "the minute's average only lowers to one")
 
   def test_an_unknown_reading_never_raises(self):
     for name in CALM:
-      for context in ({}, {"window_forecast": 20.0}):
+      for context in ({}, {"cores": 16}):
         with self.subTest(reading=name, context=context):
           known = self.heavy_run.decide(with_changes(context)).slots
           unknown = self.heavy_run.decide({**with_changes(context), name: None}).slots
           self.assertLessEqual(unknown, known)
-    self.assertEqual(self.slots(window_forecast=None), 2, "an unknown window leaves the base")
-    self.assertEqual(self.slots(window_forecast=20.0, call=None), 1, "an unknown machine reading allows one")
-    self.assertEqual(self.slots(window_forecast=20.0, cores=None), 1, "unknown cores give the base of one")
+    self.assertEqual(self.slots(cores=16, cpu_pressure=None), 1, "an unknown machine reading allows one")
+    self.assertEqual(self.slots(cores=None), 1, "unknown cores give the base of one")
+
+  def test_the_readings_are_the_machine_s_alone(self):
+    # No audio call, load average or Claude window: neither measured nor shown (smsilva/linux#390)
+    self.assertEqual(set(self.heavy_run.MEASURES), set(CALM))
+    self.assertEqual([verdict.name for verdict in self.decide().verdicts], [
+      "cores", "memory-available", "cpu-pressure", "memory-pressure", "memory-full-pressure", "io-pressure",
+      "cluster-ceiling", "cluster-limit", "clusters",
+    ])
 
   def test_three_scene_clusters_pause_a_scene_and_nothing_else(self):
     scene = self.heavy_run.SCENE
@@ -247,11 +188,10 @@ class Decision(unittest.TestCase):
     self.assertEqual(self.scene(memory_available=26.0).slots, 2)
     self.assertEqual(self.scene(memory_available=26.0, clusters=1).slots, self.heavy_run.PAUSE)
 
-  def test_pressure_or_load_holds_the_clusters_at_those_running(self):
+  def test_pressure_holds_the_clusters_at_those_running(self):
     for changes, part in (
       ({"cpu_pressure": 45.0}, "cpu pressure 45.0% (40% or more: 2 running)"),
-      ({"memory_pressure_60": 6.0}, "memory pressure 60s 6.0% (5% or more: 2 running)"),
-      ({"load": 8.0}, "load per core 1.00 (1.0 or more: 2 running)"),
+      ({"memory_pressure": 6.0}, "memory pressure 6.0% (5% or more: 2 running)"),
       ({"cpu_pressure": None}, "cpu pressure unknown (2 running)"),
     ):
       with self.subTest(changes=changes):
@@ -259,7 +199,7 @@ class Decision(unittest.TestCase):
         self.assertEqual(limit, 2)
         self.assertIn(part, rule)
         self.assertEqual(self.scene(cluster_ceiling=5, clusters=2, cluster_memory=8.0, **changes).slots, self.heavy_run.PAUSE)
-    self.assertEqual(self.limit(cluster_ceiling=5, memory_pressure_60=4.9, cpu_pressure=39.0)[0], 3, "under the thresholds: the memory decides")
+    self.assertEqual(self.limit(cluster_ceiling=5, memory_pressure=4.9, cpu_pressure=39.0)[0], 3, "under the thresholds: the memory decides")
 
   def test_the_scenes_granted_count_as_clusters_before_their_cluster_shows(self):
     decision = self.scene(clusters=0, scenes=2, cluster_ceiling=2)
@@ -316,25 +256,26 @@ class Decision(unittest.TestCase):
           self.assertEqual(self.heavy_run.classify(command), expected)
 
   def test_the_same_readings_always_give_the_same_number(self):
-    readings = with_changes({"load": 6.0, "window_forecast": 20.0})
+    readings = with_changes({"cpu_pressure": 25.0, "cores": 16})
     self.assertEqual({self.heavy_run.decide(dict(readings)).slots for _ in range(50)}, {2})
 
   def test_each_reading_names_the_rule_it_triggered_and_the_ones_that_decide(self):
-    decision = self.decide(load=17.36, cpu_pressure=59.8, call=True, window_forecast=None)
+    decision = self.decide(cpu_pressure=59.8, io_pressure=45.0)
     rules = {verdict.name: (verdict.value, verdict.rule) for verdict in decision.verdicts}
     self.assertEqual(rules["cores"], ("8", "base 2"))
-    self.assertEqual(rules["window-forecast"], ("unknown", "unknown: base stays 2"))
-    self.assertEqual(rules["load"], ("2.17", "1.0 or more: at most 1"))
     self.assertEqual(rules["memory-available"], ("60.0%", "25% or more: no limit"))
     self.assertEqual(rules["cpu-pressure"], ("59.8%", "40% or more: at most 1"))
     self.assertEqual(rules["memory-pressure"], ("0.0%", "under 10%: no limit"))
-    self.assertEqual(rules["call"], ("yes", "a call in progress: at most 1"))
-    self.assertEqual([verdict.name for verdict in decision.deciding], ["load", "cpu-pressure", "call"])
-    self.assertEqual(self.decide(memory_available=5.0).verdicts[4].rule, "under 10%: pause")
     self.assertEqual(rules["memory-full-pressure"], ("0.0%", "under 5%: no limit"))
-    self.assertEqual(rules["memory-pressure-60"], ("0.0%", "under 10%: no limit"))
-    self.assertEqual(self.decide(io_pressure=None).verdicts[9].rule, "unknown: at most 1")
-    self.assertEqual([verdict.name for verdict in self.decide().deciding], ["window-forecast"])
+    self.assertEqual([verdict.name for verdict in decision.deciding], ["cpu-pressure", "io-pressure"])
+
+    def rule(name, **changes):
+      return {verdict.name: verdict.rule for verdict in self.decide(**changes).verdicts}[name]
+    self.assertEqual(rule("memory-available", memory_available=5.0), "under 10%: pause")
+    self.assertEqual(rule("cpu-pressure", cpu_pressure=20.0), "20% or more: at most 2")
+    self.assertEqual(rule("cpu-pressure"), "under 20%: no limit")
+    self.assertEqual(rule("io-pressure", io_pressure=None), "unknown: at most 1")
+    self.assertEqual([verdict.name for verdict in self.decide().deciding], ["cores"])
 
 
 class SettleTime(unittest.TestCase):
@@ -346,18 +287,18 @@ class SettleTime(unittest.TestCase):
   def wait(self, held, since, seconds=None):
     return self.heavy_run.settle(held, since, self.seconds if seconds is None else seconds).wait
 
-  def test_the_settle_time_is_90_seconds(self):
-    self.assertEqual(self.seconds, 90)
+  def test_the_settle_time_is_30_seconds(self):
+    self.assertEqual(self.seconds, 30)
 
   def test_after_a_grant_no_other_slot_is_granted_for_the_settle_time(self):
-    for since, wait in ((0, 90), (0.4, 89.6), (12, 78), (62, 28), (89, 1), (89.9, 0.1), (90, 0), (91, 0), (3600, 0)):
+    for since, wait in ((0, 30), (0.4, 29.6), (12, 18), (29, 1), (29.9, 0.1), (30, 0), (31, 0), (3600, 0)):
       with self.subTest(since=since):
         self.assertAlmostEqual(self.wait(1, since), wait)
-    self.assertEqual(self.wait(2, 12), 78, "with two slots held as with one")
+    self.assertEqual(self.wait(2, 12), 18, "with two slots held as with one")
 
   def test_with_no_slot_held_nothing_is_settling(self):
     # A run on an idle machine never waits for it, whatever the last grant
-    for since in (0, 1, 89, 90, None):
+    for since in (0, 1, 29, 30, None):
       with self.subTest(since=since):
         self.assertEqual(self.wait(0, since), 0)
 
@@ -366,7 +307,7 @@ class SettleTime(unittest.TestCase):
 
   def test_a_grant_further_back_never_waits_longer(self):
     # The negative control: swept from a grant just made to one long settled, the wait only falls, down to none
-    waits = [self.wait(1, since) for since in (0, 5, 30, 60, 89, 90, 600)]
+    waits = [self.wait(1, since) for since in (0, 5, 15, 29, 30, 600)]
     self.assertEqual(waits, sorted(waits, reverse=True))
     self.assertGreater(waits[0], 0)
     self.assertEqual(waits[-1], 0)
@@ -379,8 +320,8 @@ class SettleTime(unittest.TestCase):
     def verdict(held, since):
       found = self.heavy_run.settle(held, since, self.seconds).verdict
       return found.label, found.value, found.rule
-    self.assertEqual(verdict(1, 3.7), ("last grant", "3s ago", "under 90s ago, with a slot held: no new slot"))
-    self.assertEqual(verdict(1, 95), ("last grant", "1m35s ago", "90s ago or more: no limit"))
+    self.assertEqual(verdict(1, 3.7), ("last grant", "3s ago", "under 30s ago, with a slot held: no new slot"))
+    self.assertEqual(verdict(1, 95), ("last grant", "1m35s ago", "30s ago or more: no limit"))
     self.assertEqual(verdict(1, None), ("last grant", "unknown", "unknown, with a slot held: no new slot"))
     self.assertEqual(verdict(0, 3.7), ("last grant", "3s ago", "no slot held: no limit"))
     self.assertEqual(verdict(0, None), ("last grant", "unknown", "no slot held: no limit"))
@@ -911,7 +852,7 @@ class Runs(unittest.TestCase):
     self.assertRegex(
       waiting,
       r"^heavy-run: waiting: 1 of 1 slot held by pid \d+ \(sh -c 'touch started; sleep 2; touch ended', \d+s\); "
-      r"1 slot because window forecast 75\.0% \(50% to 100%: base stays 1\)$",
+      r"1 slot because cores 4 \(base 1\)$",
     )
     self.assertRegex(running, r"^heavy-run: running in slot 1 after \d+s$")
 
@@ -957,17 +898,17 @@ class Runs(unittest.TestCase):
   def test_the_settle_time_counts_from_the_last_grant_kept_in_the_state_folder(self):
     self.holder("sleep 30", settle=None)
     self.assertLess(abs(float(self.last_grant().read_text()) - time.time()), 10, "the grant did not record its time")
-    # 88 seconds after the last grant, the script's own 90 seconds leave a wait of about 2
-    self.last_grant().write_text(f"{time.time() - 88}\n")
+    # 28 seconds after the last grant, the script's own 30 seconds leave a wait of about 2
+    self.last_grant().write_text(f"{time.time() - 28}\n")
     began = time.monotonic()
     result = self.heavy_run("--poll", "0.2", "--", "echo", "settled", settle=None)
     self.assertEqual((result.returncode, result.stdout), (0, "settled\n"))
     self.assertGreater(time.monotonic() - began, 1.0, "it did not wait")
-    self.assertRegex(result.stderr.splitlines()[0], r"no new slot because last grant 1m2[89]s ago \(under 90s ago, with a slot held: no new slot\)$")
+    self.assertRegex(result.stderr.splitlines()[0], r"no new slot because last grant 2[89]s ago \(under 30s ago, with a slot held: no new slot\)$")
     self.assertLess(abs(float(self.last_grant().read_text()) - time.time()), 10, "the new grant did not record its time")
-    # 90 seconds after it, none: the next run starts at once
-    self.last_grant().write_text(f"{time.time() - 90}\n")
-    result = self.heavy_run("--", "echo", "at once", settle=None, window_forecast=20.0, load=0.0)
+    # 30 seconds after it, none: the next run starts at once
+    self.last_grant().write_text(f"{time.time() - 30}\n")
+    result = self.heavy_run("--", "echo", "at once", settle=None, cores=12)
     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "at once\n", ""))
 
   def grant_of_the_holder(self, seconds_ago):
@@ -981,7 +922,7 @@ class Runs(unittest.TestCase):
     self.last_grant().write_text(f"{time.time() - 5}\n")
     row = self.row(self.heavy_run("--status", settle=None).stdout, "last grant")
     self.assertRegex(row.pop(1), r"^1m4[01]s ago$")
-    self.assertEqual(row, ["last grant", "90s ago or more: no limit"])
+    self.assertEqual(row, ["last grant", "30s ago or more: no limit"])
     result = self.heavy_run("--max-wait", "0", "--", "echo", "at once", settle=None)
     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "at once\n", ""))
     # The negative control: the same last grant, of the run that still holds its slot
@@ -989,7 +930,7 @@ class Runs(unittest.TestCase):
     self.last_grant().write_text(f"{time.time() - 5}\n")
     result = self.heavy_run("--max-wait", "0", "--", "touch", "ran", settle=None)
     self.assertEqual(result.returncode, GAVE_UP)
-    self.assertRegex(result.stderr.splitlines()[0], r"no new slot because last grant [56]s ago \(under 90s ago, with a slot held: no new slot\)$")
+    self.assertRegex(result.stderr.splitlines()[0], r"no new slot because last grant [56]s ago \(under 30s ago, with a slot held: no new slot\)$")
     # A held slot with no time on record: the last grant alone counts, as before
     self.grant_of_the_holder(100)
     slot = self.state / "heavy-run" / "slot-1.lock"
@@ -1010,9 +951,9 @@ class Runs(unittest.TestCase):
   def test_a_loaded_machine_lowers_the_two_slots_to_one(self):
     # The negative control of the two slots: the same holder, and a reading that lowers the number
     self.holder("sleep 2; touch ended")
-    result = self.heavy_run("--poll", "0.1", "--", "sh", "-c", "test -e ended && echo after", load=17.36)
+    result = self.heavy_run("--poll", "0.1", "--", "sh", "-c", "test -e ended && echo after", cpu_pressure=59.8)
     self.assertEqual((result.returncode, result.stdout), (0, "after\n"))
-    self.assertIn("1 slot because load per core 2.17 (1.0 or more: at most 1)", result.stderr.splitlines()[0])
+    self.assertIn("1 slot because cpu pressure 59.8% (40% or more: at most 1)", result.stderr.splitlines()[0])
 
   def test_low_memory_pauses_and_max_wait_gives_up_without_running(self):
     result = self.heavy_run("--max-wait", "0.3", "--poll", "0.1", "--", "touch", "ran", memory_available=5.0)
@@ -1031,32 +972,27 @@ class Runs(unittest.TestCase):
 
   def test_status_prints_the_slots_the_holder_and_each_reading_with_its_rule(self):
     holder = self.holder("sleep 5", environment={"AGENT_NAME": "tester"})
-    result = self.heavy_run("--status", settle=None, load=17.36, call=True)
+    result = self.heavy_run("--status", settle=None, cpu_pressure=59.8)
     self.assertEqual(result.returncode, 0)
     lines = result.stdout.splitlines()
     self.assertEqual(lines[0], "Slots: 1 now, 1 held")
     self.assertRegex(lines[1], rf"^  slot 1: tester, pid {holder.pid}, \d+s, sh -c 'touch started; sleep 5' \({self.work}\), small: 0\.5 GiB reserved for \d+m\d+s more$")
-    self.assertEqual(lines[2:18], [
+    self.assertEqual(lines[2:13], [
       "Readings:",
-      "  cores                 8                       base 2",
-      "  window forecast       75.0%                   50% to 100%: base stays 2",
-      "  weekly window         80.0%, resets in 72h0m  resets in more than 24h: the window forecast counts",
-      "  load per core         2.17                    1.0 or more: at most 1  <- decides",
-      "  memory available      60.0%                   25% or more: no limit",
-      "  cpu pressure          5.0%                    under 40%: no limit",
-      "  memory pressure       0.0%                    under 10%: no limit",
-      "  memory full pressure  0.0%                    under 5%: no limit",
-      "  memory pressure 60s   0.0%                    under 10%: no limit",
-      "  io pressure           2.0%                    under 40%: no limit",
-      "  call                  yes                     a call in progress: at most 1  <- decides",
-      "  cluster ceiling       3                       learned from the scenes' runs, 1 to 5",
-      "  cluster limit         1                       lowest of memory 3 (12.8 GiB over the floor at 4.0 GiB a cluster: 3 more than 0 running), load per core 2.17 (1.0 or more: 0 running), ceiling 3, at least 1",
-      "  clusters              0                       not a scene: no limit",
-      "  memory reserved       0.5 GiB                 19.2 GiB available - 0.5 reserved - 0.5 for a small command = 18.2 GiB, the floor of 6.4 or more: no limit",
+      "  cores                 8        base 2",
+      "  memory available      60.0%    25% or more: no limit",
+      "  cpu pressure          59.8%    40% or more: at most 1  <- decides",
+      "  memory pressure       0.0%     under 10%: no limit",
+      "  memory full pressure  0.0%     under 5%: no limit",
+      "  io pressure           2.0%     under 40%: no limit",
+      "  cluster ceiling       3        learned from the scenes' runs, 1 to 5",
+      "  cluster limit         1        lowest of memory 3 (12.8 GiB over the floor at 4.0 GiB a cluster: 3 more than 0 running), cpu pressure 59.8% (40% or more: 0 running), ceiling 3, at least 1",
+      "  clusters              0        not a scene: no limit",
+      "  memory reserved       0.5 GiB  19.2 GiB available - 0.5 reserved - 0.5 for a small command = 18.2 GiB, the floor of 6.4 or more: no limit",
     ])
     # The one slot is held, so the readings decide the wait and the last grant's row has no mark
-    self.assertRegex(lines[18], r"^  last grant            \ds ago                  under 90s ago, with a slot held: no new slot$")
-    self.assertEqual(len(lines), 19)
+    self.assertRegex(lines[13], r"^  last grant            \ds ago   under 30s ago, with a slot held: no new slot$")
+    self.assertEqual(len(lines), 14)
 
   def test_status_of_a_machine_that_never_ran_one_writes_nothing(self):
     result = self.heavy_run("--status", memory_pressure=45.0)
@@ -1075,7 +1011,7 @@ class Runs(unittest.TestCase):
     self.assertEqual(result.returncode, 3)
     grant, released = self.events()
     expected = {"holder": "tester", "class": "small", "command": "sh -c 'exit 3'", "slots": 2,
-                "rule": "window forecast 75.0% (50% to 100%: base stays 2)", "readings": {**CALM, "scenes": 0}}
+                "rule": "cores 8 (base 2)", "readings": {**CALM, "scenes": 0}}
     for line, kind in ((grant, "grant"), (released, "release")):
       with self.subTest(event=kind):
         self.assertEqual(line["event"], kind)
@@ -1096,7 +1032,7 @@ class Runs(unittest.TestCase):
     waiter = [line for line in self.events() if line["pid"] != holder]
     self.assertEqual([line["event"] for line in waiter], ["wait", "grant", "release"], "a wait line per poll, or none")
     wait, grant, _ = waiter
-    self.assertEqual((wait["slots"], wait["held"], wait["rule"]), (1, 1, "window forecast 75.0% (50% to 100%: base stays 1)"))
+    self.assertEqual((wait["slots"], wait["held"], wait["rule"]), (1, 1, "cores 4 (base 1)"))
     self.assertGreater(grant["waited"], 1.0)
     self.assertEqual(grant["slot"], 1)
 
@@ -1106,7 +1042,7 @@ class Runs(unittest.TestCase):
     self.assertEqual(result.returncode, GAVE_UP)
     wait, gave_up = self.events()[-2:]
     self.assertEqual((wait["event"], wait["slots"], wait["held"]), ("wait", 2, 1))
-    self.assertRegex(wait["rule"], r"^window forecast 75\.0% \(50% to 100%: base stays 2\); last grant [012]s ago \(under 30s ago, with a slot held: no new slot\)$")
+    self.assertRegex(wait["rule"], r"^cores 8 \(base 2\); last grant [012]s ago \(under 30s ago, with a slot held: no new slot\)$")
     self.assertEqual(gave_up["event"], "timeout")
 
   def test_a_pause_and_a_timeout_are_recorded_and_nothing_ran(self):
@@ -1129,13 +1065,13 @@ class Runs(unittest.TestCase):
 
   def test_history_prints_the_events_since_the_duration_given(self):
     self.heavy_run("--", "true", environment={"AGENT_NAME": "tester"})
-    old = {**self.events()[0], "time": "2026-01-01T00:00:00+00:00", "holder": None, "pid": 4242, "slots": 1, "rule": "load per core 2.17 (1.0 or more: at most 1)"}
+    old = {**self.events()[0], "time": "2026-01-01T00:00:00+00:00", "holder": None, "pid": 4242, "slots": 1, "rule": "cpu pressure 59.8% (40% or more: at most 1)"}
     path = self.state / "heavy-run" / "events.jsonl"
     path.write_text(json.dumps(old) + "\n" + path.read_text() + "not json\n")
     every = self.heavy_run("--history").stdout.splitlines()
     self.assertEqual(re.split(r"\s{2,}", every[0]), ["TIME", "EVENT", "WHO", "CLASS", "SLOTS", "WAITED/HELD", "RULE"])
     self.assertEqual(len(every), 4, "the line that is not JSON is left out")
-    self.assertEqual(re.split(r"\s{2,}", every[1])[1:], ["grant", "pid 4242", "small", "1", "waited 0s", "load per core 2.17 (1.0 or more: at most 1)"])
+    self.assertEqual(re.split(r"\s{2,}", every[1])[1:], ["grant", "pid 4242", "small", "1", "waited 0s", "cpu pressure 59.8% (40% or more: at most 1)"])
     recent = self.heavy_run("--history", "--since", "1h").stdout.splitlines()
     self.assertEqual(len(recent), 3)
     self.assertRegex(recent[1], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d  grant ")
@@ -1243,7 +1179,7 @@ class Runs(unittest.TestCase):
     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "inner\n", ""))
 
   def test_an_unknown_reading_name_or_value_is_refused(self):
-    for reading in ("cluster-banned=1", "cluster-ceiling=0", "cluster-ceiling=1.5", "cluster-memory=-1", "temperature=40", "load=high", "load=nan", "load=-1", "call=maybe", "cores=0", "load", "clusters=1.5", "clusters=-1"):
+    for reading in ("cluster-banned=1", "cluster-ceiling=0", "cluster-ceiling=1.5", "cluster-memory=-1", "temperature=40", "cpu-pressure=high", "cpu-pressure=nan", "cpu-pressure=-1", "call=no", "load=1", "window-forecast=50", "cores=0", "cpu-pressure", "clusters=1.5", "clusters=-1"):
       with self.subTest(reading=reading):
         result = subprocess.run([SCRIPT, "--reading", reading, "--status"], capture_output=True, text=True, env=self.environment)
         self.assertEqual(result.returncode, 2)
@@ -1262,96 +1198,6 @@ class Runs(unittest.TestCase):
     result = subprocess.run([SCRIPT, *arguments, "--status"], capture_output=True, text=True, env={**self.environment, **(environment or {})})
     self.assertEqual(result.returncode, 0)
     return result.stdout
-
-  def save_window(self, projection, age=0):
-    now = int(time.time())
-    cache = self.state / "claude-status-line" / "five-hour.json"
-    cache.parent.mkdir(exist_ok=True)
-    cache.write_text(json.dumps({
-      "used_percentage": 60, "resets_at": now + 3 * 3600, "projection_percentage": projection,
-      "verdict": None if projection is None else "slow" if projection > 95 else "ok", "saved_at": now - age,
-    }))
-
-  def test_the_window_forecast_is_the_one_the_status_line_saved(self):
-    self.save_window(120)
-    status = self.status_without("window-forecast")
-    self.assertIn("Slots: 1 now, 0 held", status)
-    self.assertEqual(self.row(status, "window forecast"), ["window forecast", "120.0%", "above 100%, ahead of pace: base 2 - 1, at least 1", "<- decides"])
-    self.save_window(30)
-    status = self.status_without("window-forecast")
-    self.assertEqual(self.row(status, "window forecast"), ["window forecast", "30.0%", "under 50%, room to spare: base 2 + 1", "<- decides"])
-
-  def test_an_old_missing_or_too_early_window_reading_is_unknown(self):
-    unknown = ["window forecast", "unknown", "unknown: base stays 2", "<- decides"]
-    self.assertEqual(self.row(self.status_without("window-forecast"), "window forecast"), unknown, "no reading")
-    self.save_window(30, age=601)
-    self.assertEqual(self.row(self.status_without("window-forecast"), "window forecast"), unknown, "older than 10 minutes, though it would raise")
-    self.save_window(None)
-    self.assertEqual(self.row(self.status_without("window-forecast"), "window forecast"), unknown, "the window's first 30 minutes have no forecast")
-
-  def save_weekly(self, used, hours_to_reset, age=0):
-    now = int(time.time())
-    cache = self.state / "claude-status-line" / "weekly.json"
-    cache.parent.mkdir(exist_ok=True)
-    cache.write_text(json.dumps({"used_percentage": used, "resets_at": now + int(hours_to_reset * 3600) + 30, "saved_at": now - age}))  # 30 s for the clock to move
-
-  def status_without_weekly(self, **changes):
-    readings = self.readings(**changes)  # pairs of --reading and <name>=<value>
-    arguments = [argument for pair in zip(readings[::2], readings[1::2]) if not pair[1].startswith("weekly-") for argument in pair]
-    # No days off, whatever this machine has: the forecast counts every hour of the window
-    environment = {name: value for name, value in self.environment.items() if name not in ("CLAUDE_USAGE_DAYS_OFF_FILE", "XDG_CONFIG_HOME")}
-    result = subprocess.run([SCRIPT, *arguments, "--status"], capture_output=True, text=True, env=environment)
-    self.assertEqual(result.returncode, 0)
-    return result.stdout
-
-  def test_the_weekly_window_is_the_reading_the_status_line_saved_forecast_by_claude_usage_forecast(self):
-    # 7 of the 168 hours left with 90% used: 90 x 168 / 161 = 93.9% at the reset
-    self.save_weekly(90, 7)
-    status = self.status_without_weekly(window_forecast=126.0)
-    self.assertIn("Slots: 2 now, 0 held", status)
-    self.assertEqual(self.row(status, "weekly window"), ["weekly window", "93.9%, resets in 7h0m", "resets within 24h at 100% or less: a window forecast above 100% keeps the base", "<- decides"])
-    self.save_weekly(99, 7)  # 103.3% at the reset
-    status = self.status_without_weekly(window_forecast=126.0)
-    self.assertIn("Slots: 1 now, 0 held", status)
-    self.assertEqual(self.row(status, "weekly window")[2], "above 100% at its reset: the window forecast counts")
-
-  def test_an_old_or_missing_weekly_reading_is_unknown(self):
-    unknown = ["weekly window", "unknown, reset unknown", "unknown: the window forecast counts"]
-    self.assertEqual(self.row(self.status_without_weekly(window_forecast=126.0), "weekly window"), unknown, "no reading")
-    self.save_weekly(90, 7, age=601)
-    status = self.status_without_weekly(window_forecast=126.0)
-    self.assertEqual(self.row(status, "weekly window"), unknown, "older than 10 minutes, though it would keep the base")
-    self.assertIn("Slots: 1 now, 0 held", status)
-
-  def fake_pw_dump(self, script):
-    bin_directory = self.work / "bin"
-    bin_directory.mkdir(exist_ok=True)
-    (bin_directory / "pw-dump").write_text(f"#!/bin/sh\n{script}\n")
-    (bin_directory / "pw-dump").chmod(0o755)
-    return {"PATH": f"{bin_directory}:{self.environment['PATH']}"}
-
-  def nodes(self, *streams):
-    return json.dumps([
-      {"type": "PipeWire:Interface:Node", "info": {"state": state, "props": {"media.class": media_class}}}
-      for media_class, state in streams
-    ] + [{"type": "PipeWire:Interface:Client", "info": {"props": {}}}])
-
-  def test_a_call_is_a_running_audio_capture_stream(self):
-    in_a_call = self.nodes(("Stream/Output/Audio", "running"), ("Stream/Input/Audio", "running"))
-    status = self.status_without("call", self.fake_pw_dump(f"cat <<'EOF'\n{in_a_call}\nEOF"))
-    self.assertEqual(self.row(status, "call"), ["call", "yes", "a call in progress: at most 1", "<- decides"])
-    self.assertIn("Slots: 1 now, 0 held", status)
-    no_call = self.nodes(("Stream/Output/Audio", "running"), ("Stream/Input/Audio", "suspended"), ("Audio/Source", "running"))
-    status = self.status_without("call", self.fake_pw_dump(f"cat <<'EOF'\n{no_call}\nEOF"))
-    self.assertEqual(self.row(status, "call"), ["call", "no", "no call: no limit"])
-    self.assertIn("Slots: 2 now, 0 held", status)
-
-  def test_a_call_that_cannot_be_read_is_unknown_and_allows_one(self):
-    for script in ("exit 1", "echo not json"):
-      with self.subTest(script=script):
-        status = self.status_without("call", self.fake_pw_dump(script))
-        self.assertEqual(self.row(status, "call"), ["call", "unknown", "unknown: at most 1", "<- decides"])
-        self.assertIn("Slots: 1 now, 0 held", status)
 
   def fake_tool(self, name, script):
     bin_directory = self.work / "bin"
@@ -1839,7 +1685,7 @@ class Runs(unittest.TestCase):
     self.assertRegex(lines[4], rf"^  place 2, entry 2: pid {second.pid}, \d+s, sh -c true \({self.work}\), small$")
     self.assertEqual(lines[5], "Readings:")
     os.killpg(second.pid, signal.SIGKILL)
-    self.assertRegex(second.communicate()[1], r"; 1 slot because window forecast 75\.0% \(50% to 100%: base stays 1\); place 2 in line\n$")
+    self.assertRegex(second.communicate()[1], r"; 1 slot because cores 4 \(base 1\); place 2 in line\n$")
     os.killpg(first.pid, signal.SIGKILL)
     self.assertNotIn("in line", first.communicate()[1], "the first in line has nobody ahead to name")
 
@@ -1912,7 +1758,7 @@ class Runs(unittest.TestCase):
   def test_the_doc_shows_the_table_the_script_prints(self):
     table = subprocess.run([SCRIPT, "--table"], capture_output=True, text=True, env=self.environment)
     self.assertEqual(table.returncode, 0)
-    self.assertIn("| load per core |", table.stdout)
+    self.assertIn("| cpu pressure |", table.stdout)
     self.assertIn(table.stdout, README.read_text(), "claude/heavy-run/README.md is not showing `heavy-run --table`")
 
 

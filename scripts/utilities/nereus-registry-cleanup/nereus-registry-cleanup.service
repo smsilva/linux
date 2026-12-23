@@ -6,6 +6,6 @@ Documentation=file://%h/git/linux/scripts/utilities/nereus-registry-cleanup/READ
 Type=oneshot
 # The latest release is the highest git tag v* of the main clone: fetch the tags first; a failed fetch keeps the ones it has.
 ExecStartPre=-/usr/bin/git -C %h/git/getnereus/nereus fetch --tags --quiet origin
-ExecStart=%h/git/getnereus/nereus/scripts/registry/cleanup --apply
+ExecStart=%h/git/linux/scripts/utilities/nereus-registry-cleanup/hourly
 Nice=10
 IOSchedulingClass=idle

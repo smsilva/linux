@@ -1,0 +1,65 @@
+#!/bin/bash
+nereus_folder="${NEREUS_FOLDER:-${HOME}/git/getnereus/nereus}"
+state_folder="${XDG_STATE_HOME:-${HOME}/.local/state}/nereus-registry-cleanup"
+stamp="${state_folder}/last-success"
+
+show_usage() {
+  cat <<EOF
+
+  Runs Nereus's scripts/registry/cleanup --apply once a day, at an hour when no end-to-end test uses the registry
+
+    The timer calls it every hour. It does nothing when the last cleanup that worked is under 23 hours old. Else it asks
+    for the resource registry of scripts/lock/resource and gives up at once while a test holds it, so no later test waits
+    behind it. Past 72 hours it waits for up to 15 minutes instead, so a busy machine is still cleaned.
+
+    Options:
+
+      -h, --help  Show this help
+
+    Environment: NEREUS_FOLDER, Nereus's main clone (default: ~/git/getnereus/nereus)
+
+    Examples:
+
+      ${0##*/}
+EOF
+}
+
+if [[ "${1}" == "-h" || "${1}" == "--help" ]]; then
+  show_usage
+  exit 0
+elif [[ -n "${1}" ]]; then
+  echo "Invalid option: ${1}" >&2
+  show_usage >&2
+  exit 1
+fi
+
+mkdir --parents "${state_folder}" || exit 1
+# With no cleanup on record one is due now, and its age counts from here, so it is overdue in 48 hours
+[[ -e "${stamp}" ]] || touch --date "24 hours ago" "${stamp}" || exit 1
+
+age_hours=$(( ( $(date +%s) - $(stat --format %Y "${stamp}") ) / 3600 ))
+if (( age_hours < 23 )); then
+  echo "cleaned ${age_hours}h ago: nothing to do"
+  exit 0
+fi
+
+max_wait=0
+if (( age_hours >= 72 )); then
+  max_wait=900
+fi
+
+# The cleanup finds the registry already held (NEREUS_RESOURCE_HELD) and does not wait for it again
+"${nereus_folder}/scripts/lock/resource" \
+  --max-wait "${max_wait}" \
+  registry \
+  -- "${nereus_folder}/scripts/registry/cleanup" --apply
+code=$?
+
+if (( code == 75 )); then
+  echo "the registry is in use: tried again in an hour (last cleaned ${age_hours}h ago)"
+  exit 0
+fi
+if (( code == 0 )); then
+  touch "${stamp}"
+fi
+exit "${code}"

@@ -1,5 +1,5 @@
 #!/bin/bash
-# nereus-registry-cleanup: the daily user timer that runs Nereus's scripts/registry/cleanup --apply.
+# nereus-registry-cleanup: the hourly user timer that runs Nereus's scripts/registry/cleanup --apply once a day (hourly).
 # Sourced by scripts/utilities/install.sh, so it resolves its own path from BASH_SOURCE. The service runs the script from
 # Nereus's main clone, ~/git/getnereus/nereus; without it, nothing is installed.
 nereus_registry_cleanup_directory="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"

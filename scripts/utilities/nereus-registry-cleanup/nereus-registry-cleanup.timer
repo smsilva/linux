@@ -1,8 +1,8 @@
 [Unit]
-Description=nereus-registry-cleanup: daily at 04:30, after disk-watch gc
+Description=nereus-registry-cleanup: every hour at :30, for one cleanup a day when the registry is free
 
 [Timer]
-OnCalendar=*-*-* 04:30:00
+OnCalendar=*-*-* *:30:00
 Persistent=true
 
 [Install]

@@ -96,7 +96,7 @@ The number of slots is a pure function of the readings (`decide` in the script):
 
 | Reading | How it is read | Value | Slots |
 | --- | --- | --- | --- |
-| cores | the machine's CPUs | known | base: 1 per 3 cores, at least 1 |
+| cores | the machine's CPUs | known | base: 1 per 4 cores, at least 1 |
 |  |  | unknown | base 1 |
 | memory available | `MemAvailable` over `MemTotal` in `/proc/meminfo` | under 10% | pause |
 |  |  | under 25% | at most 1 |
@@ -191,11 +191,18 @@ The memory says how many clusters fit now, not how many the machine holds once t
 
 ## The base
 
-One slot per 3 cores (`CORES_PER_SLOT`), so 5 on a machine with 16; one per 4 cores until 2026-12-23. With the weights below and 4 slots, the `some avg10` of cpu pressure had a median of 11% and a p90 of 25% from 05:30 to 06:30, while 2.8 runs waited on average. The rule for the step was set before that hour (a second opinion from Fable while the owner was away, getnereus/nereus#3840): 5 slots when the p90 is 30% or less and 2 or more runs wait on average, one step at a time, and back to 4 when the p90 of any 60 busy minutes passes 40%.
+One slot per 4 cores (`CORES_PER_SLOT`), so 4 on a machine with 16. One per 3 cores, so 5 slots, was tried on 2026-12-23 from 06:34 to 07:42 and taken back by the rule set before it (a second opinion from Fable while the owner was away, getnereus/nereus#3840): the p90 of cpu pressure over 60 busy minutes stays under 40%.
+
+| 2026-12-23, with the weights below | cpu pressure, median | p90 | runs waiting, on average |
+| --- | --- | --- | --- |
+| 05:30 to 06:30, 4 slots | 11% | 25% | 2.8 |
+| 06:40 to 07:40, 5 slots | 20% | 44% | 2.7 |
+
+The fifth slot raised the pressure and shortened no wait.
 
 ## The weight
 
-`make test`, `make checks` and `make test-integration-browser` count as 2 slots (`HEAVY` and `HEAVY_WEIGHT`), any other run in a slot as 1 (2026-12-23, a second opinion from Fable while the owner was away, getnereus/nereus#3840). The base stood for 4 cores a slot, and these use more: `make test` keeps its 6 workers busy and the browser suite used 4.2 to 4.7 cores, while a scene's cluster used 0.2 to 5.4, the most only while it starts. The `some avg10` of cpu pressure had a p90 of 45% over an hour, 60% with the browser suite beside three scenes, and 40% to 42% with `make checks` beside the browser suite and one scene. With 4 slots neither fitted; with 5 each takes all of them, the first only when the cluster limit allows three scenes, which is why the base goes back to 4 if the pressure rises ("The base").
+`make test`, `make checks` and `make test-integration-browser` count as 2 slots (`HEAVY` and `HEAVY_WEIGHT`), any other run in a slot as 1 (2026-12-23, a second opinion from Fable while the owner was away, getnereus/nereus#3840). The base stands for 4 cores a slot, and these use more: `make test` keeps its 6 workers busy and the browser suite used 4.2 to 4.7 cores, while a scene's cluster used 0.2 to 5.4, the most only while it starts. The `some avg10` of cpu pressure had a p90 of 45% over an hour, 60% with the browser suite beside three scenes, and 40% to 42% with `make checks` beside the browser suite and one scene: neither can happen now, since each of them passes the 4 slots.
 
 - **With fewer slots than a run counts as, it needs all of them:** on a machine that allows one, `make checks` runs alone, and never waits for a number that may not come (`fits`).
 - **A run that needs one slot passes it while one is free,** for 10 minutes from when it first asked; after that the free slot is kept for it, as with the memory reserved (`ahead`).

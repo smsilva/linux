@@ -1221,12 +1221,28 @@ def cancelled_by(place):
   return order if isinstance(order, dict) else None
 
 
+def agent():
+  """The agent this run is of: AGENT_NAME, else the agent in session whose name starts the tmux window's (<agent>-<what>,
+  a window an agent opened, whose shell has no AGENT_NAME), else None."""
+  name, pane = os.environ.get("AGENT_NAME"), os.environ.get("TMUX_PANE")
+  if name or not pane:
+    return name or None
+  names = pathlib.Path(os.environ.get("AGENT_NAME_STATE_DIR") or STATE.parent / "agent-names")
+  try:
+    window = subprocess.run(["tmux", "display-message", "-p", "-t", pane, "#{window_name}"], capture_output=True, text=True, timeout=2).stdout.strip()
+    # The hidden files there are agent-name's own (its queue and its lock)
+    agents = [file.name for file in names.iterdir() if not file.name.startswith(".")]
+  except (OSError, ValueError, subprocess.SubprocessError):
+    return None
+  return max((name for name in agents if f"{window}-".startswith(f"{name}-")), key=len, default=None)
+
+
 def cancel(entry):
   """Takes a waiting run out of the line, by the entry --status shows, when the caller is the agent that queued it (the
-  same AGENT_NAME, or none on both sides). Decided under the gate: an entry still in line has no slot, and its run
+  same agent(), or none on both sides). Decided under the gate: an entry still in line has no slot, and its run
   reads the cancel and takes a slot, or writes its record again, under one taking of the gate (wait_for_slot), so a
   cancel written here is read before that run can do either."""
-  caller = os.environ.get("AGENT_NAME") or None
+  caller = agent()
   none = f"no entry {entry} in line: heavy-run --status lists the entries (a run of a heavy-run older than the queue has none, and ends only with its process)"
   if not STATE.is_dir():
     say(none)
@@ -1812,7 +1828,7 @@ def main():
   if os.environ.get(INSIDE):
     return run(command)
 
-  record = {"pid": os.getpid(), "holder": os.environ.get("AGENT_NAME") or None, "command": shlex.join(command), "cwd": os.getcwd()}
+  record = {"pid": os.getpid(), "holder": agent(), "command": shlex.join(command), "cwd": os.getcwd()}
   record["class"] = classify(command)
   if record["class"] == SMALL and os.environ.get(INSIDE_SMALL):
     return run(command)
@@ -1887,7 +1903,7 @@ def lift(clusters):
       say(f"{clusters} scene clusters are not banned")
       return 1
     write_ceiling(unban(state, clusters))
-    record_event("unban", {"pid": os.getpid(), "holder": os.environ.get("AGENT_NAME") or None, "banned": clusters, "cause": "heavy-run --unban"})
+    record_event("unban", {"pid": os.getpid(), "holder": agent(), "banned": clusters, "cause": "heavy-run --unban"})
   say(f"{clusters} scene clusters no longer banned")
   return 0
 

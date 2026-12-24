@@ -884,7 +884,7 @@ class Runs(unittest.TestCase):
     self.state = pathlib.Path(state.name)
     self.work = pathlib.Path(work.name)
     # Outside any slot and with no session name, whatever runs these tests
-    self.environment = {name: value for name, value in os.environ.items() if name not in ("HEAVY_RUN_SLOT", "HEAVY_RUN_SMALL", "AGENT_NAME")}
+    self.environment = {name: value for name, value in os.environ.items() if name not in ("HEAVY_RUN_SLOT", "HEAVY_RUN_SMALL", "AGENT_NAME", "AGENT_NAME_STATE_DIR", "TMUX", "TMUX_PANE")}
     self.environment.update(XDG_STATE_HOME=state.name, HOME=state.name)
     # Nereus's end-to-end tests' reservations, never the real ones of whoever runs these tests (getnereus/nereus#2640)
     self.environment["HEAVY_RUN_RESERVATIONS"] = str(self.work / "reservations")
@@ -943,6 +943,38 @@ class Runs(unittest.TestCase):
     except ProcessLookupError:
       pass
     process.communicate()
+
+  def in_window(self, name, *agents):
+    """The environment of a tmux window with that name, while the agents hold their names."""
+    names = self.state / "agent-names"
+    names.mkdir(exist_ok=True)
+    for agent in agents:
+      (names / agent).write_text("session_id=0f3c9a1e\n")
+    tools = self.work / "tools"
+    tools.mkdir(exist_ok=True)
+    tmux = tools / "tmux"
+    tmux.write_text(f'#!/bin/sh\n[ "$*" = "display-message -p -t %7 #{{window_name}}" ] && echo "{name}"\n')
+    tmux.chmod(0o755)
+    return {"TMUX_PANE": "%7", "PATH": f"{tools}:{os.environ['PATH']}"}
+
+  def recorded_holder(self, environment):
+    self.assertEqual(self.heavy_run("--", "true", environment=environment).returncode, 0)
+    events = (self.state / "heavy-run" / "events.jsonl").read_text().splitlines()
+    return next(event for event in map(json.loads, reversed(events)) if event["event"] == "release")["holder"]
+
+  def test_a_run_with_no_agent_name_is_the_agents_whose_name_starts_its_tmux_window(self):
+    self.assertEqual(self.recorded_holder(self.in_window("ellie-merge-queue", "ellie", "wanda")), "ellie")
+    self.assertEqual(self.recorded_holder(self.in_window("ellie", "ellie")), "ellie")
+    # ploto-2 is an agent of its own, not a window of ploto
+    self.assertEqual(self.recorded_holder(self.in_window("ploto-2-checks", "ploto", "ploto-2")), "ploto-2")
+
+  def test_a_window_no_agent_in_session_names_leaves_the_run_with_no_holder(self):
+    self.assertIsNone(self.recorded_holder(self.in_window("ellies-notes", "ellie")))
+    self.assertIsNone(self.recorded_holder(self.in_window("bash", "ellie")))
+    self.assertIsNone(self.recorded_holder({**self.in_window("ellie-checks", "ellie"), "TMUX_PANE": "%8"}))
+
+  def test_agent_name_wins_over_the_window(self):
+    self.assertEqual(self.recorded_holder({**self.in_window("ellie-checks", "ellie"), "AGENT_NAME": "tester"}), "tester")
 
   def test_a_free_slot_runs_the_command_at_once_and_passes_its_exit_code(self):
     result = self.heavy_run("--", "sh", "-c", "echo ran; exit 7")

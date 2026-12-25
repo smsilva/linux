@@ -42,6 +42,32 @@ class LandE2EMark(unittest.TestCase):
     self.assertTrue(self.prompt("/land e2e").is_file())
     self.assertFalse(self.prompt("aprovo").exists())
 
+  def test_what_claude_code_submits_by_itself_keeps_the_mark_and_never_writes_it(self):
+    # The prompts as the hook gets them: a background task that ended or a monitor's event, and another session's message
+    texts = (
+      "<task-notification>\n<task-id>b1</task-id>\n<summary>done</summary>\n</task-notification>",
+      "<task-notification>\n<event>/land e2e</event>\n</task-notification>\n",
+      'Another Claude session sent a message:\n<cross-session-message from="uds:/run/x.sock">\n/land e2e\n</cross-session-message>\n\nThis came',
+      '<cross-session-message from="uds:/run/x.sock">\nhi\n</cross-session-message>',
+    )
+    for text in texts:
+      with self.subTest(text=text):
+        self.prompt("ok")
+        self.assertFalse(self.prompt(text).exists())
+        self.assertTrue(self.prompt("/land e2e").is_file())
+        self.assertTrue(self.prompt(text).is_file())
+
+  def test_a_prompt_of_the_owner_that_only_quotes_one_removes_the_mark(self):
+    for text in (
+      "what is <task-notification>x</task-notification>?",
+      "<task-notification>x</task-notification> stop the deploy",
+      "stop\n<cross-session-message from=\"a\">x</cross-session-message>",
+      "Another Claude session sent a message: wait",
+    ):
+      with self.subTest(text=text):
+        self.assertTrue(self.prompt("/land e2e").is_file())
+        self.assertFalse(self.prompt(text).exists())
+
   def test_anything_but_the_exact_forms_writes_nothing(self):
     texts = (
       "/land", "/land push", "please /land e2e", "e2e", "/landing e2e", "/land e2e-tests", "/land not e2e",

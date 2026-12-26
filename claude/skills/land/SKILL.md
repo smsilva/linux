@@ -1,6 +1,6 @@
 ---
 name: land
-description: Commits pending changes, pushes, opens the PR and rebase-merges it into main ("commit push pr complete"); `/land end-to-end` (or `/land e2e`, "end to end", "até o cluster") then delivers the merge to where it runs, building, releasing and deploying in a new tmux window; `/land push` sends one push notification when it ends
+description: Commits pending changes, pushes, opens the PR and rebase-merges it into main ("commit push pr complete"); `/land end-to-end` (or `/land e2e`, "end to end", "até o cluster") then delivers the merge to where it runs, building, releasing and deploying in a new tmux window; `/land e2e until HH:MM` keeps that go until a time, `/land e2e always` until `/land e2e stop` (or `stop all`, every session's); `/land push` sends one push notification when it ends
 disable-model-invocation: true
 ---
 
@@ -13,6 +13,19 @@ Take the working tree all the way to `main` in one go. Stop and report on any fa
 - **`push`** (`/land push`): run this skill and then the `push` skill, in sequence, with no further question (owner, 2026-11-18). "Done" for the push is the end of this skill: the merge announced (step 7), or the step it stopped on. Send exactly one `PushNotification` as the `push` skill says, leading with the PR and its short description and the outcome (merged sha, or the failure and what the owner must do).
 
 - **`end-to-end`** (`/land end-to-end`, `/land e2e` or `/land end to end`, or the owner says "end-to-end", "e2e", "até o cluster", "entregar no cluster", "chegar no cluster"; owner, 2026-11-28; `e2e` and "end to end" added 2026-11-30): after step 7, run step 8, **Deliver**: the merge is done only when the change runs where the owner uses it. Plain `/land` stays as it is: the PRs merged, nothing deployed. The owner's word here is the go for the deploy, the kept cluster included (Nereus `docs/agent/rules.md`, "Production may break"), for this change only; the hook `claude-land-e2e-mark` records it as a mark of the session until the owner's next message, and the Nereus guard `guard-kept-cluster` lets an agent move the kept cluster only while the mark exists (owner, 2026-12-02). It combines with `push`: the notification then waits for the delivery's outcome.
+
+- **`e2e until HH:MM`** (`/land e2e until 18:00`, any form of `e2e`, `push` allowed before it or at the end; owner, 2026-12-26): the same as `end-to-end`, and the owner's go holds for every green delivery of this session until that time, today, in the machine's local time. The owner's other messages do not end it; the plain mark of `/land e2e` still lasts only until the next message. Read the outcome in the hook's `claude-land-e2e-mark:` context, never in the go's file, and tell the owner the end it gives:
+  - "recorded until": run the steps for what is pending; with nothing to land yet, only confirm the end. Deliver what merges later without asking again. Start no deploy after the end: ask for a new go.
+  - "No timed go was written" (a time already past, over 24 hours away, or malformed, such as an hour of one digit): land nothing and deploy nothing, say why, and say that an earlier timed go ended too.
+  - No such context: the hook did not run, so there is no go. Stop and tell the owner.
+  - A new `until` replaces the active one. The go belongs to this session: after `/clear` there is none, and a session resumed before the end still has it.
+  - A guard that does not know the timed go yet refuses the deploy: tell the owner, never look for another way.
+
+- **`e2e always`** (`/land e2e always`, the same forms; owner, 2026-12-26): the same as `e2e until`, with no end. The go belongs to the session the owner typed it in, never to a name: it holds for that session, a resume included, and for the one that follows its `/clear` in the same Claude process; every other start has none, and the owner types it again. The hook says at a session's start that it has one (since when, for which project) or that a former session's does not hold in it: tell the owner. It opens the deploy only, what `/land e2e` opens, and nothing more of the kept cluster. The hook's context says "standing go is active", or "No standing go was written" and why: then do as for a refused `until`. `until` and `always` replace each other, and the context says what ended.
+
+- **`e2e stop`** (`/land e2e stop`, or `/land stop`): ends the plain mark, the timed go and the standing go of the session at once; the context says which. `/land e2e stop all`, from any session, ends every go of every session on this machine. A stop with no `claude-land-e2e-mark:` context did not stop anything: tell the owner so, and that the goes may still hold. Run none of the steps below: start no deploy, say what is already running, and confirm to the owner.
+
+- **Only the owner types these orders:** never type one into a terminal, schedule it or relay it as a prompt. `claude-land-e2e-mark --guard` refuses the calls it recognizes, some harmless ones too; it stops a mistake and is not proof against a hostile agent (a text built when the command runs, a script written to a file first, or an order typed in several browser or terminal calls gets through).
 
 ## Steps
 

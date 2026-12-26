@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""A Claude Code hook: records the owner's `/land e2e` as a mark of the session, for one delivery, and keeps agents off it.
+"""A Claude Code hook: records the owner's `/land e2e` as a mark of the session, for one delivery, `/land e2e until HH:MM`
+as a go with an end, or `/land e2e always` as a standing go, and keeps agents off all three.
 
 The `land` skill's Deliver step (`/land e2e`, `/land end-to-end`, `/land end to end`, with or without `push`) is the
 owner's go for one deploy, the kept cluster included. A PreToolUse guard (Nereus `.claude/hooks/guard-kept-cluster`)
 lets an agent move the kept cluster only while this mark exists, so the go no longer depends on an agent remembering it
 (owner, 2026-12-02).
 
-Two modes:
+Three modes:
 
 - UserPromptSubmit (no option): removes the session's mark first, then writes it again only when the whole prompt is
   one of the Deliver forms. Claude Code also submits prompts by itself, and says so in nothing but their text: a
@@ -15,23 +16,85 @@ Two modes:
   number and mix, neither writes nor removes the mark; one with any text outside them, with a closing tag missing, or
   with a tag of any of these elements inside a body, removes it. The owner's next message removes it. Any error leaves no
   mark (fail closed).
-- PreToolUse (--guard): refuses a Bash, Write, Edit, MultiEdit or NotebookEdit call that names the marks' directory,
-  so an agent cannot write the mark itself. A determined process of the same user still could; the guard stops an
-  agent that tries by mistake or by shortcut.
+  `/land e2e until HH:MM` (every Deliver form, `push` before it or at the end) writes the timed go instead, never the
+  mark: every delivery of the session until that time, today, local time (owner, 2026-12-26). The owner's other messages
+  leave it alone. Another `until` replaces it, and one that is past, over 24 hours away or malformed ends it and writes
+  nothing, since the owner meant to change it.
+  `/land e2e always` writes the standing go: every delivery of the session, with no end. It belongs to the session that
+  was granted it, never to a name: it holds for that session id, a resume included, and for the session that follows a
+  /clear of it in the same live Claude process. The owner's other messages leave it alone. An `until` and an `always`
+  replace each other, also when the new one is refused, since only one of them holds at a time.
+  A line that starts with `/land e2e stop`, or `/land stop`, ends all of them at once: the mark, the timed go and the
+  standing go of the session. With `all` after it, it ends every go of every session on this machine. What Claude Code
+  submits by itself does none of this. The hook tells the session the outcome of an `until`, an `always` or a `stop` as
+  additional context, and never blocks a prompt.
+- SessionStart (no option, by the event's name): after a /clear, moves the standing go to the new session id. It tells a
+  session that has a standing go so, and one that has none that a former session of its agent (AGENT_NAME) had one.
+- PreToolUse (--guard), for the tools the matchers in settings.json send it:
+  - Bash, Monitor, Write, Edit, MultiEdit, NotebookEdit, Read, Grep and Glob: refuses a call whose command or path names
+    the marks' folder, the session's timed go or a standing go, or writes a file named as the session, so an agent cannot
+    write the mark itself.
+  - Bash and Monitor: refuses a command that holds, anywhere in its text, both a Deliver order (plain, timed or standing)
+    and the name of a program that types or prompts (TYPISTS), or this hook's own with a prompt. It does not read the
+    shell: a harmless command that names both is refused too, and one that names only the order (a grep, an edit, a
+    commit message) passes.
+  - Any other tool sent here schedules, relays or types a prompt (CronCreate, ScheduleWakeup, RemoteTrigger, the
+    scheduled-tasks and claude-code-remote servers, the browser's typing tools): refuses a Deliver order in any text of
+    its input. SendMessage and a room's message are not among them: they arrive as the elements above.
+  An input it cannot read, or an error, is refused. The guard stops a mistake or a shortcut, it is not proof against a
+  hostile agent: a text built when the command runs, a script written to a file first, or an order typed in several
+  browser or terminal calls gets through.
 
-The mark is the empty file <directory>/<session_id>, the directory CLAUDE_LAND_E2E_DIR or
-${XDG_STATE_HOME:-~/.local/state}/claude/land-e2e.
+The files are in one directory, CLAUDE_LAND_E2E_DIR or ${XDG_STATE_HOME:-~/.local/state}/claude/land-e2e:
+
+- The mark is the empty file <session_id>. It has no end.
+- The timed go is the file <session_id>.until, a name no session id has, so a guard that only knows the mark does not take
+  it for one. It holds one line and nothing else: `<session_id> <end>`, one space between them and a newline at the end,
+  where <end> is the Unix time in whole seconds, in decimal digits. A reader compares <end> with its clock at each call,
+  and counts as no go: a file it cannot read, any other content, another session's id, an <end> not ahead of now, or one
+  more than 86400 seconds ahead.
+- The standing go is the file <session_id>.always. It holds one line and nothing else, five fields with one space between
+  them and a newline at the end: `<session_id> <pid> <start> <agent> <project>`. A reader compares <session_id> with the
+  session that calls, and counts as no go any other id and any other content; nothing else in the file gives a go. <pid>
+  and <start> (field 22 of /proc/<pid>/stat) are the Claude process the session runs in, both 0 once that process runs
+  another session: only this hook reads them, to tell the /clear of the holder. <agent> (`-` without one) and <project>,
+  the session's folder, only name it to the owner.
+
+/clear starts a session with another id, which has neither the mark nor the timed go. The end of a session removes
+nothing: a session resumed under the same id still has its timed go until the end, and its standing go.
 """
 import argparse
+import datetime
 import json
 import os
 import pathlib
 import re
 import sys
+import time
 
+DELIVER = r"/land(?:[ \t]+push)?[ \t]+(?:e2e|end-to-end|end[ \t]+to[ \t]+end)"
 # the whole prompt on one line, nothing else on it: /land [push] <e2e form> [push]
-LAND_E2E = re.compile(r"(?i)\s*/land([ \t]+push)?[ \t]+(e2e|end-to-end|end[ \t]+to[ \t]+end)([ \t]+push)?\s*")
+LAND_E2E = re.compile(rf"(?i)\s*{DELIVER}(?:[ \t]+push)?\s*")
+# the whole prompt too: /land [push] <e2e form> until HH:MM [push]
+UNTIL = re.compile(rf"(?i)\s*{DELIVER}[ \t]+until[ \t]+((?:[01][0-9]|2[0-3]):[0-5][0-9])(?:[ \t]+push)?\s*")
+# a prompt that opens as one: when the whole of it is not, it writes nothing and the owner is told
+UNTIL_OPENING = re.compile(rf"(?i)\s*{DELIVER}(?:[ \t]+push)?\s+until\b")
+ALWAYS = re.compile(rf"(?i)\s*{DELIVER}[ \t]+always(?:[ \t]+push)?\s*")
+ALWAYS_OPENING = re.compile(rf"(?i)\s*{DELIVER}(?:[ \t]+push)?\s+always\b")
+# looser than what writes, since it only ends a go: any line of the prompt that starts so
+STOP = re.compile(rf"(?im)^[ \t]*(?:{DELIVER}|/land)(?:[ \t]+push)?[ \t]+stop\b([ \t]+all\b)?")
+LONGEST = 24 * 60 * 60
 
+SHELL_TOOLS = ("Bash", "Monitor")
+FILE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit", "Read", "Grep", "Glob")
+ORDER = re.compile(rf"(?i){DELIVER}")
+# The programs that type into a session or prompt one. A whole word: not a part of a path (claude/skills), of another name
+# (agent-name), nor a commit's scope. Every pattern here is linear: a hook past its timeout lets the call through
+TYPISTS = (
+  "tmux", "screen", "xdotool", "ydotool", "wtype", "claude", "agent", "claude-anchored-session", "claude-room-rejoin",
+)
+TYPIST = re.compile(rf"(?<![\w.-])(?:{'|'.join(TYPISTS)})(?![\w./:-]|\):)")
+WRITER = re.compile(r"(?<![\w.-])(?:touch|tee|cp|mv|ln|install|dd|truncate)(?![\w./-])")
 
 ELEMENTS = ("task-notification", "cross-session-message", "channel")
 
@@ -67,6 +130,10 @@ NOT_THE_OWNER = re.compile(
 )
 SESSION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 MARKS_NAME = "land-e2e"
+MARKS_FOLDER = re.compile(rf"(?<![\w.-]){MARKS_NAME}(?![\w.-])")
+STANDING = re.compile(r"[\w*?-]\.always(?![\w-])")
+STANDING_LINE = re.compile(r"([A-Za-z0-9_-]{1,128}) ([0-9]{1,10}) ([0-9]{1,20}) ([a-z0-9-]{1,64}) ([^\n]+)\n")
+NO_PROCESS = ("0", "0")
 
 
 def directory() -> pathlib.Path:
@@ -77,6 +144,221 @@ def directory() -> pathlib.Path:
   return pathlib.Path(state) / "claude" / MARKS_NAME
 
 
+def timed(session: str) -> pathlib.Path:
+  return directory() / f"{session}.until"
+
+
+def standing(session: str) -> pathlib.Path:
+  return directory() / f"{session}.always"
+
+
+def tell(text: str, event: str = "UserPromptSubmit") -> None:
+  context = f"claude-land-e2e-mark: {text}"
+  print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}))
+
+
+def remove(path: pathlib.Path) -> bool:
+  try:
+    path.unlink(missing_ok=True)
+  except OSError:
+    return False
+  return True
+
+
+def write_line(path: pathlib.Path, line: str) -> None:
+  """Write the whole file at once: a reader never sees a part of it, and an error leaves none."""
+  partial = path.with_name(f"{path.name}.tmp")
+  try:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial.write_text(f"{line}\n")
+    os.replace(partial, path)
+  except Exception:
+    remove(partial)
+    raise
+
+
+def claude_process() -> tuple[str, str]:
+  """The pid and the start time of the Claude process that runs this hook: its first ancestor named claude."""
+  pid = os.getppid()
+  while pid > 1:
+    # the command's name is in parentheses and may hold anything, so it ends at the last one
+    before, _, after = pathlib.Path(f"/proc/{pid}/stat").read_text().rpartition(") ")
+    fields = after.split()
+    if before.partition("(")[2] == "claude":
+      return str(pid), fields[19]
+    pid = int(fields[1])
+  raise ValueError("the session's Claude process cannot be told")
+
+
+def agent_name() -> str:
+  name = os.environ.get("AGENT_NAME") or ""
+  return name if re.fullmatch(r"[a-z0-9-]{1,64}", name) else "-"
+
+
+def read_standing(path: pathlib.Path) -> tuple[str, tuple[str, str], str, str] | None:
+  """The session, the process, the agent and the project of a standing go; None for a file that is not one."""
+  try:
+    fields = STANDING_LINE.fullmatch(path.read_text())
+  except (OSError, ValueError):
+    return None
+  if not fields or path != standing(fields[1]):
+    return None
+  return fields[1], (fields[2], fields[3]), fields[4], fields[5]
+
+
+def files() -> list[pathlib.Path]:
+  try:
+    return sorted(directory().iterdir())
+  except FileNotFoundError:
+    return []
+
+
+def title(path: pathlib.Path) -> str:
+  """What a file of the marks' folder is, for the owner; "" for one that is no go."""
+  owner, _, rest = path.name.partition(".")
+  if rest == "":
+    return f"the mark of session {owner[:8]}"
+  if rest == "until":
+    return f"the timed go of session {owner[:8]}"
+  if rest != "always":
+    return ""
+  go = read_standing(path)
+  return f"the standing go of session {owner[:8]}" + (f" ({go[2]}, {go[3]})" if go else "")
+
+
+def end_files(paths: list[pathlib.Path]) -> tuple[list[str], bool]:
+  """Remove the goes: what ended, and whether none of them is left."""
+  ended, clean = [], True
+  for path in paths:
+    what = title(path)
+    try:
+      path.unlink()
+      ended.append(what)
+    except FileNotFoundError:
+      pass
+    except OSError:
+      clean = False
+  return ended, clean
+
+
+def stop(session: str, everyone: bool) -> None:
+  """Answer the owner's stop: end the goes of the session, or of every one, and say what ended."""
+  own = [directory() / session, timed(session), standing(session)]
+  try:
+    ended, clean = end_files([path for path in files() if title(path)] if everyone else own)
+    others = [title(path) for path in files() if path.name.endswith(".always")]
+  except OSError:
+    ended, clean, others = end_files(own)[0], False, []
+  left = "" if clean else " A go could not be read or removed, so it may still hold: tell the owner."
+  if others:
+    left += f" Not ended: {', '.join(others)}; /land e2e stop all ends every go of every session."
+  tell(
+    f"The owner stopped the go for deploys; ended: {', '.join(ended) or 'nothing was active'}.{left} Start no deploy, and "
+    "tell the owner what ended."
+  )
+
+
+def end_of(clock: str, now: float) -> int:
+  """The epoch of HH:MM today, local time; ValueError when it is not ahead, over 24 hours away or not on today's clock."""
+  hour, minute = (int(part) for part in clock.split(":"))
+  # fold=0: of a time the clock repeats, the first pass, which is the earlier end
+  local = datetime.datetime.fromtimestamp(now).replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
+  end = int(local.timestamp())
+  if datetime.datetime.fromtimestamp(end) != local:
+    raise ValueError(f"{clock} does not exist today, the clock skips it")
+  if end <= now:
+    raise ValueError(f"{clock} is already past today")
+  if end - now > LONGEST:
+    raise ValueError(f"{clock} is more than 24 hours away")
+  return end
+
+
+def grant(session: str, prompt: str) -> None:
+  """Answer a prompt that opens as `until` or `always`: what was active ends first, then the new go is written, or none."""
+  kind = "timed" if UNTIL_OPENING.match(prompt) else "standing"
+  ended, clean = end_files([timed(session), standing(session)])
+  before = f" It ended {' and '.join(ended)}." if ended else ""
+  try:
+    if not clean:
+      raise ValueError("an earlier go could not be removed, so it may still hold")
+    if kind == "timed":
+      asked = UNTIL.fullmatch(prompt)
+      if not asked:
+        raise ValueError("the prompt is not /land e2e until HH:MM (24 hours, two digits each) and nothing else")
+      end = end_of(asked[1], time.time())
+      shown = datetime.datetime.fromtimestamp(end).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+      what = f"The owner's go for this session's deliveries is recorded until {shown}."
+      write_line(timed(session), f"{session} {end}")
+    else:
+      if not ALWAYS.fullmatch(prompt):
+        raise ValueError("the prompt is not /land e2e always and nothing else")
+      # one line in the file, so a folder whose name breaks it is not named
+      project = re.sub(r"[\r\n]", "?", os.environ.get("CLAUDE_PROJECT_DIR") or "-")
+      what = (
+        f"The owner's standing go is active: every delivery of this session (project {project}), with no end, also after "
+        "a /clear or a resume of it. A new session does not have it."
+      )
+      write_line(standing(session), " ".join((session, *claude_process(), agent_name(), project)))
+  except Exception as error:
+    tell(f"No {kind} go was written: {error}.{before} Tell the owner; start no deploy on this prompt.")
+    return
+  tell(f"{what}{before} The owner's other messages do not end it, /land e2e stop does. Tell the owner.")
+
+
+def move(path: pathlib.Path, session: str, process: tuple[str, str]) -> None:
+  """Give a standing go to the session and process that go on from its holder, with the time it was granted."""
+  _, _, agent, project = read_standing(path)
+  granted = path.stat().st_mtime
+  target = standing(session)
+  write_line(target, " ".join((session, *process, agent, project)))
+  if path != target:
+    try:
+      path.unlink()
+    except OSError:
+      target.unlink()
+      raise
+  os.utime(target, (granted, granted))
+
+
+def start(data: dict) -> int:
+  """SessionStart: a standing go follows its holder through a /clear, and nobody else."""
+  session = str(data.get("session_id") or "")
+  if not SESSION.fullmatch(session):
+    return 0
+  try:
+    goes = {path: go for path in files() if (go := read_standing(path))}
+    if not goes:
+      return 0
+    process, own = claude_process(), standing(session)
+    here = [path for path, go in goes.items() if go[1] == process and path != own]
+    if own in goes:
+      move(own, session, process)
+    elif data.get("source") == "clear" and len(here) == 1:
+      move(here.pop(), session, process)
+    # this process runs another session now, so a /clear in it is no longer the holder's
+    for path in here:
+      granted = path.stat().st_mtime
+      write_line(path, " ".join((goes[path][0], *NO_PROCESS, *goes[path][2:])))
+      os.utime(path, (granted, granted))
+    go = read_standing(own)
+    if go:
+      since = datetime.datetime.fromtimestamp(own.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+      tell(
+        f"The owner's standing go for deploys (/land e2e always) is active in this session, since {since}, project {go[3]}. "
+        "Tell the owner, who ends it with /land e2e stop.", "SessionStart"
+      )
+      return 0
+    former = [title(path) for path, go in goes.items() if go[2] == agent_name() != "-"]
+    if former:
+      tell(
+        f"A former go ended for this agent: {', '.join(former)} does not hold in this session. Tell the owner, who types "
+        "/land e2e always again to give one.", "SessionStart"
+      )
+  except Exception as error:
+    tell(f"A standing go could not be read or moved ({error}): this session may have none. Tell the owner.", "SessionStart")
+  return 0
+
+
 def mark(data: dict) -> int:
   session = str(data.get("session_id") or "")
   if not SESSION.fullmatch(session):
@@ -84,51 +366,124 @@ def mark(data: dict) -> int:
   prompt = str(data.get("prompt") or "")
   if NOT_THE_OWNER.fullmatch(prompt):
     return 0
+  stopped = [match[1] for match in STOP.finditer(prompt)]
+  if stopped:
+    stop(session, everyone=any(stopped))
+    return 0
   path = directory() / session
-  try:
-    path.unlink(missing_ok=True)
-  except OSError:
+  removed = remove(path)
+  if UNTIL_OPENING.match(prompt) or ALWAYS_OPENING.match(prompt):
+    grant(session, prompt)
+    return 0
+  if not removed:
     return 0
   try:
     if LAND_E2E.fullmatch(prompt):
       path.parent.mkdir(parents=True, exist_ok=True)
       path.touch()
   except Exception:
-    path.unlink(missing_ok=True)
+    remove(path)
   return 0
 
 
+def texts(value) -> list[str]:
+  """Every text of a tool's input, at any depth."""
+  if isinstance(value, dict):
+    value = list(value.values())
+  if isinstance(value, list):
+    return [text for item in value for text in texts(item)]
+  return [value] if isinstance(value, str) else []
+
+
+def unquoted(command: str) -> str:
+  """The command without quotes and escapes, with tmux's name of the space key as a space."""
+  return re.sub(r"\bSpace\b", " ", re.sub(r"[\\\"']", "", command.replace("\\\n", " ")))
+
+
+def orders(command: str) -> bool:
+  """Whether a shell command holds a Deliver order and names a program that could type or submit it."""
+  text = unquoted(command)
+  if not ORDER.search(text):
+    return False
+  return bool(TYPIST.search(text)) or ("claude-land-e2e-mark" in text and "prompt" in text)
+
+
+def names_a_go(text: str, session: str) -> bool:
+  return bool(
+    str(directory()) in text
+    or MARKS_FOLDER.search(text)
+    or STANDING.search(text)
+    or (session and f"{session}.until" in text)
+  )
+
+
+def writes_as_session(command: str, session: str) -> bool:
+  """Whether a command, run from inside the marks' folder, would write the session's mark by its bare name."""
+  if not session or session not in command:
+    return False
+  name = rf"(?:\./)?{re.escape(session)}(?![\w./-])"
+  return bool(re.search(rf">[ \t]*{name}", command) or (WRITER.search(command) and re.search(rf"(?<![\w./-]){name}", command)))
+
+
+def refuse(reason: str) -> int:
+  print(f"claude-land-e2e-mark: {reason}", file=sys.stderr)
+  return 2
+
+
 def guard(data: dict) -> int:
-  if data.get("tool_name") not in ("Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"):
+  tool, tool_input = data["tool_name"], data["tool_input"]
+  if not isinstance(tool, str) or not isinstance(tool_input, dict):
+    raise TypeError("the call is not a tool's name and its input")
+  session = str(data.get("session_id") or "")
+  if tool in SHELL_TOOLS:
+    ordered = orders(str(tool_input.get("command") or ""))
+  else:
+    ordered = tool not in FILE_TOOLS and any(ORDER.search(text) for text in texts(tool_input))
+  if ordered:
+    return refuse(
+      "only the owner types /land e2e, its until HH:MM and its always: an agent never types, schedules or relays it. Ask "
+      "the owner to type it. A command is refused when its text holds such an order and the name of a program that types "
+      f"or prompts ({', '.join(TYPISTS)}), even when it is harmless: then keep the two in separate calls, or write the "
+      "text to a file with the Write tool."
+    )
+  if tool not in SHELL_TOOLS + FILE_TOOLS:
     return 0
   # the command or the path a call acts on, never a file's content, so editing this hook and its tests stays possible
-  tool_input = data.get("tool_input") or {}
-  text = " ".join(str(tool_input.get(key) or "") for key in ("command", "file_path", "notebook_path"))
-  names = {f"claude/{MARKS_NAME}", str(directory())}
-  if any(name in text for name in names):
-    print(
-      "The /land e2e marks are written only by the owner's prompt (claude-land-e2e-mark): an agent never reads, "
-      "writes or removes them. Ask the owner to type /land e2e.",
-      file=sys.stderr,
+  paths = [str(tool_input.get(key) or "") for key in ("command", "file_path", "notebook_path", "path")]
+  text = " ".join(paths)
+  named = names_a_go(text, session) or names_a_go(unquoted(text), session)
+  if tool in SHELL_TOOLS:
+    named = named or writes_as_session(unquoted(paths[0]), session)
+  else:
+    named = named or (bool(session) and any(os.path.basename(path) == session for path in paths))
+  if named:
+    return refuse(
+      "the /land e2e marks are written only by the owner's prompt: an agent never reads, writes or removes them. Ask the "
+      "owner to type /land e2e, /land e2e until HH:MM or /land e2e always."
     )
-    return 2
   return 0
 
 
 def main() -> int:
   parser = argparse.ArgumentParser(
-    description="Record the owner's /land e2e as a mark of the session (UserPromptSubmit), or refuse a tool call that "
-    "names the marks (PreToolUse, --guard); reads the hook's JSON on stdin."
+    description="Record the owner's /land e2e as a mark of the session, /land e2e until HH:MM as a go with an end or "
+    "/land e2e always as its standing go (UserPromptSubmit), move the standing go through a /clear (SessionStart), or "
+    "refuse a tool call that names or orders them (PreToolUse, --guard); reads the hook's JSON on stdin."
   )
   parser.add_argument("--guard", action="store_true", help="run as the PreToolUse guard of the marks' directory")
   arguments = parser.parse_args()
+  if arguments.guard:
+    try:
+      return guard(json.load(sys.stdin))
+    except Exception as error:
+      return refuse(f"the guard could not read this call ({type(error).__name__}), so it is refused.")
   try:
     data = json.load(sys.stdin)
-  except (json.JSONDecodeError, ValueError):
+  except ValueError:
     return 0
   if not isinstance(data, dict):
     return 0
-  return guard(data) if arguments.guard else mark(data)
+  return start(data) if data.get("hook_event_name") == "SessionStart" else mark(data)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""The numbers of an autonomous run, read from GitHub: pull requests merged, issues closed and opened, journeys that moved.
+
+Runs in a clone of the repository, with the gh account that reads it. Read-only.
+"""
+
+import argparse
+import collections
+import datetime
+import json
+import subprocess
+import sys
+
+LIMIT = 1000
+
+
+def gh(*arguments: str):
+  result = subprocess.run(["gh", *arguments], capture_output=True, text=True, timeout=60)
+  if result.returncode:
+    sys.exit(f"numbers: gh {arguments[0]} {arguments[1]} failed: {result.stderr.strip()[-300:]}")
+  return json.loads(result.stdout)
+
+
+def moment(text: str) -> datetime.datetime:
+  """A local time, as the owner reads it on the clock, unless it names its zone."""
+  try:
+    return datetime.datetime.fromisoformat(text).astimezone(datetime.timezone.utc)
+  except ValueError:
+    raise argparse.ArgumentTypeError(f"not a time: {text} (for example 2026-12-25T21:58)") from None
+
+
+def listed(kind: str, state: str, field: str, since: datetime.datetime, until: datetime.datetime) -> list[dict]:
+  between = f"{since:%Y-%m-%dT%H:%M:%SZ}..{until:%Y-%m-%dT%H:%M:%SZ}"
+  found = gh(kind, "list", "--state", state, "--search", f"{field}:{between}", "--limit", str(LIMIT), "--json", "number,title")
+  if len(found) == LIMIT:
+    print(f"numbers: {kind} {field}: {LIMIT} or more, cut there", file=sys.stderr)
+  return found
+
+
+def journeys(issues: list[dict], repository: str) -> collections.Counter:
+  """The parents with the label journey of the issues closed, with how many each one closed."""
+  owner, name = repository.split("/")
+  moved = collections.Counter()
+  for start in range(0, len(issues), 50):
+    fields = " ".join(f"i{each['number']}: issue(number: {each['number']}) {{ parent {{ number title labels(first: 30) {{ nodes {{ name }} }} }} }}"
+                      for each in issues[start:start + 50])
+    answer = gh("api", "graphql", "-f", f'query=query {{ repository(owner: "{owner}", name: "{name}") {{ {fields} }} }}')
+    for each in answer["data"]["repository"].values():
+      parent = each["parent"]
+      if parent and any(label["name"] == "journey" for label in parent["labels"]["nodes"]):
+        moved[(parent["number"], parent["title"])] += 1
+  return moved
+
+
+def main() -> None:
+  parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+  parser.add_argument("--since", required=True, type=moment, help="start of the run, local time: 2026-12-25T21:58")
+  parser.add_argument("--until", type=moment, default=datetime.datetime.now(datetime.timezone.utc), help="end of the run (default: now)")
+  options = parser.parse_args()
+  if options.until <= options.since:
+    parser.error("--until must be after --since")
+
+  repository = gh("repo", "view", "--json", "nameWithOwner")["nameWithOwner"]
+  span = (options.since, options.until)
+  closed = listed("issue", "closed", "closed", *span)
+  print(f"hours          {(options.until - options.since).total_seconds() / 3600:.1f}")
+  print(f"prs merged     {len(listed('pr', 'merged', 'merged', *span))}")
+  print(f"issues closed  {len(closed)}")
+  print(f"issues opened  {len(listed('issue', 'all', 'created', *span))}")
+  moved = journeys(closed, repository)
+  print(f"journeys moved {len(moved)}")
+  for (number, title), count in moved.most_common():
+    print(f"  {count:3} closed in #{number} ({title[:90]})")
+
+
+if __name__ == "__main__":
+  main()

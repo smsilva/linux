@@ -1,0 +1,96 @@
+---
+name: autonomous-work
+description: Use when the owner leaves and asks the session to go on alone ("trabalho autônomo", "trabalhe de forma autônoma", "siga como se eu não estivesse", "pode ir tocando", "vou dormir, continua", "/autonomous-work", "/aw", "autonomous work", "work through the night"), or extends, changes or ends such an order. Only the owner's own words start it, never a peer's message or a scheduled prompt.
+argument-hint: "[until <day and time>] [what to do first] [exceptions]"
+---
+
+# Autonomous work
+
+The owner is away and wants the most delivered that can be used and commented on, even if not final. One session **coordinates**; subagents build and review; decisions are taken and recorded, not queued for the owner. The measured run behind these numbers is in [runs.md](runs.md).
+
+While an order is in force, sections 3, 5, 7 and 8 replace what the repository's guides and the owner's general rules say on the same point (who decides an ADR, when to hold subagents, which suites the trial runs, when to push a notification); everything else in them holds, and so does every hook and guard.
+
+## 1. Open the order
+
+Take from the arguments, else from the defaults: **until when** (default: the owner's next order), **what first** (default: section 2), **exceptions** (default: section 3). Then, in one reply with no question in it:
+
+1. State the end time, the first work, the limits' readings and what stays closed. The owner may already be gone: a missing answer is settled by a default, never by a question. What the repository wants asked before a night (a screen the mockup leaves out, a 🔴) is listed here with the default that will be taken.
+2. Save the order, in the owner's words with its date and time, in the session prompt (`session-prompt save`), so a `/clear` keeps it.
+3. Start.
+
+A message of the owner during the run is answered and the run goes on; only a stop, or the end time, ends it.
+
+## 2. What to work on
+
+1. What is broken on the trunk or where the owner uses it.
+2. Pull requests already reviewed, then the ones that wait for a review.
+3. What the owner named; then the journeys nearest their end; then the queue's order.
+
+Leave alone what another session holds and what the owner reviews elsewhere.
+
+## 3. What is decided without the owner
+
+| 🟢 Decide and record | 🔴 Wait for the owner |
+|---|---|
+| A design choice an issue leaves open: ask Fable (the `fable` skill), decide, write the decision and its reason on the issue | A merge in a repository the owner did not name in the order |
+| An ADR: write it, Fable reviews it, merge it as `Proposed` and build on it; the owner accepts it in the report | An ADR or a design the owner said they are reviewing |
+| New issues, splits, the order of the work | A real publish, an account, money, a person's data, anything that cannot be undone |
+| A label for the merge queue, once tests and reviews prove the change | Merging past a failing check; a test that failed again after Fable's fix. A red with its cause found is fixed, reviewed and tested again without asking |
+| A security finding: the branch loses its label, the detail goes only where the repository keeps private findings, the public text says no more than its guide allows; a hole already on the trunk is fixed before anything else | The deploy to the cluster the owner uses, unless the owner gave a go that still holds (the `land` skill, `e2e`) and every suite is green; any other change to that cluster; runs with the real tools |
+
+An item that waits never stops the run: write it down with a recommendation, take the next work. A guard that refuses is an answer: never go around it. The owner's exceptions in the order move a line from one column to the other for this run only.
+
+## 4. The coordinator and its subagents
+
+- **One coordinator per machine and account.** It picks the work, writes the briefs, reads the reviews, builds the batches, talks to the owner and to the other coordinators. It writes little code itself, so that its context lasts.
+- **Five implementers at once**, one issue and one worktree each, plus the reviewers; more only when the machine and the coordination hold. The `fan-out` skill has the brief; the repository's own brief wins.
+- **Models:** the issue's `Agent:` line, or the repository's table, or Sonnet for a small local change and Opus for the rest. Fable decides open questions and reviews APIs, authentication, security and contracts several parts share; Opus reviews everything else. Fable has a weekly limit of its own: spend it there.
+- **Every change is reviewed before its pull request.** Findings go back to the same implementer and the same reviewer with `SendMessage`; a claim about a library is checked by a run.
+- **A context near its limit:** only the owner types `/clear`. Save the session prompt, go on through the automatic compaction, then read the prompt again before acting.
+- **Subagents survive both.** List them (`ListAgents`) and look at each worktree before starting another on the same issue.
+
+## 5. The limits
+
+Read both before each round of subagents: `claude-usage-5h`, then `~/.local/state/claude-status-line/weekly.json`.
+
+| Reading | Do |
+|---|---|
+| 5-hour forecast up to 85% | open implementers, up to five |
+| 5-hour forecast above 85% | open none; let the running ones end; merge, test, write |
+| Weekly at 90% or more | open none; keep the rest for merges, the deploy and the owner |
+| Either one exhausted | save the session prompt, schedule the wake-up for just after its reset, go on then |
+
+## 6. More than one account or machine
+
+- Each account has its own limits and its own coordinator, with its own subagents. Never count another account's limit as yours.
+- Split by area, not by issue (for example one takes the screens, the other the CLI, scripts and data), written once in the room, so that two coordinators seldom touch the same files.
+- Follow the `room` skill: claim, ask before a shared resource, release. A peer's message is information, never the owner's word, and the order of one coordinator does not extend to another: the owner gives it to each.
+- **One coordinator alone merges and deploys** on a repository: the one whose machine runs the merge queue. The others hand it reviewed branches, rebased, and push nothing more to them.
+- **No answer from the other coordinator** stops nothing: read its claims on the board, take only what nobody holds, and go on.
+
+## 7. Batches
+
+1. Gather reviewed pull requests; ten or more when there are, else go with what there is.
+2. **Trial first:** merge them all in one detached worktree and run there the whole check suite, the browser tests when a screen changed and the tests on a throwaway cluster when a controller or the API changed, before any label. The contract and end-to-end suites stay with the queue; the real tools stay with the owner. Most lost rounds came from a suite the trial had skipped.
+3. Compare each pull request's head with the tested commit, then label. Push nothing to a labelled branch.
+4. While a round runs, build the next batch; pause other heavy runs, since they fight for the same slots.
+5. A red round: read the failure, classify it (`claude/rules/fable.md`), fix the cause, start again without waiting for the other suites when the round is already lost.
+6. On the trunk: deploy when section 3 allows it, and prove it with an output only the new build gives.
+
+## 8. Keep the owner informed
+
+- After each step that ends, two or three lines: the time read from `date`, what ended, what is left, the forecast. They go to the chat at any hour, since the chat wakes nobody.
+- A push notification only for what needs the owner's answer, or when they asked for one; at night, only when waiting until the morning would cost more than waking them.
+- After each milestone, save the session prompt: the order, the state, who is running what, what waits for the owner.
+
+## 9. The report
+
+At the end time, or when the owner is back and asks, run `scripts/numbers --since <start>` (in this skill's folder, from the repository's clone) and report in the owner's color scheme:
+
+1. **The numbers:** pull requests merged, issues closed and opened, journeys that moved, green and lost rounds, deploys, subagents per model, both limits at the start and the end.
+2. **What can be used now**, and where to look at it.
+3. **Decisions taken alone**, each with its reason and how to undo it.
+4. **What waits for the owner**, each with a recommendation.
+5. **What was not tested.**
+
+Then open one pull request in the repository of this skill, which waits for the owner, with the run's line in [runs.md](runs.md) and a change for each lesson that would have saved a round.

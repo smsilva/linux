@@ -111,6 +111,11 @@
           },
           {
             "type": "command",
+            "command": "\"${HOME}/.scripts/claude-land-e2e-mark\"",
+            "timeout": 5
+          },
+          {
+            "type": "command",
             "command": "\"${HOME}/.scripts/agent-status\" hook",
             "async": true
           }
@@ -168,6 +173,26 @@
             "command": "\"${HOME}/.scripts/claude-guard-main-clone\"",
             "timeout": 10
           },
+          {
+            "type": "command",
+            "command": "\"${HOME}/.scripts/claude-land-e2e-mark\" --guard",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Read|Grep|Glob|Monitor|CronCreate|ScheduleWakeup|RemoteTrigger",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${HOME}/.scripts/claude-land-e2e-mark\" --guard",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__scheduled-tasks__.*|mcp__claude-code-remote__.*|mcp__claude-in-chrome__(computer|form_input|browser_batch|javascript_tool)",
+        "hooks": [
           {
             "type": "command",
             "command": "\"${HOME}/.scripts/claude-land-e2e-mark\" --guard",

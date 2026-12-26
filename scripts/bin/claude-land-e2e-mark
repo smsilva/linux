@@ -10,8 +10,10 @@ Two modes:
 
 - UserPromptSubmit (no option): removes the session's mark first, then writes it again only when the whole prompt is
   one of the Deliver forms. Claude Code also submits prompts by itself, a background task's notification or another
-  session's message, and says so in nothing but their text: those neither write nor remove the mark. The owner's next
-  message removes it. Any error leaves no mark (fail closed).
+  session's message, and says so in nothing but their text: those neither write nor remove the mark. Nor does a prompt that is
+  wholly messages of a Triton room, the <channel source="nereus-local" ...> elements of the room's MCP server; one with
+  any text outside them, or with a closing tag inside a message's body, removes the mark. The owner's next message
+  removes it. Any error leaves no mark (fail closed).
 - PreToolUse (--guard): refuses a Bash, Write, Edit, MultiEdit or NotebookEdit call that names the marks' directory,
   so an agent cannot write the mark itself. A determined process of the same user still could; the guard stops an
   agent that tries by mistake or by shortcut.
@@ -30,6 +32,11 @@ import sys
 LAND_E2E = re.compile(r"(?i)\s*/land([ \t]+push)?[ \t]+(e2e|end-to-end|end[ \t]+to[ \t]+end)([ \t]+push)?\s*")
 # a prompt Claude Code submits by itself: the whole of it is notifications, or it opens with a peer's message
 NOT_THE_OWNER = re.compile(r"(?s)\s*(<task-notification>.*</task-notification>\s*|(Another Claude session sent a message:\s*)?<cross-session-message\s.*)")
+# the whole prompt is a room's messages: a body, written by others, never runs past the first thing like a closing tag, so
+# text between two messages, or after a tag the body itself holds, matches nothing
+ROOM_MESSAGES = re.compile(
+  r'(?s)\s*(<channel source="nereus-local"( \w+="[^"<>\r\n]*")*>((?!(?i:</channel)).)*</channel>\s*)+'
+)
 SESSION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 MARKS_NAME = "land-e2e"
 
@@ -46,7 +53,8 @@ def mark(data: dict) -> int:
   session = str(data.get("session_id") or "")
   if not SESSION.fullmatch(session):
     return 0
-  if NOT_THE_OWNER.fullmatch(str(data.get("prompt") or "")):
+  prompt = str(data.get("prompt") or "")
+  if NOT_THE_OWNER.fullmatch(prompt) or ROOM_MESSAGES.fullmatch(prompt):
     return 0
   path = directory() / session
   try:
@@ -54,7 +62,7 @@ def mark(data: dict) -> int:
   except OSError:
     return 0
   try:
-    if LAND_E2E.fullmatch(str(data.get("prompt") or "")):
+    if LAND_E2E.fullmatch(prompt):
       path.parent.mkdir(parents=True, exist_ok=True)
       path.touch()
   except Exception:

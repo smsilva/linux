@@ -220,6 +220,11 @@
           },
           {
             "type": "command",
+            "command": "\"${HOME}/.scripts/claude-guard-permission-prompt\"",
+            "timeout": 10
+          },
+          {
+            "type": "command",
             "command": "\"${HOME}/.scripts/claude-guard-foreground\"",
             "timeout": 10
           },

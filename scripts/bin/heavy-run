@@ -129,7 +129,7 @@ CLASSES = (
 # stands for CORES_PER_SLOT. A scene counts as one: its cluster used 0.2 to 5.4 cores, the most only while it starts
 # (measured on 2026-12-23, getnereus/nereus#3840).
 HEAVY_WEIGHT = 2
-HEAVY = re.compile(r"\bmake\b(?:\s+\S+)*?\s+(?:test|checks|test-integration-browser)(?![\w-])")
+HEAVY = re.compile(r"\bmake\b(?:\s+\S+)*?\s+(?:test|checks|test-integration-browser(?:-full)?)(?![\w-])")
 # What a grant reserves of memory, by class, in GiB: a slot is granted only while MemAvailable, less the reservations of
 # the slots granted in the last RESERVE_MINUTES and less its own, stays at MEMORY_FLOOR percent of MemTotal or more. A
 # scene's cluster reached 3.3 GiB in its first 2 minutes on 2026-12-07 and kept growing; by RESERVE_MINUTES a run's use

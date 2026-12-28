@@ -51,15 +51,25 @@ An item that waits never stops the run: write it down with a recommendation, tak
 
 ## 5. The limits
 
-Read all three before each round of subagents: `claude-usage-5h`, then `~/.local/state/claude-status-line/weekly.json`, then `heavy-run --status`. They speak of this account and this machine alone, and so does each decision in the table: another coordinator reads its own.
+Read all three before each round of subagents: `claude-usage-5h`, then `claude-usage-weekly --log "before: <what>"`, then `heavy-run --status`. They speak of this account and this machine alone, and so does each decision in the table: another coordinator reads its own.
 
 | Reading | Do |
 |---|---|
-| 5-hour forecast up to 85% | open implementers, up to five |
+| 5-hour forecast up to 85% | open implementers, as many as the week's line allows |
 | Five or more test runs waiting for a slot (`heavy-run --status`) | open none, whatever the limits say: finish what is in line |
 | 5-hour forecast above 85% | open none; let the running ones end; merge, test, write |
+| Week, 6 points or more left under today's goal | up to two implementers |
+| Week, 3 to 5 points left | one |
+| Week, 1 or 2 points left | open none, no new issue, no new review: let the running ones end, merge, save the session prompt |
+| Week, no point left | the same, then pause: `claude-usage-weekly --wait` in the background, which spends no token and ends when there is room |
 | Weekly at 90% or more | open none; keep the rest for merges, the deploy and the owner |
 | Either one exhausted | save the session prompt, schedule the wake-up for just after its reset, go on then |
+
+The week's lines (owner, 2026-12-28) spread the quota to the reset: a day's goal is cumulative, so what a light day leaves goes to the next ones. The strictest line wins.
+
+- Run `claude-usage-weekly --log "after: <what>"` when a round ends: the two lines give its cost, which the cuts of 6 and 3 points, a first guess, are tuned with.
+- The owner's reserve, 0 points unless they set it, is a number in `~/.config/claude-usage/weekly-reserve`, on this machine and in no repository. Only the owner changes it.
+- The owner's order may lift the goal for this run ("pode passar da meta", the day before the reset): write it in the order. The 90% line and the 5-hour ones stay.
 
 ## 6. More than one account or machine
 

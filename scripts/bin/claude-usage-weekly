@@ -1,0 +1,195 @@
+#!/bin/bash
+this_script_path="$(realpath "${0}")"
+this_script_name="${this_script_path##*/}"
+this_script_directory="${this_script_path%/*}"
+
+PATH="${this_script_directory}:${PATH}"
+
+state_directory="${XDG_STATE_HOME:-${HOME}/.local/state}/claude-status-line"
+cache_file="${state_directory}/weekly.json"
+log_file="${state_directory}/weekly-rounds.log"
+lock_file="${state_directory}/weekly-wait.lock"
+reserve_file="${XDG_CONFIG_HOME:-${HOME}/.config}/claude-usage/weekly-reserve"
+maximum_age_seconds=900
+maximum_failures=3
+
+show_usage() {
+  cat <<EOF
+
+  Says how much of the weekly Claude quota is left under today's goal (from
+  claude-usage-plan --today-goal), and how many implementers (subagents that
+  write code) fit in it:
+
+    points left   implementers
+    6 or more     2
+    3 to 5        1
+    1 or 2        0, only finish, merge and save the session prompt
+    0 or less     0, pause until there is room: --wait
+    any, with 90% of the quota used: 0
+
+  Prints one line, such as:
+    weekly: 57% used, goal 59%, reserve 0, 2 left: 0 implementers
+
+  The owner's reserve, points of each day kept for them, is the number in
+  ${reserve_file}
+  (0 without the file). It is read at each run, so a change is worth at once.
+
+    Exit codes:
+
+      0  at least one implementer fits
+      1  none fits
+      2  no reading, older than $((maximum_age_seconds / 60)) minutes, or its reset already passed; with
+         --wait, no goal in ${maximum_failures} looks one after the other
+      3  an invalid option or reserve; with --wait, another one waits already
+
+    Options:
+
+      -h,  --help            Show this help
+      -w,  --wait            Look again every hour, with no token spent, and end
+                             with 0 when an implementer fits or the window reset.
+                             An old reading counts: no session is there to
+                             refresh it, and the goal goes up at midnight
+      -e,  --every <seconds> Time between two looks of --wait (default: 3600)
+      -l,  --log <note>      Also write the line and the note in
+                             ${log_file},
+                             before and after each round, to measure its cost
+
+    Examples:
+
+      ${this_script_name}
+
+      ${this_script_name} --log "before: two implementers"
+
+      ${this_script_name} --wait
+
+      mkdir --parents ${reserve_file%/*} && echo 3 > ${reserve_file}
+
+EOF
+}
+
+fail() {
+  echo "${1}" >&2
+  exit 3
+}
+
+every=3600
+
+while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
+  case "${1}" in
+    -h | --help )
+      show_usage
+      exit 1
+      ;;
+
+    -w | --wait )
+      wait=true
+      ;;
+
+    -e | --every )
+      shift
+      every="${1}"
+      ;;
+
+    -l | --log )
+      shift
+      note="${1}"
+      [[ -n "${note}" ]] || fail "--log needs a note"
+      ;;
+
+    * )
+      echo "Invalid option: ${1}" >&2
+      show_usage >&2
+      exit 3
+      ;;
+
+  esac
+  shift
+done
+
+[[ "${every}" =~ ^[1-9][0-9]*$ ]] || fail "--every must be seconds: '${every}'"
+
+# One look: sets line and verdict (fits, none, stale, reset or unread)
+look() {
+  local reading used resets_at saved_at now goal reserve left implementers
+
+  verdict=unread
+  line="weekly: no reading (the status line has not saved one)"
+  reading=$(jq --raw-output '[(.used_percentage | ceil), .resets_at, (.saved_at // 0)] | @tsv' "${cache_file}" 2>/dev/null) || return
+  read -r used resets_at saved_at <<< "${reading}"
+  [[ "${used}" =~ ^[0-9]+$ && "${resets_at}" =~ ^[0-9]+$ && "${saved_at}" =~ ^[0-9]+$ ]] || return
+
+  now=$(date +%s)
+  if (( resets_at <= now )); then
+    verdict=reset
+    line="weekly: the window reset at $(date --date "@${resets_at}" '+%a %H:%M'), no reading since"
+    return
+  fi
+
+  goal=$(claude-usage-plan --today-goal 2>/dev/null)
+  goal="${goal//[^0-9]/}"
+  if [[ -z "${goal}" ]]; then
+    line="weekly: ${used}% used, no goal (claude-usage-plan --today-goal gave none)"
+    return
+  fi
+
+  reserve=0
+  [[ -f "${reserve_file}" ]] && reserve=$(tr --delete '[:space:]' < "${reserve_file}")
+  [[ "${reserve}" =~ ^[0-9]{1,2}$ ]] || fail "The reserve in ${reserve_file} must be a number of points, 0 to 99: '${reserve}'"
+
+  left=$(( goal - used - 10#${reserve} ))
+  implementers=0
+  (( left >= 3 )) && implementers=1
+  (( left >= 6 )) && implementers=2
+  (( used >= 90 )) && implementers=0
+
+  line="weekly: ${used}% used, goal ${goal}%, reserve $(( 10#${reserve} )), ${left} left: ${implementers} implementer$( (( implementers == 1 )) || echo s)"
+  verdict=none
+  (( implementers > 0 )) && verdict=fits
+
+  if (( now - saved_at > maximum_age_seconds )); then
+    line+=" (read at $(date --date "@${saved_at}" '+%a %H:%M'))"
+    [[ "${wait}" == true ]] || verdict=stale
+  fi
+}
+
+say() {
+  echo "${line}"
+  if [[ -n "${note}" ]]; then
+    mkdir --parents "${state_directory}"
+    echo "$(date '+%F %H:%M') ${line} | ${note}" >> "${log_file}"
+  fi
+}
+
+if [[ "${wait}" != true ]]; then
+  look
+  say
+  case "${verdict}" in
+    fits ) exit 0 ;;
+    none ) exit 1 ;;
+    * ) exit 2 ;;
+  esac
+fi
+
+mkdir --parents "${state_directory}"
+exec 9> "${lock_file}"
+flock --nonblock 9 || fail "Another ${this_script_name} --wait runs on this machine already"
+
+failures=0
+while true; do
+  look
+  echo "$(date '+%a %d/%m %H:%M') ${line}"
+  case "${verdict}" in
+    fits | reset )
+      say > /dev/null
+      exit 0
+      ;;
+    unread )
+      failures=$((failures + 1))
+      (( failures >= maximum_failures )) && exit 2
+      ;;
+    * )
+      failures=0
+      ;;
+  esac
+  sleep "${every}" 9>&-
+done

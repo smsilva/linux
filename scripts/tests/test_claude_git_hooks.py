@@ -160,6 +160,22 @@ class ClaudeGitHooks(unittest.TestCase):
           self.assertIn("commit-msg args=", self.own_log())
           self.assertEqual(self.commits(place), before)
 
+  def test_private_data_staged_in_the_versioned_settings_is_refused_and_not_printed(self):
+    _, worktree = self.repository()
+    (worktree / "scripts" / "bin").mkdir(parents=True)
+    (worktree / "scripts" / "bin" / "claude-settings-sync").symlink_to(BIN / "claude-settings-sync")
+    settings = worktree / "claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"env": {"TOOL_ENDPOINT": "do-not-print"}}))
+    refused = self.bash("git add claude && git commit --quiet --message settings", worktree)
+    self.assertNotEqual(refused.returncode, 0)
+    self.assertIn("env.TOOL_ENDPOINT", refused.stderr)
+    self.assertNotIn("do-not-print", refused.stdout + refused.stderr)
+    # what counts is what is staged, not the file
+    settings.write_text(json.dumps({"theme": "dark"}))
+    self.assertNotEqual(self.bash("git commit --quiet --message settings", worktree).returncode, 0)
+    self.ok("git add claude && git commit --quiet --message settings", worktree)
+
   def test_the_exit_code_of_the_own_hook_is_kept(self):
     main, worktree = self.repository()
     self.own_hooks(main, worktree, False, "commit-msg")

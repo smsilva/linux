@@ -6,7 +6,8 @@
 # 1. Our core.hooksPath entry leaves the environment, any other GIT_CONFIG_* entry stays: git finds the repository's
 #    own hooks folder, and what its hook starts sees the same git configuration as in the owner's shell.
 # 2. pre-commit and pre-merge-commit are refused in a main clone (claude-guard-main-clone --commit-hook).
-# 3. The repository's own hook of the same name runs, with its arguments, stdin and exit code.
+# 3. pre-commit in the repository that has claude-settings-sync: a claude/settings.json with private data is refused.
+# 4. The repository's own hook of the same name runs, with its arguments, stdin and exit code.
 #
 # A hook name without a link here silently stops running in the sessions. Two are left out on purpose
 # (scripts/tests/test_claude_git_hooks.py holds the list):
@@ -49,6 +50,11 @@ if [[ "${name}" == "pre-commit" || "${name}" == "pre-merge-commit" ]]; then
       exit 1
     fi
   fi
+fi
+
+# The public repository of claude/settings.json: what is staged there passes claude-settings-sync guard
+if [[ "${name}" == "pre-commit" && -x scripts/bin/claude-settings-sync ]] && ! git diff --cached --quiet -- claude/settings.json; then
+  git show :claude/settings.json | scripts/bin/claude-settings-sync guard --source /dev/stdin || exit 1
 fi
 
 hooks="$(git rev-parse --git-path hooks 2> /dev/null)" || exit 0

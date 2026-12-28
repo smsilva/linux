@@ -382,6 +382,16 @@ hand_over() {
   type_line "${prompt_line}"
 }
 
+# With no live session to watch, nothing proves which session left the prompt: it is named, never followed on its own
+name_the_prompt_left() {
+  local prompts="${1}"
+  local left="${prompts}.md"
+
+  [[ -s "${left}" ]] || left="$(sed --quiet 's/^archive=//p' "${prompts}.ended" 2> /dev/null)"
+  [[ -s "${left}" ]] || return 0
+  prompt_line="You are back, restarted by claude-room-rejoin, but no live session of ${agent} was found to end, so it is not proved that your last session left this prompt, saved $(date --reference "${left}" '+%F %H:%M'): ${left}. Read it, tell the owner, and ask before following it."
+}
+
 # Waits for the agent's session to end, ending it when asked, and sets prompt_line to what the new one is told
 wait_for_the_end() {
   local deadline=$(( SECONDS + wait_seconds ))
@@ -417,7 +427,7 @@ wait_for_the_end() {
       fi
     fi
     if [[ "${pid}" != "${first_pid}" ]]; then
-      [[ "${asked}" == "true" ]] && fall_back "the name ${agent} was taken by another session" unnamed
+      [[ "${asked}" == "true" ]] && fall_back "the name ${agent} was taken by another session (${session_id}, pid ${pid})" unnamed
       fail "another session took the name ${agent}: nothing started"
     fi
     (( SECONDS < deadline )) || fail "the session of ${agent} did not end in ${wait_seconds}s: nothing started"
@@ -447,7 +457,11 @@ wait_for_the_end() {
 
   # What session-prompt's SessionEnd hook records for this very session: it runs beside the hook that frees the name, so
   # its record may come later
-  [[ -n "${last_session_id}" && "${saved}" != "0" ]] || return 0
+  if [[ -z "${last_session_id}" ]]; then
+    name_the_prompt_left "${prompts}"
+    return 0
+  fi
+  [[ "${saved}" != "0" ]] || return 0
   for (( tries = 0; tries < 10; tries++ )); do
     grep --quiet --line-regexp --fixed-strings "session_id=${last_session_id}" "${prompts}.ended" 2> /dev/null && break
     sleep 1
@@ -487,6 +501,7 @@ fall_back() {
 
 run_inside() {
   local helper
+  local refusal
   local code
 
   state_directory="$(mktemp --directory)"
@@ -496,8 +511,9 @@ run_inside() {
   wait_for_the_end
 
   # The new session's hook takes the reservation over from this process, its ancestor
-  agent-name acquire --session-id "launcher-${$}" --pid "${$}" --name "${agent}" --exact > /dev/null \
-    || fall_back "the name ${agent} was taken by another session" unnamed
+  # The reason is what agent-name says: a session that holds the name, or a failure of its own
+  refusal="$(agent-name acquire --session-id "launcher-${$}" --pid "${$}" --name "${agent}" --exact 2>&1 > /dev/null)" \
+    || fall_back "the name ${agent} was not taken: $(one_line "${refusal:-agent-name gave no reason}")" unnamed
   # agent-name leaves a window named by hand alone, and <agent>-rejoin counts as one: the name is given here
   tmux rename-window -t "${TMUX_PANE}" "${agent}"
 

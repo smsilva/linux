@@ -1,0 +1,12 @@
+[Unit]
+Description=nereus-nightly: run make nightly of Nereus on origin/main and send each result to the data reef
+Documentation=file://%h/git/linux/scripts/utilities/nereus-nightly/README.md
+
+[Service]
+Type=oneshot
+# A unit reads no .bashrc: the PATH of the tools, and where scripts/checks/checks sends each run (getnereus/nereus#3689).
+Environment=PATH=%h/git/linux/scripts/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=NEREUS_CHECKS_SEND=http://localhost:8080/v1/data/products/nereus-checks
+Environment=AGENT_NAME=nightly
+ExecStart=%h/git/getnereus/nereus/scripts/checks/nightly
+Nice=10

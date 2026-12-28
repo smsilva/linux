@@ -255,6 +255,15 @@
             "async": true
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/silvios/.local/bin/nereus rooms pull",
+            "timeout": 15
+          }
+        ]
       }
     ],
     "Notification": [
@@ -264,6 +273,18 @@
             "type": "command",
             "command": "\"${HOME}/.scripts/agent-status\" hook",
             "async": true
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/silvios/.local/bin/nereus rooms pull",
+            "timeout": 15
           }
         ]
       }

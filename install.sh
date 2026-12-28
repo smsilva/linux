@@ -35,9 +35,9 @@ if [[ ! -e "${claude_global_md_file}" ]]; then
   ln --symbolic "${PWD}/claude/CLAUDE.md" "${claude_global_md_file}" &> /dev/null
 fi
 
-# A plain file of this machine, never a link (claude/settings-sync/README.md): it keeps what only this machine holds
-# (the machine's own env) and gets the repository's entries it lacks
-if [[ -L "${claude_settings_file}" ]]; then
+# A plain file, which keeps what only this machine holds (its own env) and gets the repository's entries it lacks, but on
+# a machine where `claude-settings-sync link` was run (claude/settings-sync/README.md)
+if [[ -L "${claude_settings_file}" && ! -e "${XDG_STATE_HOME:-${HOME}/.local/state}/claude-settings-sync/linked" ]]; then
   cp --remove-destination "$(realpath "${claude_settings_file}")" "${claude_settings_file}"
 fi
 

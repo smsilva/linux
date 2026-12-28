@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """claude-settings-sync: bring into ~/.claude/settings.json what the repository's claude/settings.json has and it lacks.
 
-~/.claude/settings.json is a plain file of this machine, not a link: Claude Code replaces a link with a file when it
-saves a setting, and tools installed on the machine write their own env into it, which a link would carry into this
-public repository. The repository's file stays the versioned source of the hooks, permissions and the rest;
-this script adds what it has to the live file, never removing or changing what only the live file holds.
+On most machines ~/.claude/settings.json is a plain file: tools installed there write their own env into it, which a link
+would carry into this public repository. The repository's file is the versioned source of the hooks, permissions and the
+rest; `sync` adds what it has to the live file, never removing or changing what only the live file holds.
+
+On the owner's personal machine it is a link to the repository's file (`link`). Claude Code replaces a link with a file
+when it saves a setting, so the SessionStart hook puts the link back, or says what the plain file holds that the
+repository lacks. `guard` keeps private data out of the versioned file.
 
 Commands:
 
@@ -12,7 +15,13 @@ Commands:
          exit 1 when one is missing.
   sync   add the missing entries to the live file, after a backup next to it (settings.json.bak-<time>);
          --overwrite also takes the repository's value where they differ.
-  hook   (Claude Code SessionStart hook) one line, to the owner and the session, when an entry is missing.
+  hook   (Claude Code SessionStart hook) one line, to the owner and the session, when an entry is missing, a link could
+         not be put back, or the versioned file holds what guard refuses or a change nobody committed.
+  link   make the live file a link to the repository's, after a backup, and remember it for this machine; refused while
+         the live file holds an entry or a value the repository's lacks.
+  unlink make it a plain file again, with the same content.
+  guard  refuse, by its place and never its value, what must not be in the public file: an env name outside the list in
+         this script, an e-mail, a token or a private key, a name such as password or apiKeyHelper, a URL not on github.com.
 
 Options:
 
@@ -31,6 +40,7 @@ Examples:
   claude-settings-sync check
   claude-settings-sync sync
   claude-settings-sync sync --overwrite
+  claude-settings-sync link
 """
 
 import argparse
@@ -38,7 +48,9 @@ import copy
 import json
 import os
 import pathlib
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -46,6 +58,19 @@ import time
 REPOSITORY = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_SOURCE = REPOSITORY / "claude" / "settings.json"
 DEFAULT_TARGET = pathlib.Path.home() / ".claude" / "settings.json"
+# There on a machine whose live file is a link
+LINKED = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state") / "claude-settings-sync" / "linked"
+
+# The names of env the versioned file may hold: a new one is added here on purpose, never by a tool that wrote to the link
+ENV_NAMES = {"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"}
+PRIVATE_NAME = re.compile(r"token|secret|passw|credential|api_?key|private_?key|authorization|headers?$|auth_?refresh", re.IGNORECASE)
+PRIVATE_VALUES = (
+  ("an e-mail", re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")),
+  ("a token", re.compile(r"\b(sk-|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA|eyJ|AIza)[\w-]{8,}|\bBearer\s+\S+")),
+  ("a private key", re.compile(r"-----BEGIN ")),
+  ("a long random text", re.compile(r"\b(?=\w*\d)(?=\w*[A-Za-z])\w{32,}\b")),
+  ("a URL not on github.com", re.compile(r"\bhttps?://(?!github\.com/)", re.IGNORECASE)),
+)
 
 
 def hook_key(hook):
@@ -124,15 +149,18 @@ def compare(source_path, target_path, overwrite=False):
   return merged, missing, different
 
 
+def back_up(content, beside):
+  backup = beside.with_name(f"{beside.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+  shutil.copy2(content, backup)
+  os.chmod(backup, 0o600)
+  return backup
+
+
 def write(target_path, merged):
   """Backs the live file up next to it, then replaces its content, keeping it readable by the owner only."""
   real = target_path.resolve()
   real.parent.mkdir(parents=True, exist_ok=True)
-  backup = None
-  if real.exists():
-    backup = real.with_name(f"{real.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
-    shutil.copy2(real, backup)
-    os.chmod(backup, 0o600)
+  backup = back_up(real, real) if real.exists() else None
   descriptor, temporary = tempfile.mkstemp(dir=real.parent, prefix=f".{real.name}.")
   with os.fdopen(descriptor, "w") as file:
     json.dump(merged, file, indent=2)
@@ -140,6 +168,82 @@ def write(target_path, merged):
   os.chmod(temporary, 0o600)
   os.replace(temporary, real)
   return backup
+
+
+def private_data(value, path=""):
+  """The places in value that hold what must not be public, each with why; never the value itself."""
+  found = []
+  if isinstance(value, dict):
+    for key, child in value.items():
+      place = f"{path}.{key}" if path else key
+      if path == "env" and key not in ENV_NAMES:
+        found.append(f"{place}: a name of env outside the list")
+      elif PRIVATE_NAME.search(key):
+        found.append(f"{place}: a name of private data")
+      found += private_data(child, place)
+  elif isinstance(value, list):
+    for index, child in enumerate(value):
+      found += private_data(child, f"{path}[{index}]")
+  elif isinstance(value, str):
+    found += [f"{path}: {why}" for why, pattern in PRIVATE_VALUES if pattern.search(value)]
+  return found
+
+
+def only_live(arguments):
+  """What the live file holds and the repository's lacks, or holds with another value."""
+  if not arguments.target.exists():
+    return []
+  _, missing, different = compare(arguments.target, arguments.source)
+  return missing + different
+
+
+def is_linked(arguments):
+  return arguments.target.is_symlink() and arguments.target.resolve() == arguments.source.resolve()
+
+
+def put_link(arguments):
+  arguments.target.parent.mkdir(parents=True, exist_ok=True)
+  temporary = arguments.target.with_name(f".{arguments.target.name}.link-{os.getpid()}")
+  temporary.symlink_to(arguments.source.resolve())
+  os.replace(temporary, arguments.target)
+
+
+def command_guard(arguments):
+  found = private_data(load(arguments.source))
+  for entry in found:
+    print(f"private  {entry}", file=sys.stderr)
+  return 1 if found else 0
+
+
+def command_link(arguments):
+  if command_guard(arguments):
+    return 1
+  if not is_linked(arguments):
+    extra = only_live(arguments)
+    if extra:
+      for entry in extra:
+        print(f"only live  {entry}", file=sys.stderr)
+      print(f"not linked: bring these into {arguments.source}, or take them out of {arguments.target}", file=sys.stderr)
+      return 1
+    if arguments.target.exists():
+      print(f"backup: {back_up(arguments.target.resolve(), arguments.target)}")
+    put_link(arguments)
+  LINKED.parent.mkdir(parents=True, exist_ok=True)
+  LINKED.touch()
+  print(f"{arguments.target} is a link to {arguments.source.resolve()}")
+  return 0
+
+
+def command_unlink(arguments):
+  LINKED.unlink(missing_ok=True)
+  if arguments.target.is_symlink():
+    content = arguments.target.read_text()
+    temporary = arguments.target.with_name(f".{arguments.target.name}.plain-{os.getpid()}")
+    temporary.touch(mode=0o600)
+    temporary.write_text(content)
+    os.replace(temporary, arguments.target)
+  print(f"{arguments.target} is a file of this machine")
+  return 0
 
 
 def command_check(arguments):
@@ -175,25 +279,49 @@ def command_hook(arguments):
   if not sys.stdin.isatty():
     sys.stdin.read()  # the hook's input, not needed
   try:
-    _, missing, _ = compare(arguments.source, arguments.target)
+    messages = warnings(arguments)
   except (OSError, ValueError) as error:
-    message = f"claude-settings-sync: could not compare {arguments.target} with {arguments.source}: {error}"
-  else:
-    if not missing:
-      return 0
-    message = f"{len(missing)} entr{'y' if len(missing) == 1 else 'ies'} of claude/settings.json missing from {arguments.target} (hooks among them do not run): claude-settings-sync sync"
-  print(json.dumps({"systemMessage": message, "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": message}}))
+    messages = [f"could not compare {arguments.target} with {arguments.source}: {error}"]
+  if messages:
+    message = "claude-settings-sync: " + "; ".join(messages)
+    print(json.dumps({"systemMessage": message, "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": message}}))
   return 0
+
+
+def warnings(arguments):
+  messages = []
+  private = private_data(load(arguments.source))
+  if private:
+    messages.append(f"claude/settings.json holds what must not be public, do not commit it ({', '.join(private)})")
+  if LINKED.exists():
+    if not is_linked(arguments):
+      extra = only_live(arguments)
+      if extra:
+        return [*messages, f"{arguments.target} is no longer a link and holds what the repository lacks ({', '.join(extra)}): bring it into claude/settings.json, then claude-settings-sync link"]
+      put_link(arguments)
+    if uncommitted(arguments.source):
+      messages.append("claude/settings.json has a change nobody committed, made through the link: commit it from a worktree or undo it, since git pull may refuse")
+    return messages
+  _, missing, _ = compare(arguments.source, arguments.target)
+  if missing:
+    messages.append(f"{len(missing)} entr{'y' if len(missing) == 1 else 'ies'} of claude/settings.json missing from {arguments.target} (hooks among them do not run): claude-settings-sync sync")
+  return messages
+
+
+def uncommitted(path):
+  real = path.resolve()
+  changed = subprocess.run(["git", "-C", str(real.parent), "status", "--porcelain", "--", real.name], capture_output=True, text=True)
+  return changed.returncode == 0 and bool(changed.stdout)
 
 
 def main():
   parser = argparse.ArgumentParser(prog="claude-settings-sync", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, add_help=True)
-  parser.add_argument("command", choices=["check", "sync", "hook"])
+  parser.add_argument("command", choices=["check", "sync", "hook", "link", "unlink", "guard"])
   parser.add_argument("--source", type=pathlib.Path, default=pathlib.Path(os.environ.get("CLAUDE_SETTINGS_SYNC_SOURCE", DEFAULT_SOURCE)))
   parser.add_argument("--target", type=pathlib.Path, default=pathlib.Path(os.environ.get("CLAUDE_SETTINGS_SYNC_TARGET", DEFAULT_TARGET)))
   parser.add_argument("--overwrite", action="store_true")
   arguments = parser.parse_args()
-  return {"check": command_check, "sync": command_sync, "hook": command_hook}[arguments.command](arguments)
+  return {"check": command_check, "sync": command_sync, "hook": command_hook, "link": command_link, "unlink": command_unlink, "guard": command_guard}[arguments.command](arguments)
 
 
 if __name__ == "__main__":

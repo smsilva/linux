@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Says in one line what this account and this machine have left, for the coordinator on the other account.
+
+  state ellie 11:33 | room for 2 | week 6% of 13% today, resets Mon 04/01 01:00 | 5h 3%, resets 16:20 | slots 2 of 4 free, 0 waiting | working | next by 13:33
+
+"room for" is the number of implementers the strictest of the limits allows: the week's (claude-usage-weekly), none
+with the 5-hour forecast above 85%, none with 5 test runs or more in line.
+
+With --saving-until, the line says that the agent opens nothing new until then, and one more line per branch says what
+happens to it. A branch is named only when GitHub has its last commit: one that is not pushed, or pushed at another
+commit, is refused, and nothing is posted.
+
+  give feat/123-x@1a2b3c4: test_y is red, the log is on the PR
+  keep fix/456-z@5d6e7f8
+
+--wait is the alarm clock of a paused session: run it in the session's background. It spends no token, and ends when the
+5-hour window and the week have room again, which gives the idle session a turn. It reads no message of the room.
+
+Exit codes: 0 done; 1 with --wait, no reading; 2 a wrong option; 3 a branch refused; 4 the room refused the post.
+"""
+import argparse
+import datetime
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+
+FORECAST_MOST = 85
+LINE_MOST = 5
+OLD_SECONDS = 900
+UNREAD_MOST = 3
+HERE = pathlib.Path(__file__).resolve().parent
+STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local/state") / "claude-status-line"
+
+
+def run(*command: str) -> subprocess.CompletedProcess:
+  environment = {**os.environ, "PATH": f"{HERE}:{os.environ.get('PATH', '')}"}
+  try:
+    return subprocess.run(command, capture_output=True, text=True, env=environment, stdin=subprocess.DEVNULL)
+  except FileNotFoundError:
+    return subprocess.CompletedProcess(command, 127, "", f"{command[0]} is not installed")
+
+
+def saved(name: str) -> dict | None:
+  """A reading the status line saved, or None."""
+  try:
+    found = json.loads((STATE / name).read_text())
+    return found if isinstance(found["resets_at"], (int, float)) and isinstance(found["used_percentage"], (int, float)) else None
+  except (OSError, ValueError, KeyError, TypeError):
+    return None
+
+
+def at(moment: float, form: str = "%H:%M") -> str:
+  return datetime.datetime.fromtimestamp(moment).strftime(form)
+
+
+def old(reading: dict, now: float) -> str:
+  saved_at = reading.get("saved_at") or 0
+  return f" (read at {at(saved_at, '%a %H:%M')})" if now - saved_at > OLD_SECONDS else ""
+
+
+def week(now: float) -> tuple[int | None, str]:
+  """How many implementers fit in the week, None when unknown, and the words."""
+  reading = saved("weekly.json")
+  if reading is None:
+    return None, "week unread"
+  if reading["resets_at"] <= now:
+    return 2, "week just reset"
+  line = run("claude-usage-weekly").stdout
+  found = re.search(r"weekly: (\d+)% used, goal (\d+)%.*: (\d+) implementer", line)
+  if not found:
+    return None, "week unread"
+  return int(found[3]), f"week {found[1]}% of {found[2]}% today, resets {at(reading['resets_at'], '%a %d/%m %H:%M')}{old(reading, now)}"
+
+
+def window(now: float) -> tuple[bool | None, str]:
+  """Whether the 5-hour window has room, None when unknown, and the words."""
+  reading = saved("five-hour.json")
+  if reading is None:
+    return None, "5h unread"
+  if reading["resets_at"] <= now:
+    return True, "5h just reset"
+  forecast = reading.get("projection_percentage")
+  said = "" if forecast is None else f", forecast {round(forecast)}%"
+  full = reading["used_percentage"] >= 100 or (forecast is not None and forecast > FORECAST_MOST)
+  return not full, f"5h {round(reading['used_percentage'])}%{said}, resets {at(reading['resets_at'])}{old(reading, now)}"
+
+
+def slots() -> tuple[bool, str]:
+  """Whether the line of test runs is short, and the words."""
+  try:
+    found = json.loads(run("heavy-run", "--status", "--output", "json").stdout)
+    waiting = len(found["waiting"])
+    return waiting < LINE_MOST, f"slots {max(0, found['slots'] - found['held'])} of {found['slots']} free, {waiting} waiting"
+  except (ValueError, KeyError, TypeError):
+    return True, "slots unread"
+
+
+def branch_line(word: str, text: str) -> str:
+  """The line of a branch, `<name>` or `<name>=<why>`. SystemExit 3 when GitHub does not have its last commit."""
+  name, _, why = text.partition("=")
+  asked = run("git", "ls-remote", "origin", f"refs/heads/{name}")
+  if asked.returncode != 0:
+    refuse(f"origin did not answer about {name}: run this from the repository, with the network up")
+  remote = asked.stdout.split()[0] if asked.stdout.strip() else ""
+  local = run("git", "rev-parse", "--verify", "--quiet", f"refs/heads/{name}").stdout.strip()
+  if not remote:
+    refuse(f"{name} is not on origin: push it first")
+  if local and local != remote:
+    refuse(f"{name} is at {local[:9]} here and at {remote[:9]} on origin: push it, or fetch it, first")
+  return f"{word} {name}@{remote[:9]}" + (f": {' '.join(why.split())}" if why.strip() else "")
+
+
+def refuse(text: str) -> None:
+  print(f"claude-usage-state: {text}. Nothing was posted.", file=sys.stderr)
+  raise SystemExit(3)
+
+
+def agent() -> str:
+  return os.environ.get("AGENT_NAME") or run("agent-name").stdout.strip() or "unnamed"
+
+
+def state(options: argparse.Namespace, now: float) -> str:
+  fits, of_week = week(now)
+  has_room, of_window = window(now)
+  short_line, of_slots = slots()
+  open_now = 0 if has_room is False or not short_line or options.saving_until else fits
+  parts = [f"state {options.agent or agent()} {at(now)}", f"room for {'?' if open_now is None else open_now}", of_week, of_window, of_slots]
+  if options.fable_out:
+    parts.append("fable out")
+  parts.append(f"saving until {options.saving_until}" if options.saving_until else "working")
+  parts.append(f"next by {options.saving_until if options.saving_until else at(now + options.next_hours * 3600)}")
+  pieces = [branch_line("give", each) for each in options.give] + [branch_line("keep", each) for each in options.keep]
+  return "\n".join([" | ".join(parts), *pieces])
+
+
+def wait(every: int) -> int:
+  """Ends when both windows have room. An old reading counts: nobody is there to refresh it."""
+  unread = 0
+  while True:
+    now = time.time()
+    (fits, of_week), (has_room, of_window) = week(now), window(now)
+    print(f"{at(now, '%a %d/%m %H:%M')} {of_week} | {of_window}", flush=True)
+    if fits and has_room:
+      print("There is room again. Read the room, then fetch and compare each branch with the commit you announced, before touching one.")
+      return 0
+    unread = unread + 1 if fits is None or has_room is None else 0
+    if unread >= UNREAD_MOST:
+      return 1
+    time.sleep(every)
+
+
+def hours(text: str) -> float:
+  value = float(text)
+  if not 0 < value <= 24:
+    raise argparse.ArgumentTypeError("from 0 to 24")
+  return value
+
+
+def main() -> int:
+  parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+  parser.add_argument("--post", action="store_true", help="also post it to the repository's room on Triton, as this session's agent")
+  parser.add_argument("--room", help="the room (default: the repository's name)")
+  parser.add_argument("--agent", help="the agent's name (default: AGENT_NAME, else agent-name's)")
+  parser.add_argument("--next-hours", type=hours, default=2, metavar="HOURS", help="when the next state line comes at the latest (default: 2)")
+  parser.add_argument("--fable-out", action="store_true", help="say that this account's Fable limit is used up: no reading shows it")
+  parser.add_argument("--saving-until", metavar="WHEN", help='open nothing new until then, such as "16:20" or "Tue 00:00"')
+  parser.add_argument("--give", action="append", default=[], metavar="BRANCH[=WHY]", help="a pushed branch the other may take; repeatable, only with --saving-until")
+  parser.add_argument("--keep", action="append", default=[], metavar="BRANCH[=WHY]", help="a pushed branch this agent goes on with; repeatable, only with --saving-until")
+  parser.add_argument("--wait", action="store_true", help="end when the 5-hour window and the week have room again")
+  parser.add_argument("--every", type=int, default=60, metavar="SECONDS", help="time between two looks of --wait (default: 60)")
+  options = parser.parse_args()
+
+  if options.wait:
+    if options.post or options.saving_until or options.give or options.keep:
+      parser.error("--wait goes alone: post the state first")
+    if options.every < 1:
+      parser.error("--every must be 1 second or more")
+    return wait(options.every)
+  if (options.give or options.keep) and not options.saving_until:
+    parser.error("--give and --keep need --saving-until")
+
+  text = state(options, time.time())
+  print(text)
+  if options.post:
+    sent = run("nereus", "rooms", "post", text, "--kind", "note", *(["--room", options.room] if options.room else []))
+    if sent.returncode != 0:
+      print(f"claude-usage-state: the room did not take it: {(sent.stderr or sent.stdout).strip()[:300]}", file=sys.stderr)
+      return 4
+    print(sent.stdout.strip())
+  return 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())

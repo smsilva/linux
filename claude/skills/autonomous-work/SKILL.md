@@ -56,6 +56,7 @@ Read both before each round of subagents: `claude-usage-5h`, then `~/.local/stat
 | Reading | Do |
 |---|---|
 | 5-hour forecast up to 85% | open implementers, up to five |
+| Five or more test runs waiting for a slot (`heavy-run --status`) | open none, whatever the limits say: finish what is in line |
 | 5-hour forecast above 85% | open none; let the running ones end; merge, test, write |
 | Weekly at 90% or more | open none; keep the rest for merges, the deploy and the owner |
 | Either one exhausted | save the session prompt, schedule the wake-up for just after its reset, go on then |
@@ -72,10 +73,11 @@ Read both before each round of subagents: `claude-usage-5h`, then `~/.local/stat
 
 1. Gather reviewed pull requests; ten or more when there are, else go with what there is.
 2. **Trial first:** merge them all in one detached worktree and run there the whole check suite, the browser tests when a screen changed and the tests on a throwaway cluster when a controller or the API changed, before any label. The contract and end-to-end suites stay with the queue; the real tools stay with the owner. Most lost rounds came from a suite the trial had skipped.
-3. Compare each pull request's head with the tested commit, then label. Push nothing to a labelled branch.
-4. While a round runs, build the next batch; pause other heavy runs, since they fight for the same slots.
-5. A red round: read the failure, classify it (`claude/rules/fable.md`), fix the cause, start again without waiting for the other suites when the round is already lost.
-6. On the trunk: deploy when section 3 allows it, and prove it with an output only the new build gives.
+3. After each rebase, even one with no conflict, run the branch's own test files and the checks that take seconds before the push; the long suites wait for a slot after them.
+4. Compare each pull request's head with the tested commit, then label. Push nothing to a labelled branch.
+5. While a round runs, build the next batch; pause other heavy runs, since they fight for the same slots.
+6. A red round: read the failure, classify it (`claude/rules/fable.md`), fix the cause, start again without waiting for the other suites when the round is already lost.
+7. On the trunk: deploy when section 3 allows it, and prove it with an output only the new build gives.
 
 ## 8. Keep the owner informed
 

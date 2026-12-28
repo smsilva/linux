@@ -31,6 +31,8 @@ claude-peers
 - **When a claim ends:** after the merge, a hand-back or a dropped attempt, send a `[release]`.
 - **When a change breaks what another session builds on:** a renamed function, a moved file, a changed rule, send a `[note]` to the session holding the affected paths.
 
+- **When two accounts share the work:** the state line of `claude-usage-state --post` and the hand-over of a branch, by the `autonomous-work` skill, section 6.
+
 A session with nothing to share sends nothing: no greetings, no status every turn.
 
 ## The messages

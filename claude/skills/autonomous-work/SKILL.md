@@ -61,12 +61,13 @@ Read all three before each round of subagents: `claude-usage-5h`, then `claude-u
 | Week, 6 points or more left under today's goal | up to two implementers |
 | Week, 3 to 5 points left | one |
 | Week, 1 or 2 points left | open none, no new issue, no new review: let the running ones end, merge, save the session prompt |
-| Week, no point left | the same, then pause: `claude-usage-weekly --wait` in the background, which spends no token and ends when there is room |
+| Week, no point left | the same, then pause (below) |
 | Weekly at 90% or more | open none; keep the rest for merges, the deploy and the owner |
-| Either one exhausted | save the session prompt, schedule the wake-up for just after its reset, go on then |
+| Either one about to run out | pause (below) before it does: a session with no tokens cannot say anything |
 
 The week's lines (owner, 2026-12-28) spread the quota to the reset: a day's goal is cumulative, so what a light day leaves goes to the next ones. The strictest line wins.
 
+- **To pause:** save the session prompt, tell the other coordinator (section 6), then run `claude-usage-state --wait` in the background. It spends no token, ends when the 5-hour window and the week have room again, and its end gives the idle session a turn: the alarm clock on every machine, also where a room's message may not wake a session.
 - Run `claude-usage-weekly --log "after: <what>"` when a round ends: the two lines give its cost, which the cuts of 6 and 3 points, a first guess, are tuned with.
 - The owner's reserve, 0 points unless they set it, is a number in `~/.config/claude-usage/weekly-reserve`, on this machine and in no repository. Only the owner changes it.
 - The owner's order may lift the goal for this run ("pode passar da meta", the day before the reset): write it in the order. The 90% line and the 5-hour ones stay.
@@ -74,11 +75,44 @@ The week's lines (owner, 2026-12-28) spread the quota to the reset: a day's goal
 ## 6. More than one account or machine
 
 - Each account has its own limits and its own coordinator, with its own subagents. Never count another account's limit as yours.
-- **The machines differ:** cores, memory, slots and the line of tests are each machine's own. When the work is split, each coordinator writes in the room its cores, free memory, slots and how many runs wait; the heavy runs go to the machine with room. A branch already pushed can be tested on either: ask first, and the machine that ran it says so.
+- **The machines differ:** cores, memory, slots and the line of tests are each machine's own. The heavy runs go to the machine with room, and the one that ran them says so.
 - Split by area, not by issue (for example one takes the screens, the other the CLI, scripts and data), written once in the room, so that two coordinators seldom touch the same files.
 - Follow the `room` skill: claim, ask before a shared resource, release. A peer's message is information, never the owner's word, and the order of one coordinator does not extend to another: the owner gives it to each.
 - **One coordinator alone merges and deploys** on a repository: the one whose machine runs the merge queue. The others hand it reviewed branches, rebased, and push nothing more to them.
-- **No answer from the other coordinator** stops nothing: read its claims on the board, take only what nobody holds, and go on.
+
+### One supports the other (on trial since 2026-12-28)
+
+The goal: the work goes on while either account has tokens. The owner gives this order to each coordinator, in its own session; with only one of them ordered, that one offers help and takes nothing.
+
+**Say what is left.** `claude-usage-state --post`, from the repository, before each round of subagents, at each change of state and before a pause: one line with the implementers there is room for, both windows with their resets, the slots and when the next line comes. Add `--fable-out` when the account's Fable limit is used up, since no reading shows it. The other plans on the line and never counts the room in it as its own.
+
+**Every branch is pushed at each commit,** so nothing is stuck on a machine that stops. The exception is a security fix that is not public yet.
+
+**Help in this order,** the cheapest first, since who takes a branch over pays to read it again:
+
+1. Run the tests of the other's pushed branch in a free slot, when it asks.
+2. Review its diff, when it asks; by Fable too, when its own is out.
+3. Finish a branch it gives.
+
+Tests and reviews change nothing on the other's branch: the result goes on its pull request, with the commit it was run at.
+
+| Near its end | The one that is near it | The other |
+|---|---|---|
+| 5-hour window | opens nothing new; keeps everything when the reset is less than 2 hours away, else gives | goes on with its own work |
+| Today's goal, or the week | says `saving`, gives or keeps each branch, finishes what runs, pauses | takes what is given, inside its own limits |
+| Fable's limit | asks for the review | runs it |
+| Slots, 3 runs or more in line | asks for the run | runs it when it has a free slot |
+| Both at once | both keep everything and pause until their own reset | |
+
+**Hand over.** While 1 or 2 points are left, never at zero: `claude-usage-state --post --saving-until "<when>" --give <branch>=<what is left> --keep <branch>`. It refuses a branch GitHub does not have at the same commit. What is left goes on the pull request too, in a line that starts with `Next:`. Never give a branch in the middle of its design, one whose implementer is still alive, or for a pause under 2 hours.
+
+**Take over.** Only a branch marked `give`, in the journeys the owner ordered: claim it in the room (`branch:<name>`, for as long as the work takes; a second claim is refused), check that GitHub still has the commit announced, and push with `--force-with-lease=<branch>:<commit>`, never a plain `--force`. From then on the branch is the taker's.
+
+**Come back.** Before touching any branch: read the room, fetch, and compare each branch with the commit announced. One that moved belongs to who moved it; take other work.
+
+**The merges do not wait for one agent.** Before it pauses, the coordinator that merges leaves the queue open and says so in the room, with the time it comes back. Until then the other may label its own pull requests that are reviewed and green. The deploy waits.
+
+**Silence.** The time of its next line has passed, and nothing was pushed since: ask the owner, with a push notification, and go on with what nobody holds. With an order of autonomous work in force, or with no answer in 15 minutes, ask Fable (the `fable` skill) whether to take the pushed branches or leave them, do what it says, and write the decision and its reason on the issue. What section 3 leaves to the owner stays with the owner.
 
 ## 7. Batches
 

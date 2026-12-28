@@ -295,12 +295,37 @@ class ClaudeRoomRejoin(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertIn(f"{self.archive} (STALE: ", self.typed()[-1])
 
-  def test_the_prompt_of_another_session_is_not_handed_over(self):
+  def test_with_no_live_session_the_archive_is_named_and_not_followed(self):
+    """The session ended before the script looked: which one left that prompt is not proved, so the owner is asked."""
+    (self.prompts / "enid.md").unlink()
     (self.prompts / "enid.ended").write_text(f"session_id=older\narchive={self.archive}\nstarted=1\n")
     result = self.run_script("--inside")
     self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("no live session of enid was found", self.typed()[-1])
+    self.assertIn(str(self.archive), self.typed()[-1])
+    self.assertNotIn("left no session prompt", self.typed()[-1])
+    self.assertNotIn("Follow the session prompt", self.typed()[-1])
+
+  def test_with_no_live_session_a_prompt_not_archived_is_named(self):
+    result = self.run_script("--inside")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("no live session of enid was found", self.typed()[-1])
+    self.assertIn(str(self.prompts / "enid.md"), self.typed()[-1])
+
+  def test_with_no_live_session_and_no_prompt_it_says_there_is_none(self):
+    (self.prompts / "enid.md").unlink()
+    result = self.run_script("--inside")
+    self.assertEqual(result.returncode, 0, result.stderr)
     self.assertIn("left no session prompt", self.typed()[-1])
-    self.assertNotIn(str(self.archive), self.typed()[-1])
+
+  def test_a_name_that_cannot_be_taken_says_who_holds_it(self):
+    """The script's own agent-name is the real one: a lock folder that cannot be made is a failure that is no other session."""
+    self.environment["AGENT_NAME_STATE_DIR"] = "/dev/null/names"
+    result = self.run_script("--inside")
+    started = self.starting("claude")
+    self.assertEqual(len(started), 1, result.stderr)
+    self.assertIn("agent-name: ", started[0])
+    self.assertNotIn("taken by another session", started[0])
 
   def test_a_prompt_whose_record_never_comes_is_said(self):
     self.environment["FAKE_NO_RECORD"] = "1"

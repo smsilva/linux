@@ -1,0 +1,10 @@
+[Unit]
+Description=nereus-nightly: every day at 02:00, the Nereus tests a merge round leaves out
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+# Two hours of tests: a night the machine was off is skipped, never made up for in the morning.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

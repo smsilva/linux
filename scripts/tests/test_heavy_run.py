@@ -258,7 +258,7 @@ class Decision(unittest.TestCase):
 
   def test_the_suites_that_keep_the_most_cores_busy_count_as_two_slots(self):
     weights = {
-      2: ("make test", "make checks", "make --no-print-directory test-integration-browser", "make -C nereus lint test", "sh -c 'make test'"),
+      2: ("make test", "make checks", "make --no-print-directory test-integration-browser", "make test-integration-browser-full", "make -C nereus lint test", "sh -c 'make test'"),
       1: ("make deck-test", "make test-integration-kube", "make test-contract", "make test-e2e-presentations", "uv run pytest", "make tests", None),
     }
     for expected, commands in weights.items():

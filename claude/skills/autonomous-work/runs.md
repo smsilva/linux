@@ -1,6 +1,6 @@
 # Runs
 
-One line per autonomous run, measured with `scripts/numbers` and the session's logs, so that the limits in the skill follow evidence. "Lost rounds" are rounds of the merge queue that ended red or were stopped.
+One line per autonomous run, measured with `scripts/numbers` and the session's logs, so that the limits in the skill follow evidence. "Lost rounds" are rounds of the merge queue that ended red or were stopped. With more than one machine or account, a limit, a slot or a line of tests is written with the machine it was read on, never added up.
 
 | Run | Hours | Coordinators | PRs merged | Issues closed / opened | Journeys moved | Batches green / rounds lost | Deploys | Subagents (one machine) | Weekly limit |
 |---|---|---|---|---|---|---|---|---|---|
@@ -15,6 +15,6 @@ One line per autonomous run, measured with `scripts/numbers` and the session's l
 - **2026-12-28:** a merge round of the short form cost as much to lose as to win: its three real reds were tests no branch had run (`scripts/checks/tests` and the browser file that lists every sheet), which `make static` leaves out. Before the label, search the whole tree for the callers and stand-ins of each changed signature, and for the tests that list what a branch adds (a module, a route, a sheet).
 - **2026-12-28:** an alert built as `log | grep -m1` stayed silent for 11 minutes, because `grep` buffers what it writes to a pipe, and another fired on a branch name that ended in "red". A wait is a script that polls the file, tried once on a line it must catch and on one it must not.
 - **2026-12-28:** two test clusters, a deploy, `make checks` and an agent's load test at once ran the machine out of memory for 10 minutes. A brief limits the copies of a test, not only the cores.
-- **2026-12-28:** the tests' slots were the bottleneck, not the subagents: one slot most of the night, eleven runs in line at the end, three changes unfinished with the 5-hour limit at 12%. Fewer implementers and shorter runs (the changed files whole, one case per function of the rest) deliver more than a fifth branch.
+- **2026-12-28:** on one of the two machines (aruru's, 8 cores), the tests' slots were the bottleneck, not the subagents: one slot most of the night, eleven runs in line at the end, three changes unfinished with the 5-hour limit at 12%. Fewer implementers and shorter runs (the changed files whole, one case per function of the rest) deliver more than a fifth branch.
 - **2026-12-28:** a branch waited an hour for `make static` and was red on a ratchet that takes seconds by itself: run the cheap checks bare first.
 - **2026-12-28:** a rebase with no conflict broke a branch's own test (a module it copies had a new import), found by the other coordinator's review after the push.

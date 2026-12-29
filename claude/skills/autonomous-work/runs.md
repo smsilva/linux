@@ -6,6 +6,7 @@ One line per autonomous run, measured with `scripts/numbers` and the session's l
 |---|---|---|---|---|---|---|---|---|---|
 | Nereus, 2026-12-25 21:58 to 2026-12-26 12:06 | 14 | 2, on two machines and two accounts | 58 | 41 / 29 | 5 | 5 / 5 | 5 | 61: 31 Opus, 22 Fable, 8 Sonnet | 52% at 00:00, 60% at 11:12 |
 | Nereus, the same run extended to 2026-12-28 09:00 (the row above is its first part) | 59 | 2, on two machines and two accounts | 180 | 132 / 139 | 9 | 26 / 11 | 25 | 188: 115 Opus, 55 Fable, 14 Sonnet, 4 Haiku | 5% at the end, after its reset on 2026-12-28 at 01:00 |
+| Nereus, 2026-12-29 10:40 to 20:04, four deliveries to finish and then a stop | 9.4 | 2, on two machines and two accounts | 17, 7 of them this coordinator's | 13 / 17 | 2 | 9 / 1 | on the other machine, not counted | 9: 4 Opus, 5 Fable (aruru's) | 66% at the end, the day's goal |
 
 ## What the runs taught
 
@@ -18,3 +19,6 @@ One line per autonomous run, measured with `scripts/numbers` and the session's l
 - **2026-12-28:** on one of the two machines (aruru's, 8 cores), the tests' slots were the bottleneck, not the subagents: one slot most of the night, eleven runs in line at the end, three changes unfinished with the 5-hour limit at 12%. Fewer implementers and shorter runs (the changed files whole, one case per function of the rest) deliver more than a fifth branch.
 - **2026-12-28:** a branch waited an hour for `make static` and was red on a ratchet that takes seconds by itself: run the cheap checks bare first.
 - **2026-12-28:** a rebase with no conflict broke a branch's own test (a module it copies had a new import), found by the other coordinator's review after the push.
+- **2026-12-29:** an end-to-end test with the real tools, run on the owner's word, found a bug that two reviews and every suite had missed: through the API a refusal carries no HTTP status, and the command looked at the status. When a change's proof is a test the queue does not run, say so and ask for it before the label; a test of a command also covers the way through the API, not only the direct one.
+- **2026-12-29:** that test was first refused by the machine (helm 3 where 4 is needed, a port held by an old container). Check what the test needs before asking for the owner's word.
+- **2026-12-29:** a red round came from a test already known to fail (a string the content policy refuses). The proof that the change was innocent was the same file, alone, at the same commit, with and without the fix: minutes, and the change went back with no edit.

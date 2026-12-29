@@ -17,7 +17,7 @@ show_tips() {
       ${this_script_name} -r, --resume <name-or-id>  resume that session
       ${this_script_name} -n, --name <name>          start it under that agent name; fails when the name is in use
       ${this_script_name} -t, --title <words>        show it as "<name>: <words>" in the Claude app (Remote Control only)
-      ${this_script_name} -R, --room [room]          start it connected to a Nereus room (default: the folder's git origin)
+      ${this_script_name} -j, --room [room]          start it connected to a Nereus room (default: the folder's git origin)
       ${this_script_name} -l, --local                start it with Remote Control off (AGENT_REMOTE=false: always off)
       ${this_script_name} -p, --print <prompt>       print the answer and exit (Remote Control off)
       ${this_script_name} -h, --help                 show this help
@@ -30,7 +30,7 @@ EOF
 # off for a machine or a folder, with no flag to remember. -n and --name are taken here too: the name is reserved with
 # agent-name before Claude Code starts, and the run fails when another session holds it. -t and --title are this
 # script's too: the Claude app shows the session as "<name>: <title>" (the --remote-control name), while the agent name,
-# the address other sessions use, stays one word; a /rename would change that address too. -R and --room are this
+# the address other sessions use, stays one word; a /rename would change that address too. -j and --room are this
 # script's as well: "nereus rooms join" opens Claude Code in place of this script, and takes no prompt nor option of its.
 remote="true"
 if [[ "${AGENT_REMOTE}" == "false" ]]; then
@@ -55,13 +55,13 @@ for argument in "${@}"; do
     continue
   fi
   # The room is optional: an option right after --room is not its name
-  if [[ ( "${previous}" == "-R" || "${previous}" == "--room" ) && "${argument}" != -* ]]; then
+  if [[ ( "${previous}" == "-j" || "${previous}" == "--room" ) && "${argument}" != -* ]]; then
     room="${argument}"
     previous=""
     continue
   fi
   previous="${argument}"
-  if [[ "${argument}" == "-R" || "${argument}" == "--room" ]]; then
+  if [[ "${argument}" == "-j" || "${argument}" == "--room" ]]; then
     in_room="true"
     continue
   fi

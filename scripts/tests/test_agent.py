@@ -85,7 +85,7 @@ class Agent(unittest.TestCase):
     self.assertNotIn("--remote-control", self.arguments())
 
   def test_room_opens_the_session_through_nereus(self):
-    for form in (["-R", "billing"], ["--room", "billing"], ["--room=billing"]):
+    for form in (["-j", "billing"], ["--room", "billing"], ["--room=billing"]):
       with self.subTest(form=form):
         result = self.run_agent(*form, "--name", "ishtar", "--title", "user onboarding")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -123,7 +123,7 @@ class Agent(unittest.TestCase):
     for option in ("-h", "--help"):
       result = self.run_agent(option)
       self.assertEqual(result.returncode, 0, result.stderr)
-      for forms in ("-c, --continue", "-r, --resume", "-n, --name", "-t, --title", "-R, --room", "-l, --local", "-p, --print",
+      for forms in ("-c, --continue", "-r, --resume", "-n, --name", "-t, --title", "-j, --room", "-l, --local", "-p, --print",
                     "-h, --help"):
         self.assertIn(f"agent {forms}", result.stderr)
       self.assertFalse(self.calls.exists())

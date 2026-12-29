@@ -22,6 +22,10 @@ class Agent(unittest.TestCase):
     # A fake claude records its arguments, one per line.
     (fake / "claude").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{self.calls}"\n')
     (fake / "claude").chmod(0o755)
+    # A fake nereus records its own, apart from claude's.
+    self.joins = root / "joins"
+    (fake / "nereus").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{self.joins}"\n')
+    (fake / "nereus").chmod(0o755)
     environment = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE", "AGENT_REMOTE")}
     self.environment = {**environment, "PATH": f"{fake}:{os.environ['PATH']}", "AGENT_TIP_CHANCE": "0",
                         "AGENT_NAME_STATE_DIR": str(root / "agent-names")}
@@ -80,11 +84,46 @@ class Agent(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertNotIn("--remote-control", self.arguments())
 
+  def test_room_opens_the_session_through_nereus(self):
+    for form in (["-R", "billing"], ["--room", "billing"], ["--room=billing"]):
+      with self.subTest(form=form):
+        result = self.run_agent(*form, "--name", "ishtar", "--title", "user onboarding")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.joins.read_text().splitlines(),
+                         ["rooms", "join", "billing", "--permission-mode", "bypassPermissions", "--name", "ishtar",
+                          "--title", "user onboarding"])
+        self.assertFalse(self.calls.exists())
+
+  def test_room_without_a_name_leaves_the_choice_to_nereus(self):
+    result = self.run_agent("--room", "--name", "ishtar")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.joins.read_text().splitlines(),
+                     ["rooms", "join", "--permission-mode", "bypassPermissions", "--name", "ishtar", "--title", "room"])
+
+  def test_room_without_a_title_keeps_remote_control_on(self):
+    room = "a-room-with-a-name-longer-than-a-title-can-be"
+    result = self.run_agent("--name", "ishtar", "--room", room)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.joins.read_text().splitlines()[-2:], ["--title", f"room {room}"[:40]])
+
+  def test_local_room_has_no_title(self):
+    result = self.run_agent("--room", "billing", "--local", "--title", "user onboarding")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertNotIn("--title", self.joins.read_text().splitlines())
+
+  def test_room_refuses_what_nereus_does_not_pass_on(self):
+    for extra in (["--continue"], ["--resume", "abc"], ["--print", "hi"], ["billing", "fix the bug"]):
+      with self.subTest(extra=extra):
+        result = self.run_agent("--room", *extra)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--room starts a new session", result.stderr)
+        self.assertFalse(self.joins.exists() or self.calls.exists())
+
   def test_help_shows_both_forms_of_every_option(self):
     for option in ("-h", "--help"):
       result = self.run_agent(option)
       self.assertEqual(result.returncode, 0, result.stderr)
-      for forms in ("-c, --continue", "-r, --resume", "-n, --name", "-t, --title", "-l, --local", "-p, --print",
+      for forms in ("-c, --continue", "-r, --resume", "-n, --name", "-t, --title", "-R, --room", "-l, --local", "-p, --print",
                     "-h, --help"):
         self.assertIn(f"agent {forms}", result.stderr)
       self.assertFalse(self.calls.exists())

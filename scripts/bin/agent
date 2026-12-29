@@ -17,6 +17,7 @@ show_tips() {
       ${this_script_name} -r, --resume <name-or-id>  resume that session
       ${this_script_name} -n, --name <name>          start it under that agent name; fails when the name is in use
       ${this_script_name} -t, --title <words>        show it as "<name>: <words>" in the Claude app (Remote Control only)
+      ${this_script_name} -R, --room [room]          start it connected to a Nereus room (default: the folder's git origin)
       ${this_script_name} -l, --local                start it with Remote Control off (AGENT_REMOTE=false: always off)
       ${this_script_name} -p, --print <prompt>       print the answer and exit (Remote Control off)
       ${this_script_name} -h, --help                 show this help
@@ -29,7 +30,8 @@ EOF
 # off for a machine or a folder, with no flag to remember. -n and --name are taken here too: the name is reserved with
 # agent-name before Claude Code starts, and the run fails when another session holds it. -t and --title are this
 # script's too: the Claude app shows the session as "<name>: <title>" (the --remote-control name), while the agent name,
-# the address other sessions use, stays one word; a /rename would change that address too.
+# the address other sessions use, stays one word; a /rename would change that address too. -R and --room are this
+# script's as well: "nereus rooms join" opens Claude Code in place of this script, and takes no prompt nor option of its.
 remote="true"
 if [[ "${AGENT_REMOTE}" == "false" ]]; then
   remote="false"
@@ -37,6 +39,8 @@ fi
 session_name=""
 requested_name=""
 title=""
+in_room="false"
+room=""
 previous=""
 arguments=()
 for argument in "${@}"; do
@@ -50,7 +54,22 @@ for argument in "${@}"; do
     previous=""
     continue
   fi
+  # The room is optional: an option right after --room is not its name
+  if [[ ( "${previous}" == "-R" || "${previous}" == "--room" ) && "${argument}" != -* ]]; then
+    room="${argument}"
+    previous=""
+    continue
+  fi
   previous="${argument}"
+  if [[ "${argument}" == "-R" || "${argument}" == "--room" ]]; then
+    in_room="true"
+    continue
+  fi
+  if [[ "${argument}" == --room=* ]]; then
+    in_room="true"
+    room="${argument#--room=}"
+    continue
+  fi
   if [[ "${argument}" == "-n" || "${argument}" == "--name" || "${argument}" == "-t" || "${argument}" == "--title" ]]; then
     continue
   fi
@@ -96,6 +115,17 @@ if [[ $# -eq 1 && "${1}" =~ ^(r|c|-resume|-continue|--r|--c|resume|continue|h|he
   exit 1
 fi
 
+if [[ "${in_room}" == "true" ]]; then
+  if [[ $# -gt 0 ]]; then
+    echo "${this_script_name}: --room starts a new session and takes only --name, --title and --local, not: ${*}" >&2
+    exit 1
+  fi
+  if ! command -v nereus > /dev/null; then
+    echo "${this_script_name}: --room needs the nereus CLI, which is not on the PATH" >&2
+    exit 1
+  fi
+fi
+
 if [[ "${tip_chance}" -gt 0 && $(( RANDOM % tip_chance )) -eq 0 ]]; then
   show_tips
 fi
@@ -131,11 +161,25 @@ if [[ "${remote}" == "true" ]]; then
   remote_options=(--remote-control ${remote_title:+"${remote_title}"})
 fi
 
-claude \
-  --permission-mode bypassPermissions \
-  "${name_options[@]}" \
-  "${@}" \
-  "${remote_options[@]}"
+if [[ "${in_room}" == "true" ]]; then
+  # Only a title turns Remote Control on in "nereus rooms join" (40 characters at most), so a run without one gets it
+  room_options=()
+  if [[ "${remote}" == "true" ]]; then
+    title="${title:-room${room:+ ${room}}}"
+    room_options=(--title "${title:0:40}")
+  fi
+  nereus rooms join \
+    ${room:+"${room}"} \
+    --permission-mode bypassPermissions \
+    "${name_options[@]}" \
+    "${room_options[@]}"
+else
+  claude \
+    --permission-mode bypassPermissions \
+    "${name_options[@]}" \
+    "${@}" \
+    "${remote_options[@]}"
+fi
 exit_code="${?}"
 
 # The SessionEnd hook frees the window; a claude that died without it leaves the window named: free it here,

@@ -12,7 +12,7 @@ Three modes:
 - UserPromptSubmit (no option): removes the session's mark first, then writes it again only when the whole prompt is
   one of the Deliver forms. Claude Code also submits prompts by itself, and says so in nothing but their text: a
   background task's <task-notification>, another session's <cross-session-message>, with or without the text Claude Code
-  puts around it, and a Triton room's <channel source="nereus-local" ...>. A prompt that is wholly such elements, in any
+  puts around it, and a Triton room's <channel source="nereus-local" ...>, or the name `nereus mcp local name` prints. A prompt that is wholly such elements, in any
   number and mix, neither writes nor removes the mark; one with any text outside them, with a closing tag missing, or
   with a tag of any of these elements inside a body, removes it. The owner's next message removes it. Any error leaves no
   mark (fail closed).
@@ -69,6 +69,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import time
 
@@ -118,16 +119,51 @@ PEER_CLOSING = (
 )
 PEER_MESSAGE = element("cross-session-message", r'(?: [\w-]+="[^"<>\r\n]*")+')
 # the prompts Claude Code submits by itself: the whole of one is these elements, in any number and mix
-NOT_THE_OWNER = re.compile(
-  r"(?s)\s*(?:(?:"
-  + "|".join((
-    element("task-notification", ""),
-    PEER_MESSAGE,
-    re.escape(PEER_OPENING) + PEER_MESSAGE + re.escape(PEER_CLOSING),
-    element("channel", r' source="nereus-local"(?: \w+="[^"<>\r\n]*")*'),
-  ))
-  + r")\s*)+"
-)
+# the room's server, by the name it has unless another was chosen; and what a chosen one may be, safe in a pattern
+CHANNEL_SERVER = "nereus-local"
+SERVER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+CHANNEL_SOURCE = re.compile(r'<channel source="([^"]*)"')
+
+
+def by_itself(servers: set[str]) -> re.Pattern:
+  """The prompts Claude Code submits by itself: the whole of one is these elements, in any number and mix."""
+  named = "|".join(re.escape(server) for server in sorted(servers))
+  return re.compile(
+    r"(?s)\s*(?:(?:"
+    + "|".join((
+      element("task-notification", ""),
+      PEER_MESSAGE,
+      re.escape(PEER_OPENING) + PEER_MESSAGE + re.escape(PEER_CLOSING),
+      element("channel", rf' source="(?:{named})"(?: \w+="[^"<>\r\n]*")*'),
+    ))
+    + r")\s*)+"
+  )
+
+
+NOT_THE_OWNER = by_itself({CHANNEL_SERVER})
+
+
+def chosen_server() -> str:
+  """The name chosen with `nereus mcp local add --name`; the default when nereus gives none within the hook's time."""
+  try:
+    answer = subprocess.run(["nereus", "mcp", "local", "name"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+  except (OSError, ValueError, subprocess.SubprocessError):
+    return CHANNEL_SERVER
+  name = answer.stdout.strip()
+  return name if answer.returncode == 0 and SERVER_NAME.fullmatch(name) else CHANNEL_SERVER
+
+
+def not_the_owner(prompt: str) -> bool:
+  """Whether Claude Code submitted the prompt by itself. nereus is asked only when the prompt would be one under
+  another name, since it takes over a second to start."""
+  if NOT_THE_OWNER.fullmatch(prompt):
+    return True
+  others = set(CHANNEL_SOURCE.findall(prompt)) - {CHANNEL_SERVER}
+  if len(others) != 1 or not all(map(SERVER_NAME.fullmatch, others)):
+    return False
+  return by_itself({CHANNEL_SERVER, *others}).fullmatch(prompt) is not None and others == {chosen_server()}
+
+
 SESSION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 MARKS_NAME = "land-e2e"
 MARKS_FOLDER = re.compile(rf"(?<![\w.-]){MARKS_NAME}(?![\w.-])")
@@ -364,7 +400,7 @@ def mark(data: dict) -> int:
   if not SESSION.fullmatch(session):
     return 0
   prompt = str(data.get("prompt") or "")
-  if NOT_THE_OWNER.fullmatch(prompt):
+  if not_the_owner(prompt):
     return 0
   stopped = [match[1] for match in STOP.finditer(prompt)]
   if stopped:

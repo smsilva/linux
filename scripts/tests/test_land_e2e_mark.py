@@ -77,6 +77,40 @@ class HookTest(unittest.TestCase):
     return f"<channel {attributes}>\n{body}\n</channel>"
 
 
+class ChosenServerName(HookTest):
+  """The room's server may have another name (getnereus/nereus#4730), which `nereus mcp local name` prints."""
+
+  def nereus(self, body):
+    folder = pathlib.Path(self.folder.name) / "bin"
+    folder.mkdir(exist_ok=True)
+    (folder / "nereus").write_text(f"#!/bin/sh\necho called >> '{self.folder.name}/calls'\n{body}\n")
+    (folder / "nereus").chmod(0o755)
+    self.environment["PATH"] = f"{folder}:/usr/bin:/bin"
+
+  def keeps(self, source):
+    self.assertTrue(self.prompt("/land e2e").exists())
+    return self.prompt(self.channel("hello", f'source="{source}" room="nereus"')).exists()
+
+  def test_a_channel_of_the_chosen_name_keeps_the_mark(self):
+    self.nereus('[ "$*" = "mcp local name" ] && echo triton-agent')
+    self.assertTrue(self.keeps("triton-agent"))
+    self.assertFalse(self.keeps("other"))
+
+  def test_a_name_nereus_does_not_give_removes_the_mark(self):
+    for body in ("exit 2", "echo triton-agent; exit 1", "echo '.*'", "echo", "exec sleep 30"):
+      with self.subTest(body=body):
+        self.nereus(body)
+        self.assertFalse(self.keeps("triton-agent"))
+
+  def test_no_nereus_removes_the_mark(self):
+    self.assertFalse(self.keeps("triton-agent"))
+
+  def test_the_default_name_asks_nothing(self):
+    self.nereus("echo triton-agent")
+    self.assertTrue(self.keeps("nereus-local"))
+    self.assertFalse((pathlib.Path(self.folder.name) / "calls").exists())
+
+
 class LandE2EMark(HookTest):
   def test_each_deliver_form_writes_the_mark(self):
     forms = ("/land e2e", "/land end-to-end", "/land end to end", "  /land push e2e", "/land e2e push", "/LAND E2E\n")

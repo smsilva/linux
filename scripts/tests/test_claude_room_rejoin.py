@@ -60,6 +60,7 @@ esac
 # The join lives until the script's helper beside it is done, as a session outlives the keys typed at its start
 NEREUS = r"""#!/bin/sh
 case "$*" in *--help) [ -z "$FAKE_JOIN_TITLES" ] || echo "  -t, --title <str>  what it is about"; exit 0 ;; esac
+if [ "$*" = "mcp local name" ]; then [ -n "$FAKE_SERVER_NAME" ] || exit 2; echo "$FAKE_SERVER_NAME"; exit 0; fi
 echo "nereus $*" >> "$FAKE/calls"
 case "$2" in
   get|list) [ -z "$FAKE_NO_ROOM" ] || { echo "no room" >&2; exit 1; } ;;
@@ -121,8 +122,8 @@ class ClaudeRoomRejoin(unittest.TestCase):
   def write(self, name, text):
     (self.root / name).write_text(text)
 
-  def register(self, registered):
-    servers = {"nereus-local": {}} if registered else {}
+  def register(self, registered, name="nereus-local"):
+    servers = {name: {}} if registered else {}
     (self.home / ".claude.json").write_text(json.dumps({"mcpServers": servers}))
 
   def hold_session(self, *arguments, opened_with=None, named=None):
@@ -211,7 +212,24 @@ class ClaudeRoomRejoin(unittest.TestCase):
     self.register(False)
     result = self.run_script()
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertEqual(self.starting("nereus mcp"), ["nereus mcp local add"])
+    self.assertEqual(self.starting("nereus mcp local add"), ["nereus mcp local add"])
+
+  def test_the_server_is_looked_for_under_its_chosen_name(self):
+    self.environment["FAKE_SERVER_NAME"] = "triton-agent"
+    result = self.run_script()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.starting("nereus mcp local add"), ["nereus mcp local add"])
+    (self.root / "calls").unlink()
+    self.register(True, "triton-agent")
+    self.assertEqual(self.run_script().returncode, 0)
+    self.assertEqual(self.starting("nereus mcp local add"), [])
+
+  def test_the_warning_of_the_chosen_name_gets_its_key(self):
+    self.environment["FAKE_SERVER_NAME"] = "triton-agent"
+    self.write("screen", CHANNELS.replace("nereus-local", "triton-agent"))
+    result = self.run_script("--inside")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("tmux send-keys -t %70 Enter", self.starting("tmux send-keys"))
 
   # Inside: the end of the old session
 

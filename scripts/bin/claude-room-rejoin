@@ -231,7 +231,19 @@ title_of_session() {
 
 # The registration puts the room's tools and hooks in Claude Code's user scope; once per machine
 local_server_registered() {
-  jq --exit-status '.mcpServers["nereus-local"]' "${HOME}/.claude.json" > /dev/null 2>&1
+  local name
+  name="$(local_server_name)"
+
+  jq --exit-status --arg name "${name}" '.mcpServers[$name]' "${HOME}/.claude.json" > /dev/null 2>&1
+}
+
+# The name chosen with "nereus mcp local add --name", also safe in a pattern; the default one with an older nereus
+local_server_name() {
+  local name
+  name="$(timeout 10 nereus mcp local name 2> /dev/null < /dev/null)" || name=""
+  [[ "${name}" =~ ^[a-z][a-z0-9-]*$ ]] || name="nereus-local"
+
+  echo "${name}"
 }
 
 # The API answers for the room, with no login to open: checked before anything changes
@@ -283,11 +295,12 @@ pane_of() {
 # Only the development channels warning, whole, about the room's own server, with the choice that accepts it marked. The
 # other dialogs (folder trust, bypass permissions) look alike and mark "No, exit": they never get a key.
 channels_warning_shows() {
+  local name="${1?}"
   local screen
   screen="$(screen_of "${TMUX_PANE}")"
 
   grep --quiet --fixed-strings 'WARNING: Loading development channels' <<< "${screen}" \
-    && grep --quiet --extended-regexp '^ *Channels: server:nereus-local *$' <<< "${screen}" \
+    && grep --quiet --extended-regexp "^ *Channels: server:${name} *$" <<< "${screen}" \
     && grep --quiet --extended-regexp '^ *❯ 1\. I am using this for local development *$' <<< "${screen}"
 }
 
@@ -340,10 +353,13 @@ hand_over() {
   local prompt_line="${1}"
   local accepted="false"
   local remote="false"
+  local server_name
   local tries
 
+  server_name="$(local_server_name)"
+
   for (( tries = 0; tries < 300; tries++ )); do
-    if [[ "${accepted}" == "false" ]] && channels_warning_shows; then
+    if [[ "${accepted}" == "false" ]] && channels_warning_shows "${server_name}"; then
       tmux send-keys -t "${TMUX_PANE}" Enter
       accepted="true"
     elif prompt_shows "${TMUX_PANE}"; then

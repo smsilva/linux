@@ -443,6 +443,13 @@ class AgentName(unittest.TestCase):
     self.assertEqual(output["hookSpecificOutput"]["hookEventName"], "SessionStart")
     self.assertIn("Your name is alfa", output["hookSpecificOutput"]["additionalContext"])
 
+  def test_the_session_of_a_pontos_summary_takes_no_name(self):
+    """pontos-save summarize runs claude with the environment of the session that just ended: the name it freed stays free."""
+    output = self.hook("SessionStart", "summary", self.live_pid(), env={"AGENT_NAME": "alfa", "PONTOS_SUMMARIZING": "1"}, source="startup")
+    self.assertEqual(output, "")
+    self.assertNotIn("summary", self.run_script("list").stdout)
+    self.assertEqual(self.run_script("acquire", "--session-id", "next", "--pid", str(self.live_pid()), "--name", "alfa", "--exact").stdout.strip(), "alfa")
+
   def test_the_session_end_hook_releases_the_name(self):
     pid = self.live_pid()
     self.hook("SessionStart", "s1", pid, source="startup")

@@ -112,11 +112,39 @@ class Agent(unittest.TestCase):
     self.assertNotIn("--title", self.joins.read_text().splitlines())
 
   def test_room_refuses_what_nereus_does_not_pass_on(self):
-    for extra in (["--continue"], ["--resume", "abc"], ["--print", "hi"], ["billing", "fix the bug"]):
+    for extra in (["--print", "hi"], ["billing", "fix the bug"], ["--continue", "fix the bug"], ["--resume", "abc", "fix the bug"]):
       with self.subTest(extra=extra):
         result = self.run_agent("--room", *extra)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("--room starts a new session", result.stderr)
+        self.assertIn("--room takes only", result.stderr)
+        self.assertFalse(self.joins.exists() or self.calls.exists())
+
+  def test_room_goes_on_with_a_previous_session(self):
+    for form, passed in ((["-r", "abc", "-j", "billing"], ["--resume", "abc"]), (["-j", "billing", "--resume", "abc"], ["--resume", "abc"]),
+                         (["--resume=abc", "-j", "billing"], ["--resume", "abc"]), (["-c", "-j", "billing"], ["--continue"]),
+                         (["--room", "billing", "--continue"], ["--continue"])):
+      with self.subTest(form=form):
+        result = self.run_agent("--name", "ishtar", *form)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.joins.read_text().splitlines(),
+                         ["rooms", "join", "billing", "--permission-mode", "bypassPermissions", "--name", "ishtar",
+                          "--title", "room billing", *passed])
+        self.assertFalse(self.calls.exists())
+
+  def test_room_needs_the_name_of_the_session_it_resumes(self):
+    for form in (["-r", "abc", "-j", "billing"], ["-j", "billing", "--continue"]):
+      with self.subTest(form=form):
+        result = self.run_agent(*form)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("needs --name", result.stderr)
+        self.assertFalse(self.joins.exists() or self.calls.exists())
+
+  def test_room_needs_the_session_to_resume(self):
+    for form in (["-r", "-j", "billing"], ["-j", "billing", "--resume"], ["-j", "billing", "--resume="]):
+      with self.subTest(form=form):
+        result = self.run_agent(*form)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--resume with --room needs a session", result.stderr)
         self.assertFalse(self.joins.exists() or self.calls.exists())
 
   def test_help_shows_both_forms_of_every_option(self):

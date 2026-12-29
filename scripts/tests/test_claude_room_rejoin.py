@@ -79,7 +79,7 @@ SLEEP = """#!/bin/sh
 
 # A session: on SIGTERM one SessionEnd hook frees the name, and a slower one records the prompt it archived
 SESSION = r"""
-trap 'touch "$PROMPTS/late"; agent-name release --session-id held-session; /bin/sleep 0.2; [ -n "$FAKE_NO_RECORD" ] || printf "session_id=held-session\narchive=%s\nstarted=1\n" "$ARCHIVE" > "$PROMPTS/enid.ended"; rm "$PROMPTS/late"; exit 0' TERM
+trap 'touch "$PROMPTS/late"; agent-name release --session-id held-session; [ -z "$FAKE_TAKER" ] || agent-name acquire --session-id taker --pid "$FAKE_TAKER" --name enid --exact; /bin/sleep 0.2; [ -n "$FAKE_NO_RECORD" ] || printf "session_id=held-session\narchive=%s\nstarted=1\n" "$ARCHIVE" > "$PROMPTS/enid.ended"; rm "$PROMPTS/late"; exit 0' TERM
 echo ready
 while :; do /bin/sleep 0.02; done
 """
@@ -326,6 +326,20 @@ class ClaudeRoomRejoin(unittest.TestCase):
     self.assertEqual(len(started), 1, result.stderr)
     self.assertIn("agent-name: ", started[0])
     self.assertNotIn("taken by another session", started[0])
+
+  def test_a_name_taken_as_the_session_ends_still_hands_over_its_prompt(self):
+    taker = subprocess.Popen(["/bin/sleep", "60"])
+    self.addCleanup(taker.wait)
+    self.addCleanup(taker.kill)
+    self.environment["FAKE_TAKER"] = str(taker.pid)
+    self.hold_session()
+    result = self.run_script("--inside", "--end-session")
+    started = self.starting("claude")
+    self.assertEqual(len(started), 1, result.stderr)
+    self.assertIn(f"the name enid was taken by another session (taker, pid {taker.pid})", started[0])
+    self.assertIn(f"Follow the session prompt your last session left: {self.archive}", started[0])
+    self.assertNotIn("left no session prompt", started[0])
+    self.assertEqual(self.starting("nereus rooms join"), [])
 
   def test_a_prompt_whose_record_never_comes_is_said(self):
     self.environment["FAKE_NO_RECORD"] = "1"

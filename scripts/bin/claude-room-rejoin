@@ -406,8 +406,7 @@ wait_for_the_end() {
   local asked="false"
   local saved=0
   local started=0
-  local archive
-  local tries
+  local taken=""
 
   prompt_line="You are back, restarted by claude-room-rejoin, and your last session left no session prompt: tell the owner."
   git_directory="$(git -C "${directory}" rev-parse --path-format=absolute --git-common-dir 2> /dev/null)"
@@ -427,8 +426,9 @@ wait_for_the_end() {
       fi
     fi
     if [[ "${pid}" != "${first_pid}" ]]; then
-      [[ "${asked}" == "true" ]] && fall_back "the name ${agent} was taken by another session (${session_id}, pid ${pid})" unnamed
-      fail "another session took the name ${agent}: nothing started"
+      [[ "${asked}" == "true" ]] || fail "another session took the name ${agent}: nothing started"
+      taken="the name ${agent} was taken by another session (${session_id}, pid ${pid})"
+      break
     fi
     (( SECONDS < deadline )) || fail "the session of ${agent} did not end in ${wait_seconds}s: nothing started"
     # /clear gives the same process another session id
@@ -455,8 +455,18 @@ wait_for_the_end() {
     sleep 1
   done
 
-  # What session-prompt's SessionEnd hook records for this very session: it runs beside the hook that frees the name, so
-  # its record may come later
+  # Before the fallback too: the ended session's prompt goes to whichever session comes after it
+  find_the_prompt_left
+  [[ -z "${taken}" ]] || fall_back "${taken}" unnamed
+}
+
+# Sets prompt_line, from what wait_for_the_end (its only caller, whose variables it reads) saw of the session that ended.
+# What session-prompt's SessionEnd hook records for that very session: it runs beside the hook that frees the name, so its
+# record may come later
+find_the_prompt_left() {
+  local archive
+  local tries
+
   if [[ -z "${last_session_id}" ]]; then
     name_the_prompt_left "${prompts}"
     return 0

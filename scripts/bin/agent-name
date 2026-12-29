@@ -476,6 +476,9 @@ hook() {
   local session_id
   local preferred
   local name
+  # The claude that pontos-save summarize runs once a session ended is no agent, and has that session's AGENT_NAME: it
+  # would take the name just freed from the session that comes back under it (claude-room-rejoin)
+  [[ -z "${PONTOS_SUMMARIZING:-}" ]] || exit 0
   input="$(cat)"
   event="$(jq --raw-output '.hook_event_name // empty' <<< "${input}")"
   session_id="$(jq --raw-output '.session_id // empty' <<< "${input}")"

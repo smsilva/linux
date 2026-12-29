@@ -20,7 +20,7 @@ The reference is the Atlantic hurricane names, kept by a World Meteorological Or
 
 ## The hooks
 
-`SessionStart` runs `agent-name hook`, which takes the next free name (atomically, under `flock`, in `~/.local/state/agent-names/`, one file per name, `.queue` for the names still to come) and puts "Your name is <name>" in the session's context; `SessionEnd` frees it. A freed name, or one whose process is gone (a crash, a kill), comes back on its turn. `/clear` keeps the name.
+`SessionStart` runs `agent-name hook`, which takes the next free name (atomically, under `flock`, in `~/.local/state/agent-names/`, one file per name, `.queue` for the names still to come) and puts "Your name is <name>" in the session's context; `SessionEnd` frees it. A freed name, or one whose process is gone (a crash, a kill), comes back on its turn. `/clear` keeps the name. The `claude` that `pontos-save summarize` runs after a session ends (`PONTOS_SUMMARIZING` in its environment) takes no name: it has the ended session's `AGENT_NAME`, and would take the name from the session that comes back under it.
 
 `agent-name list` shows every name in use, its session, pid and whether it is still alive. `nato-name` stays as an alias of `agent-name` for the sessions started before the rename.
 

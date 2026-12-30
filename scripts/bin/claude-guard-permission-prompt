@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
-"""A Claude Code PreToolUse hook: refuses a removal (`rm`, `rmdir`) that Claude Code would stop to ask the owner about.
+"""A Claude Code PreToolUse hook: refuses a command that Claude Code would stop to ask the owner about.
+
+Two shapes are refused: a removal (`rm`, `rmdir`) whose target it cannot tell, and a long heredoc.
 
 Claude Code checks each removal's target before it runs, in every mode, bypass included, and asks when it cannot tell
 what the target reaches (https://code.claude.com/docs/en/permission-modes#critical-paths). The owner reads that prompt on
 the phone and cannot judge it. On 2026-12-27 `cd <folder>; rm -f custom/*` stopped a subagent that way.
 
-Only the shapes that ask are refused. A plain relative path after a `cd`, a `$VAR/<path>` and a glob over names
+Only the removals that ask are refused. A plain relative path after a `cd`, a `$VAR/<path>` and a glob over names
 (`dir/*.png`) ran every day with no prompt, so they run. The hook grants nothing: exit 2 blocks the tool call and shows
 the message to the agent, exit 0 leaves the command to the usual checks. What it cannot read, it lets run.
+
+A heredoc of LONGEST lines or more is refused whatever it holds. On 2026-12-30 commands that wrote a whole script that way,
+with no removal in them, stopped at "Claude Code can't be sure it read this command the way the shell will". Which part it
+could not read is not known, so the limit is on what the owner can judge: a script goes in a file, and the command that
+runs it is short.
 """
 import json
 import re
 import sys
 
 # A heredoc's body, kept out of the search: its opening line stays, the lines up to its delimiter go.
-BODY = re.compile(r"((?<!<)<<(?!<)-?\s*(['\"]?)([\w-]+)\2[^\n]*)\n(?:.*?\n)??[ \t]*\3[ \t]*(?=\n|$)", re.S)
+BODY = re.compile(r"((?<!<)<<(?!<)-?\s*(['\"]?)([\w-]+)\2[^\n]*)\n((?:.*?\n)??)[ \t]*\3[ \t]*(?=\n|$)", re.S)
+LONGEST = 30  # lines of a heredoc
 ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)=(.*)", re.S)
 REDIRECTION = re.compile(r"\d*[<>]|&>")
 # Words that come before a command without being one.
@@ -153,14 +161,29 @@ def refused_target(command: str):
   return None
 
 
+def long_heredoc(command: str):
+  """The lines of the longest heredoc, or None when it is under the limit."""
+  lines = max((body.group(4).count("\n") for body in BODY.finditer(command)), default=0)
+  return lines if lines >= LONGEST else None
+
+
 def main():
   try:
     data = json.load(sys.stdin)
     if data.get("tool_name") != "Bash":
       return 0
-    target = refused_target(data["tool_input"]["command"])
+    command = data["tool_input"]["command"]
+    lines, target = long_heredoc(command), refused_target(command)
   except Exception:  # A guard that breaks lets the command run: the usual checks still see it.
     return 0
+  if lines is not None:
+    print(
+      f"This command has a heredoc of {lines} lines: Claude Code may stop at a permission prompt nobody can judge.\n"
+      f"  From {LONGEST} lines on, write the file with the Write tool (a script: under your scratch folder), then run it\n"
+      "  with a short command. To change a file, use Edit",
+      file=sys.stderr,
+    )
+    return 2
   if target is None:
     return 0
   print(

@@ -70,7 +70,7 @@ CGROUP = pathlib.Path(os.environ.get("HEAVY_RUN_CGROUP") or "/sys/fs/cgroup")
 # Every decision, one JSON line each (grant, wait, pause, release, timeout), read by --history; past EVENTS_BYTES it
 # moves to events.jsonl.1, one generation kept
 EVENTS = STATE / "events.jsonl"
-EVENTS_BYTES = 5 * 1024 * 1024
+EVENTS_BYTES = 10 * 1024 * 1024  # two generations hold more than a week, which the scopes' peaks need
 INSIDE = "HEAVY_RUN_SLOT"  # set for the command: a heavy-run started inside it is covered by its slot
 # Set for a small command, which holds no slot: only a small heavy-run started inside it runs at once, so a script never
 # brings a suite or a scene past the slots. Its value is the small one's pid.
@@ -88,6 +88,16 @@ PR_SET_PDEATHSIG = 1       # prctl(2): the signal a process gets when its parent
 # When heavy-run dies, the command's group gets SIGTERM and, this many seconds later, SIGKILL: time for a scene's own
 # trap to delete its cluster. HEAVY_RUN_LEAD_GRACE changes it, for tests.
 LEAD_GRACE = 30
+
+# The systemd scope of each granted command (README.md, "The scope"). A dash in a slice's name nests it, so heavyrun has none.
+SCOPES = os.environ.get("HEAVY_RUN_SCOPE", "on") != "off"
+SLICE = os.environ.get("HEAVY_RUN_SLICE") or "heavyrun.slice"
+# All the scopes together. 60% leaves the desktop, the agents and Docker about 12 GiB of 31, and a merge round, the
+# largest run measured, took 12.1 GiB.
+SLICE_LIMITS = ("MemoryMax=60%", "MemorySwapMax=1G")
+TASKS_MAX = int(os.environ.get("HEAVY_RUN_TASKS_MAX") or 4096)  # one scope; the largest merge round measured had 1380
+OOM_SCORE = 500  # of 1000: the kernel ends a heavy command before the desktop, a terminal or an agent
+SCOPE_SECONDS = 5  # the most each call to the user manager may take
 
 # --- The table: `heavy-run --table` prints it from these, and a test compares that with the doc ---
 
@@ -1707,14 +1717,150 @@ def depth():
     return 0
 
 
-def run(command, environment=None, sample=None):
+def own_cgroup():
+  """The folder of this process's own cgroup (cgroup v2); None where it cannot be told."""
+  for line in read_text(pathlib.Path("/proc/self/cgroup")).splitlines():
+    if line.startswith("0::/"):
+      return CGROUP / line[len("0::/"):]
+  return None
+
+
+def limited_outside(folder):
+  """Whether whoever started heavy-run put it under a memory limit of its own (systemd-run -p MemoryMax=8G heavy-run
+  ...), which a move to a scope of heavy-run's would lift. The walk up stops at the folders the new scope is in too
+  (heavy-run's slice, the user's manager and the user's slice): a limit there still holds after the move."""
+  user = os.getuid()
+  kept = (SLICE, f"user@{user}.service", f"user-{user}.slice")
+  while folder.name not in kept and CGROUP in folder.parents:
+    if any(read_text(folder / name).strip() not in ("", "max") for name in ("memory.max", "memory.high")):
+      return True
+    folder = folder.parent
+  return False
+
+
+def manager(*command):
+  """A call to the user's systemd: None when it worked, else why not, in one line."""
+  try:
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=SCOPE_SECONDS)
+  except OSError as error:
+    return f"{command[0]}: {error.strerror}"
+  except subprocess.TimeoutExpired:
+    return f"{command[0]}: no answer in {SCOPE_SECONDS}s"
+  if result.returncode == 0:
+    return None
+  return shown((result.stderr.strip().splitlines() or [f"{command[0]}: exit {result.returncode}"])[-1], 160)
+
+
+def enter_scope():
+  """Moves this process, the leader, into a transient scope of its own, so that all the command starts is in one
+  cgroup. The leader asks for itself instead of being started by systemd-run: when the user manager refuses or is not
+  there, the command still runs, as without a scope. Returns the scope's folder and None, or None and why not."""
+  before = own_cgroup()
+  if before is None:
+    return None, "no cgroup v2"
+  if limited_outside(before):
+    return None, "a memory limit of the caller holds it"
+  name = f"heavyrun-{os.getpid()}-{time.time_ns() // 1_000_000}.scope"
+  limits = manager("systemctl", "--user", "set-property", "--runtime", SLICE, *SLICE_LIMITS)
+  if limits:
+    return None, limits
+  refused = manager(
+    "busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+    "StartTransientUnit", "ssa(sv)a(sa(sv))", name, "fail", "4", "PIDs", "au", "1", str(os.getpid()), "Slice", "s", SLICE,
+    "TasksMax", "t", str(TASKS_MAX), "CollectMode", "s", "inactive-or-failed", "0",
+  )
+  if refused:
+    return None, refused
+  until = time.monotonic() + SCOPE_SECONDS  # the call answers with a job: the move comes a moment later
+  while time.monotonic() < until:
+    folder = own_cgroup()
+    if folder is not None and folder.name == name:
+      return folder, None
+    time.sleep(0.005)
+  return None, f"{name}: not there after {SCOPE_SECONDS}s"
+
+
+def raise_oom_score():
+  """The leader's own oom_score_adj, which its command inherits; never lowered."""
+  score = pathlib.Path("/proc/self/oom_score_adj")
+  with contextlib.suppress(OSError, ValueError):
+    if int(score.read_text()) < OOM_SCORE:
+      score.write_text(str(OOM_SCORE))
+
+
+def cgroup_field(folder, name, field=None):
+  """A number of a cgroup's file, or of one line of it (`anon` of memory.stat); None when it cannot be read."""
+  for line in read_text(folder / name).splitlines():
+    words = line.split()
+    if words and (field is None or words[0] == field) and words[-1].isdigit():
+      return int(words[-1])
+  return None
+
+
+class Scope:
+  """The leader's scope: what the command took of the machine, and the end of all that is in it."""
+
+  def __init__(self):
+    self.folder, self.missing = enter_scope()
+    self.anon = None
+    if self.folder:  # with no scope the command runs as it did before there were any
+      raise_oom_score()
+
+  def sample(self):
+    """The most anonymous memory seen: memory.peak counts the page cache too, which the kernel gives back."""
+    now = cgroup_field(self.folder, "memory.stat", "anon") if self.folder else None
+    if now is not None:
+      self.anon = max(self.anon or 0, now)
+
+  def kill(self):
+    """SIGKILL to all in the scope, a process that left the group included; False with no scope."""
+    if not self.folder:
+      return False
+    try:
+      (self.folder / "cgroup.kill").write_text("1")
+    except OSError:
+      return False
+    return True
+
+  def end(self, until):
+    """Waits for what the command left in the scope, and kills it at `until`; the leader, in the scope too, dies then."""
+    while self.folder and (cgroup_field(self.folder, "pids.current") or 0) > 1:  # 1 is the leader
+      if time.monotonic() >= until:
+        self.kill()
+        return
+      time.sleep(0.1)
+
+  def report(self):
+    if not self.folder:
+      return {"missing": self.missing}
+    return {
+      "unit": self.folder.name,
+      "memory_peak": cgroup_field(self.folder, "memory.peak"),
+      "anon_peak": self.anon,
+      "tasks_peak": cgroup_field(self.folder, "pids.peak"),
+      "oom_kills": cgroup_field(self.folder, "memory.events", "oom_kill"),
+      "tasks_refused": cgroup_field(self.folder, "pids.events", "max"),
+    }
+
+
+def tell(report):
+  """Why a command died, when its scope did it: the caller sees only an exit code (143, 137 or a make's 2)."""
+  if report.get("oom_kills"):
+    say(f"out of memory: the kernel killed {report['oom_kills']} of the command's processes and systemd ended the rest ({SLICE} holds all heavy runs to {SLICE_LIMITS[0]})")
+  if report.get("tasks_refused"):
+    say(f"too many processes: the command reached its {TASKS_MAX} tasks, and starting another was refused")
+
+
+def run(command, environment=None, sample=None, measured=None):
   """Runs the command under a leader (lead, this same script), which does not inherit the lock: a process the command
   leaves behind never keeps the slot. The leader starts a session and a process group of its own and dies with
   heavy-run, so a SIGKILL of heavy-run, which no handler sees, still ends the command (pdeathsig reaches only the
   direct child, which is why the leader is there: it passes the signal on to the whole group). SIGINT, SIGTERM and
   SIGHUP are passed on to it, one that arrives while it starts included: handled only once the child is there, such a
   signal would end heavy-run and leave the command running with no slot. `sample`, when given, is called every
-  SAMPLE_SECONDS while the command runs (a scene's Watch)."""
+  SAMPLE_SECONDS while the command runs (a scene's Watch). `measured`, when given, asks for a scope (enter_scope) and
+  gets what the leader measured in it, through a pipe that the command does not inherit; it stays empty when the
+  leader was killed."""
   child = None
   early = []
 
@@ -1727,12 +1873,20 @@ def run(command, environment=None, sample=None):
   for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(signum, pass_on)
   leader = [sys.executable, str(pathlib.Path(__file__).resolve()), "--lead", "--", *command]
+  report, options = None, {}
+  if measured is not None and SCOPES:
+    report, end = os.pipe()
+    leader[3:3] = ["--report", str(end)]
+    options = {"pass_fds": (end,)}
   environment = {**(os.environ if environment is None else environment), DEPTH: str(depth() + 1)}
   try:
-    child = subprocess.Popen(leader, env=environment, start_new_session=True, preexec_fn=die_with(os.getpid()))
+    child = subprocess.Popen(leader, env=environment, start_new_session=True, preexec_fn=die_with(os.getpid()), **options)
   except OSError as error:
     say(f"{sys.executable}: {error.strerror}")
     return 126
+  finally:
+    if options:
+      os.close(end)
   for received in early:
     child.send_signal(received)
   while True:
@@ -1744,14 +1898,18 @@ def run(command, environment=None, sample=None):
         sample()
       except (OSError, ValueError):
         pass
+  if report is not None:
+    with contextlib.suppress(OSError, ValueError), open(report) as pipe:
+      measured.update(json.loads(pipe.read()))
   return 128 - code if code < 0 else code
 
 
-def lead(command):
+def lead(command, report=None):
   """The leader of the command's session and process group, run by heavy-run as its direct child. SIGINT, SIGTERM and
   SIGHUP go on to the whole group, so a command's processes in the background get them too. When heavy-run dies (the
   SIGTERM of pdeathsig, or a parent that changed), the group gets SIGTERM and, LEAD_GRACE seconds later, SIGKILL. The
-  exit code is the command's, or 128 plus the signal that ended it."""
+  exit code is the command's, or 128 plus the signal that ended it. With a `report`, a file descriptor, the leader
+  first moves into a scope of its own, and writes there at the end what the command took."""
   parent = os.getppid()
   try:
     grace = float(os.environ.get("HEAVY_RUN_LEAD_GRACE", LEAD_GRACE))
@@ -1780,6 +1938,7 @@ def lead(command):
 
   for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(signum, pass_on)
+  scope = None if report is None else Scope()
   try:
     child = subprocess.Popen(command)
   except OSError as error:
@@ -1793,11 +1952,21 @@ def lead(command):
       break
     except subprocess.TimeoutExpired:
       pass
+    if scope:
+      scope.sample()
     if not orphaned and os.getppid() != parent:  # heavy-run died before its pdeathsig was set
       orphaned.append(time.monotonic() + grace)
       to_group(signal.SIGTERM)
     if orphaned and time.monotonic() >= orphaned[0]:
-      os.killpg(0, signal.SIGKILL)
+      if not (scope and scope.kill()):
+        os.killpg(0, signal.SIGKILL)
+  if scope and (orphaned or os.getppid() != parent):  # the command ended at the SIGTERM, what it left behind may not
+    scope.end(orphaned[0] if orphaned else time.monotonic() + grace)
+  if scope:
+    found = scope.report()
+    tell(found)
+    with contextlib.suppress(OSError), open(report, "w") as pipe:
+      pipe.write(json.dumps(found))
   return 128 - code if code < 0 else code
 
 
@@ -1819,6 +1988,7 @@ def main():
          "a number as measured, or unknown",
   )
   parser.add_argument("--lead", action="store_true", help=argparse.SUPPRESS)  # heavy-run's own child: see lead
+  parser.add_argument("--report", type=int, help=argparse.SUPPRESS)  # with --lead: see run
   parser.add_argument("command", nargs=argparse.REMAINDER, metavar="<command>", help="the heavy command and its arguments")
   arguments = parser.parse_args()
   given = dict(arguments.reading)
@@ -1840,7 +2010,7 @@ def main():
   if not command:
     parser.error("a command to run, --status or --table")
   if arguments.lead:
-    return lead(command)
+    return lead(command, arguments.report)
   if depth() >= MAX_DEPTH:
     say(f"refused: already {MAX_DEPTH} levels deep, one heavy-run inside another; a script that runs itself through heavy-run never ends: {shlex.join(command)}")
     return TOO_DEEP
@@ -1861,16 +2031,16 @@ def main():
   if slot == CANCELLED:
     return CANCELLED
   number, handle, fields = slot
-  granted, code = time.monotonic(), None
+  granted, code, measured = time.monotonic(), None, {}
   watch = Watch(given, fields["readings"]) if record["class"] == SCENE else None
   notice = small_notice(number, fields) if record["class"] == SMALL else None
   try:
     inside = {INSIDE_SMALL: str(os.getpid())} if record["class"] == SMALL else {INSIDE: str(number)}
-    code = run(command, {**os.environ, **inside}, watch.sample if watch else notice)
+    code = run(command, {**os.environ, **inside}, watch.sample if watch else notice, measured)
     return code
   finally:
     release(handle)
-    held = {**({} if record["class"] == SMALL else {"slot": number}), "held_seconds": round(time.monotonic() - granted, 1), "exit": code}
+    held = {**({} if record["class"] == SMALL else {"slot": number}), "held_seconds": round(time.monotonic() - granted, 1), "exit": code, **({"scope": measured} if measured else {})}
     kills = None
     if watch and code is not None:
       try:

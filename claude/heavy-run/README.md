@@ -76,7 +76,7 @@ Readings:
 
 ## The history
 
-`heavy-run` records every decision it makes, so one can answer later when and why the slots were fewer and how long each run waited (smsilva/linux#347). Each event is one JSON line of `events.jsonl` in the state folder, appended under the gate: `grant` (the slot, the slots held and the seconds waited since the run first asked), `wait` and `pause` (once, and again only when the reason changes, as the line on stderr), `release` (the seconds the slot was held and the command's exit code; a scene's also carries its `outcome`, [what its run taught the cluster ceiling](#the-cluster-ceiling), which `--history` shows as its rule), `timeout` (`--max-wait` passed) `ceiling` (the cluster ceiling moved: `from`, `to` and its `cause`), `ban` and `unban` (a number of clusters banned or lifted, [the cluster ceiling](#the-cluster-ceiling)). Every line has the time with its offset, the pid, the session's name (`AGENT_NAME`, as `--status` shows the holder), the command's class and its command line, the slots the decision gave, the rule that decided (the rows `--status` marks with `<- decides`, joined by `; `) and every reading. Past 5 MiB the file moves to `events.jsonl.1`, one generation kept (`EVENTS_BYTES`). A log that cannot be written says so on stderr and never stops a run.
+`heavy-run` records every decision it makes, so one can answer later when and why the slots were fewer and how long each run waited (smsilva/linux#347). Each event is one JSON line of `events.jsonl` in the state folder, appended under the gate: `grant` (the slot, the slots held and the seconds waited since the run first asked), `wait` and `pause` (once, and again only when the reason changes, as the line on stderr), `release` (the seconds the slot was held and the command's exit code; a scene's also carries its `outcome`, [what its run taught the cluster ceiling](#the-cluster-ceiling), which `--history` shows as its rule), `timeout` (`--max-wait` passed) `ceiling` (the cluster ceiling moved: `from`, `to` and its `cause`), `ban` and `unban` (a number of clusters banned or lifted, [the cluster ceiling](#the-cluster-ceiling)). Every line has the time with its offset, the pid, the session's name (`AGENT_NAME`, as `--status` shows the holder), the command's class and its command line, the slots the decision gave, the rule that decided (the rows `--status` marks with `<- decides`, joined by `; `) and every reading. Past 10 MiB the file moves to `events.jsonl.1`, one generation kept (`EVENTS_BYTES`). A log that cannot be written says so on stderr and never stops a run.
 
 `heavy-run --history` prints the log as a table, the older generation first; `--since <duration>` (`90s`, `30m`, `6h`, `2d`) keeps the last part of it. It reads only:
 
@@ -278,6 +278,28 @@ A slot is an exclusive `flock` on `${XDG_STATE_HOME:-~/.local/state}/heavy-run/s
 
 Exit codes: the command's own; 75 when `--max-wait` passed with no slot, 79 when the run was cancelled in the line (`heavy-run --cancel`), 73 when the state folder cannot be written and 78 when it is 8 levels deep, and in all four the command did not run. A command may exit with any of these itself; the line on stderr (`gave up after`, `cancelled by`) is heavy-run's own.
 
+## The scope
+
+A command that is granted a slot, or a small command's place, runs in a systemd scope of its own (`heavyrun-<pid>-<time>.scope`), all of them in the slice `heavyrun.slice` of the user's systemd. On 2026-12-30 a script that called itself through `heavy-run` took 24 GiB in 1857 processes and froze the desktop: the limit of 8 levels stops that one case; the slice stops any other at 60% of the memory, 18.6 GiB there, with about 10 GiB in use by the rest.
+
+- **The slice holds all heavy runs together** to 60% of the memory and 1 GiB of swap (`SLICE_LIMITS`; the largest merge round measured took 12.1 GiB). Past it the kernel ends a process of a heavy run, never one of the desktop, and systemd ends the rest of that scope. What the commands start in Docker (a k3d cluster) is Docker's and is not in the slice.
+- **One scope holds one command** to 4096 tasks (`TASKS_MAX`; the largest merge round measured had 1380).
+- **The kernel picks a heavy command first** when the whole machine is short of memory: `oom_score_adj` 500 (`OOM_SCORE`), which the command inherits. Only with a scope: without one the command runs as before.
+- **It says why.** The caller sees only 143, 137 or a `make`'s 2, so the leader reads the scope's `memory.events` and `pids.events` and says `out of memory` or `too many processes` on stderr.
+- **The leader enters the scope by itself,** and starts the command there. When the user manager is not there or refuses, the command runs as before, without a scope, and the `release` event says why (`scope.missing`).
+- **What outlives heavy-run dies in the scope:** when heavy-run is killed, the `SIGKILL` after the grace goes to the whole scope (`cgroup.kill`), a process with a session of its own included, also when the command itself ended at the `SIGTERM`. A command that ends by itself may still leave a process behind, as before.
+- **No scope of its own:** a `heavy-run` inside another that holds a slot, which stays in that one's; and a `heavy-run` started under a memory limit of the caller's (`MemoryMax` or `MemoryHigh`, as in `systemd-run --user --scope -p MemoryMax=8G heavy-run ...`, in the slice or out of it), since the move would lift that limit. A limit on the user's manager or above holds either way and does not count.
+- **What each command took** goes in its `release` event, as `scope`: `memory_peak` (the page cache included), `anon_peak` (sampled every second), `tasks_peak`, `oom_kills` and `tasks_refused`. A limit of memory for each command comes later, chosen from about a week of these numbers on each machine.
+- **Off:** `HEAVY_RUN_SCOPE=off` in the environment, as heavy-run's own tests do.
+
+```bash
+# The heavy runs now, with their memory and tasks
+systemctl --user status heavyrun.slice
+
+# The anonymous memory of the largest runs recorded, in GiB
+jq --raw-output 'select(.scope.anon_peak) | [.scope.anon_peak / 1073741824, .scope.tasks_peak, .command] | @tsv' ~/.local/state/heavy-run/events.jsonl{.1,} | sort --general-numeric-sort --reverse | head
+```
+
 ## The guard
 
 `claude-guard-heavy-run` (`scripts/bin/claude-guard-heavy-run`, a `PreToolUse` hook on `Bash` in `claude/settings.json`) refuses a heavy command started outside `heavy-run` and names what it matched. The heavy commands are in one place, [`commands`](commands): one regular expression per line, searched in each simple command of the call, with quoted text and heredoc bodies left out. To add one, add its line, and the commands it must refuse and must let run to `scripts/tests/test_heavy_run_guard.py`.
@@ -289,10 +311,11 @@ Exit codes: the command's own; 75 when `--max-wait` passed with no slot, 79 when
 
 ## What it reuses
 
-The lock is `flock(2)` and the readings are the kernel's (`/proc/meminfo`, `/proc/pressure`): what `heavy-run` adds is the table and the wait. GNU parallel's `sem` and task-spooler (`tsp`) give a fixed number of slots and are not installed on this machine; `parallel --load` and `--memfree` hold a start on the load and the memory, with no table to test. `systemd-run --user --scope` with `CPUWeight` changes how much of the processor a run gets, not how many run: it fits inside `heavy-run` as a later step.
+The lock is `flock(2)` and the readings are the kernel's (`/proc/meminfo`, `/proc/pressure`): what `heavy-run` adds is the table and the wait. GNU parallel's `sem` and task-spooler (`tsp`) give a fixed number of slots and are not installed on this machine; `parallel --load` and `--memfree` hold a start on the load and the memory, with no table to test. The limits of a run are systemd's transient scopes ([the scope](#the-scope)); `CPUWeight` there would change how much of the processor a run gets, a later step.
 
 ## Machine effects
 
-- `~/.local/state/heavy-run/` holds `gate.lock`, `last-grant`, `cluster-ceiling.json` (once a scene has taught it), one `slot-<n>.lock` per slot ever taken and the events log (`events.jsonl`, at most 5 MiB, and `events.jsonl.1`), created by the first run; `--status`, `--table` and `--history` write nothing. To undo, with no run in progress: `rm --recursive ~/.local/state/heavy-run`.
+- `~/.local/state/heavy-run/` holds `gate.lock`, `last-grant`, `cluster-ceiling.json` (once a scene has taught it), one `slot-<n>.lock` per slot ever taken and the events log (`events.jsonl`, at most 10 MiB, and `events.jsonl.1`), created by the first run; `--status`, `--table` and `--history` write nothing. To undo, with no run in progress: `rm --recursive ~/.local/state/heavy-run`.
 - The hook is one entry of `claude/settings.json`, in force once `~/.claude/settings.json` has it; to undo, remove it.
+- `heavyrun.slice` in the user's systemd, with its limits in `/run/user/<uid>/systemd/user.control/`, made by the first run and gone at the next boot. To undo now, with no run in progress: `systemctl --user stop heavyrun.slice && systemctl --user revert heavyrun.slice`.
 - No timer, no service and no package.

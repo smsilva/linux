@@ -7,6 +7,7 @@ One line per autonomous run, measured with `scripts/numbers` and the session's l
 | Nereus, 2026-12-25 21:58 to 2026-12-26 12:06 | 14 | 2, on two machines and two accounts | 58 | 41 / 29 | 5 | 5 / 5 | 5 | 61: 31 Opus, 22 Fable, 8 Sonnet | 52% at 00:00, 60% at 11:12 |
 | Nereus, the same run extended to 2026-12-28 09:00 (the row above is its first part) | 59 | 2, on two machines and two accounts | 180 | 132 / 139 | 9 | 26 / 11 | 25 | 188: 115 Opus, 55 Fable, 14 Sonnet, 4 Haiku | 5% at the end, after its reset on 2026-12-28 at 01:00 |
 | Nereus, 2026-12-29 10:40 to 20:04, four deliveries to finish and then a stop | 9.4 | 2, on two machines and two accounts | 17, 7 of them this coordinator's | 13 / 17 | 2 | 9 / 1 | on the other machine, not counted | 9: 4 Opus, 5 Fable (aruru's) | 66% at the end, the day's goal |
+| Nereus, 2026-12-29 13:22 to 2026-12-30 18:00, one implementer and one reviewer at a time, to keep the week loose | 28.6 | 1 of this order; the numbers count the whole repository | 22 | 20 / 26 | 3 | 3 / 5 in this machine's log, 3 of them stopped with no verdict | 3 on 2026-12-30 | not counted: the sessions were cleared | 30% at the end, of a goal of 34% |
 
 ## What the runs taught
 
@@ -22,3 +23,6 @@ One line per autonomous run, measured with `scripts/numbers` and the session's l
 - **2026-12-29:** an end-to-end test with the real tools, run on the owner's word, found a bug that two reviews and every suite had missed: through the API a refusal carries no HTTP status, and the command looked at the status. When a change's proof is a test the queue does not run, say so and ask for it before the label; a test of a command also covers the way through the API, not only the direct one.
 - **2026-12-29:** that test was first refused by the machine (helm 3 where 4 is needed, a port held by an old container). Check what the test needs before asking for the owner's word.
 - **2026-12-29:** a red round came from a test already known to fail (a string the content policy refuses). The proof that the change was innocent was the same file, alone, at the same commit, with and without the fix: minutes, and the change went back with no edit.
+- **2026-12-30:** a script edited to call itself through `heavy-run` took 24 GiB and froze the desktop. A shared script that was changed runs first under a low limit of processes and memory.
+- **2026-12-30:** a test known to be flaky was about 6 times likelier to fail on a branch (26 of 340 runs against 5 of 380 on the trunk). A known flake that touches the change is measured on both before it is set aside.
+- **2026-12-30:** the browser suite was the slowest part of the merge round, 29 of its 32 minutes. The reviewer and the next implementer worked on code and node tests meanwhile, held off the browser by one file.

@@ -41,6 +41,15 @@ REFUSED = (
   "python3 - <<'EOF'\nprint(1)\nEOF\nrm -f $S/*",
 )
 
+# A whole script inside the command, the shape that stopped at a prompt on 2026-12-30 with no removal in it.
+SCRIPT = "\n".join(["print(1)"] * 30)
+LONG = (
+  f"cat > shot.py <<'E'\n{SCRIPT}\nE\npython3 shot.py",
+  f"python3 - <<'EOF'\n{SCRIPT}\nEOF",
+  f'cat <<-"EOF" > notes\n{SCRIPT}\n\tEOF',
+  f"cat > a <<A\none\nA\ncat > b <<B\n{SCRIPT}\nB",
+)
+
 ALLOWED = (
   # Ran every day with no prompt: a plain path after a cd, a variable with a path, a glob over names.
   "cd /tmp/x && rm -f notes.txt",
@@ -66,6 +75,9 @@ ALLOWED = (
   "echo done # it's fine; rm -rf $S/*",
   "cd /tmp/x; rm -f 'custom/*'",
   "cd /tmp/x; rm -f custom/\\*",
+  # A heredoc under the limit, and long text that is no heredoc.
+  "python3 - <<'EOF'\n" + "\n".join(["print(1)"] * 29) + "\nEOF",
+  "git commit -m '" + "\n".join(["a line"] * 40) + "'",
   # Another command, whatever its wildcard.
   "cd /tmp/x && ls custom/*",
   "docker rm $S/*",
@@ -94,6 +106,14 @@ class PermissionPromptGuard(unittest.TestCase):
 
   def test_the_message_names_the_target(self):
     self.assertIn("rm custom/*", run(ASKED).stderr)
+
+  def test_a_long_heredoc_is_refused_with_the_way_to_write_it(self):
+    for command in LONG:
+      with self.subTest(command=command[:40]):
+        result = run(command)
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertIn("30 lines", result.stderr)
+        self.assertIn("Write tool", result.stderr)
 
   def test_every_other_command_runs(self):
     for command in ALLOWED:

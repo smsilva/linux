@@ -889,6 +889,8 @@ class Runs(unittest.TestCase):
     self.environment.update(XDG_STATE_HOME=state.name, HOME=state.name)
     # Nereus's end-to-end tests' reservations, never the real ones of whoever runs these tests (getnereus/nereus#2640)
     self.environment["HEAVY_RUN_RESERVATIONS"] = str(self.work / "reservations")
+    # No unit in the user's systemd, except in the tests about it (Scopes)
+    self.environment["HEAVY_RUN_SCOPE"] = "off"
 
   def readings(self, **changes):
     arguments = []
@@ -1200,10 +1202,10 @@ class Runs(unittest.TestCase):
     self.assertEqual((gave_up["event"], gave_up["slots"]), ("timeout", 0))
     self.assertGreaterEqual(gave_up["waited"], 0.3)
 
-  def test_the_log_rotates_past_5_mib_keeping_one_generation(self):
+  def test_the_log_rotates_past_10_mib_keeping_one_generation(self):
     folder = self.state / "heavy-run"
     folder.mkdir()
-    old = "x" * (5 * 1024 * 1024) + "\n"
+    old = "x" * (10 * 1024 * 1024) + "\n"
     (folder / "events.jsonl").write_text(old)
     self.assertEqual(self.heavy_run("--", "true").returncode, 0)
     self.assertEqual((folder / "events.jsonl.1").read_text(), old)
@@ -1319,6 +1321,14 @@ class Runs(unittest.TestCase):
     os.kill(holder.pid, signal.SIGKILL)
     holder.communicate(timeout=10)
     self.assertTrue(self.gone(grandchild, seconds=8), "a command that ignores SIGTERM outlived the grace")
+
+  def test_with_no_user_manager_the_command_runs_and_the_release_says_why_it_had_no_scope(self):
+    environment = {"HEAVY_RUN_SCOPE": "on", **self.fake_tool("systemctl", "echo 'Failed to connect to bus' >&2; exit 1")}
+    result = self.heavy_run("--", "sh", "-c", "exit 3", environment=environment)
+    self.assertEqual((result.returncode, result.stderr), (3, ""))
+    release = json.loads((self.state / "heavy-run" / "events.jsonl").read_text().splitlines()[-1])
+    self.assertEqual(release["event"], "release")
+    self.assertTrue(release["scope"]["missing"])
 
   def test_inside_a_heavy_run_another_one_runs_at_once(self):
     # One slot, held by the outer run: without the mark the inner one would wait for its own parent
@@ -2096,6 +2106,136 @@ class Runs(unittest.TestCase):
     self.assertEqual(table.returncode, 0)
     self.assertIn("| cpu pressure |", table.stdout)
     self.assertIn(table.stdout, README.read_text(), "claude/heavy-run/README.md is not showing `heavy-run --table`")
+
+
+def user_manager():
+  """Whether this session has a systemd to ask for a scope: a CI runner or a container may have none."""
+  try:
+    return subprocess.run(["busctl", "--user", "status"], capture_output=True, timeout=5).returncode == 0
+  except (OSError, subprocess.TimeoutExpired):
+    return False
+
+
+def limited_here():
+  """Whether these tests run under a memory limit already, where heavy-run rightly asks for no scope."""
+  module = load()
+  folder = module.own_cgroup()
+  return folder is None or module.limited_outside(folder)
+
+
+class Scopes(Runs):
+  """The real user manager, in a slice of this run's own and with few tasks; the inherited tests run in a scope too."""
+
+  SLICE = f"heavyruntest{os.getpid()}.slice"
+  SMALL_SLICE = f"heavyruntestoom{os.getpid()}.slice"
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    cls.addClassCleanup(cls.remove_slices)
+
+  @classmethod
+  def remove_slices(cls):
+    for action in ("stop", "revert"):  # revert takes the limits' files away
+      with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        subprocess.run(["systemctl", "--user", action, cls.SLICE, cls.SMALL_SLICE], capture_output=True, timeout=20)
+
+  def setUp(self):
+    if not user_manager() or limited_here():
+      self.skipTest("no user manager, or a memory limit around these tests")
+    super().setUp()
+    self.environment.update(HEAVY_RUN_SCOPE="on", HEAVY_RUN_SLICE=self.SLICE, HEAVY_RUN_TASKS_MAX="200")
+
+  def released(self):
+    lines = (self.state / "heavy-run" / "events.jsonl").read_text().splitlines()
+    return [event for event in map(json.loads, lines) if event["event"] == "release"][-1]
+
+  def test_the_command_runs_in_a_scope_of_its_own_under_the_slice(self):
+    for small in (False, True):
+      with self.subTest(small=small):
+        result = self.heavy_run("--", "sh", "-c", "cat /proc/self/cgroup /proc/self/oom_score_adj", small=small)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertRegex(result.stdout, "/" + re.escape(self.SLICE) + r"/heavyrun-\d+-\d+\.scope\n500\n$")
+
+  def test_the_slice_has_a_memory_limit_and_the_scope_a_limit_of_tasks(self):
+    show = "cd /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); cat pids.max ../memory.max ../memory.swap.max"
+    tasks, memory, swap = self.heavy_run("--", "sh", "-c", show).stdout.split()
+    total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    self.assertEqual((tasks, swap), ("200", str(1024 ** 3)))
+    self.assertAlmostEqual(int(memory) / total, 0.6, places=2)
+
+  def test_the_release_records_what_the_command_took(self):
+    self.heavy_run("--", sys.executable, "-c", "import time; held = bytearray(b'x' * 60_000_000); time.sleep(2.5)")
+    scope = self.released()["scope"]
+    self.assertRegex(scope["unit"], r"^heavyrun-.*\.scope$")
+    self.assertGreater(scope["anon_peak"], 55_000_000)
+    self.assertGreaterEqual(scope["memory_peak"], scope["anon_peak"])
+    self.assertGreaterEqual(scope["tasks_peak"], 2)
+    self.assertEqual((scope["oom_kills"], scope["tasks_refused"]), (0, 0))
+
+  def test_a_run_inside_another_stays_in_its_scope(self):
+    inner = [str(SCRIPT), *self.readings(), "--", "cat", "/proc/self/cgroup"]
+    result = self.heavy_run("--", "sh", "-c", f"cat /proc/self/cgroup; {shlex.join(inner)}")
+    outer, nested = result.stdout.splitlines()
+    self.assertEqual(outer, nested)
+
+  def test_too_many_processes_are_refused_and_said(self):
+    script = "import os, time\nfor _ in range(40):\n  try:\n    pid = os.fork()\n  except OSError:\n    break\n  if not pid:\n    time.sleep(1); os._exit(0)\n"
+    result = self.heavy_run("--", sys.executable, "-c", script, environment={"HEAVY_RUN_TASKS_MAX": "20"})
+    self.assertIn("reached its 20 tasks", result.stderr)
+
+  def test_a_process_that_left_the_group_dies_with_heavy_run_after_the_grace(self):
+    # The group's SIGKILL never reached a process with a session of its own
+    holder = self.holder("trap '' TERM; setsid sleep 300 & echo $! > grandchild; wait", environment={"HEAVY_RUN_LEAD_GRACE": "1"})
+    grandchild = self.grandchild(holder)
+    os.kill(holder.pid, signal.SIGKILL)
+    holder.communicate(timeout=10)
+    self.assertTrue(self.gone(grandchild, seconds=8), "a process in a session of its own outlived heavy-run")
+
+  def test_what_the_command_leaves_dies_after_the_grace_when_the_command_dies_at_the_sigterm(self):
+    # The leader left its loop with the command, before the scope's SIGKILL
+    holder = self.holder("setsid sleep 300 & echo $! > grandchild; wait", environment={"HEAVY_RUN_LEAD_GRACE": "1"})
+    grandchild = self.grandchild(holder)
+    os.kill(holder.pid, signal.SIGKILL)
+    holder.communicate(timeout=10)
+    self.assertTrue(self.gone(grandchild, seconds=8), "a process the command left behind outlived heavy-run")
+
+  def under(self, *options):
+    """A run started in a scope of the caller's with these options: its cgroup, its oom_score_adj and its release."""
+    command = [str(SCRIPT), *self.readings(), "--settle", "0", "--", *AS_SUITE, "cat", "/proc/self/cgroup", "/proc/self/oom_score_adj"]
+    result = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", *options, *command],
+                            capture_output=True, text=True, cwd=self.work, env={**os.environ, **self.environment}, timeout=30)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    cgroup, score = result.stdout.splitlines()
+    return cgroup, score, self.released()["scope"]
+
+  def test_a_memory_limit_of_the_caller_is_kept(self):
+    own = pathlib.Path("/proc/self/oom_score_adj").read_text().strip()
+    for options in (["-p", "MemoryMax=1G"], ["-p", "MemoryHigh=1G"], ["--slice", self.SLICE, "-p", "MemoryMax=1G"]):
+      with self.subTest(options=options):
+        cgroup, score, scope = self.under(*options)
+        self.assertNotIn("/heavyrun-", cgroup)
+        self.assertIn("limit of the caller", scope["missing"])
+        self.assertEqual(score, own)
+
+  def test_a_scope_of_the_caller_with_no_limit_is_left_for_one_of_heavy_runs(self):
+    for options in ([], ["--slice", self.SLICE]):
+      with self.subTest(options=options):
+        self.assertIn(f"/{self.SLICE}/heavyrun-", self.under(*options)[0])
+
+  def test_out_of_memory_ends_the_command_and_says_why(self):
+    # 200 MiB for the slice of this test alone: the kernel ends the command in it, and nothing else of the machine
+    source = self.work / "heavy-run"
+    source.write_text(SCRIPT.read_text().replace('"MemoryMax=60%", "MemorySwapMax=1G"', '"MemoryMax=200M", "MemorySwapMax=0"'))
+    source.chmod(0o755)
+    self.assertIn("MemoryMax=200M", source.read_text())
+    hog = "held = []\nfor _ in range(100):\n  held.append(bytearray(b'x' * 10_000_000))"
+    result = subprocess.run([source, *self.readings(), "--settle", "0", "--", *AS_SUITE, sys.executable, "-c", hog],
+                            capture_output=True, text=True, cwd=self.work, timeout=60,
+                            env={**self.environment, "HEAVY_RUN_SLICE": self.SMALL_SLICE})
+    self.assertIn(result.returncode, (128 + signal.SIGKILL, 128 + signal.SIGTERM), result.stderr)
+    self.assertIn("out of memory", result.stderr)
+    self.assertGreaterEqual(self.released()["scope"]["oom_kills"], 1)
 
 
 if __name__ == "__main__":

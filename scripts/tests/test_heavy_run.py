@@ -28,6 +28,7 @@ import unittest.mock
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "bin" / "heavy-run"
 README = pathlib.Path(__file__).resolve().parents[2] / "claude" / "heavy-run" / "README.md"
 GAVE_UP = 75
+TOO_DEEP = 78
 AS_SUITE = ("env", "RUN=make deck-test")  # before a command: it runs the same, in the class of a suite, so it takes a slot
 CANCELLED = 79
 
@@ -884,7 +885,7 @@ class Runs(unittest.TestCase):
     self.state = pathlib.Path(state.name)
     self.work = pathlib.Path(work.name)
     # Outside any slot and with no session name, whatever runs these tests
-    self.environment = {name: value for name, value in os.environ.items() if name not in ("HEAVY_RUN_SLOT", "HEAVY_RUN_SMALL", "AGENT_NAME", "AGENT_NAME_STATE_DIR", "TMUX", "TMUX_PANE")}
+    self.environment = {name: value for name, value in os.environ.items() if name not in ("HEAVY_RUN_SLOT", "HEAVY_RUN_SMALL", "HEAVY_RUN_DEPTH", "AGENT_NAME", "AGENT_NAME_STATE_DIR", "TMUX", "TMUX_PANE")}
     self.environment.update(XDG_STATE_HOME=state.name, HOME=state.name)
     # Nereus's end-to-end tests' reservations, never the real ones of whoever runs these tests (getnereus/nereus#2640)
     self.environment["HEAVY_RUN_RESERVATIONS"] = str(self.work / "reservations")
@@ -1323,6 +1324,25 @@ class Runs(unittest.TestCase):
     # One slot, held by the outer run: without the mark the inner one would wait for its own parent
     result = self.heavy_run("--", str(SCRIPT), *self.readings(cores=4), "--max-wait", "0", "--", "echo", "inner", cores=4)
     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "inner\n", ""))
+
+  def test_a_script_that_runs_itself_through_heavy_run_is_refused_past_the_deepest_level(self):
+    # 2026-12-30: 1857 processes and 24 GiB in 9 minutes. The script counts its own runs and stops at 15 by itself, so
+    # this test never does that again when the refusal is missing.
+    script = self.work / "again"
+    for small in (True, False):
+      with self.subTest(small=small):
+        runs = self.work / f"runs-{small}"
+        words = "" if small else "env 'RUN=make deck-test' "
+        script.write_text(f'#!/bin/sh\necho run >> {runs}\n[ "$(wc -l < {runs})" -lt 15 ] || exit 0\nexec {SCRIPT} -- {words}{script}\n')
+        script.chmod(0o755)
+        result = self.heavy_run("--", str(script), small=small)
+        self.assertEqual(result.returncode, TOO_DEEP, result.stderr)
+        self.assertEqual(len(runs.read_text().splitlines()), 8)
+        self.assertEqual(result.stderr.count("8 levels deep"), 1, result.stderr)
+
+  def test_a_depth_that_is_no_number_never_stops_a_run(self):
+    result = self.heavy_run("--", "echo", "ran", environment={"HEAVY_RUN_DEPTH": "x"})
+    self.assertEqual((result.returncode, result.stdout), (0, "ran\n"))
 
   def test_an_unknown_reading_name_or_value_is_refused(self):
     for reading in ("cluster-banned=1", "cluster-ceiling=0", "cluster-ceiling=1.5", "cluster-memory=-1", "temperature=40", "cpu-pressure=high", "cpu-pressure=nan", "cpu-pressure=-1", "call=no", "load=1", "window-forecast=50", "cores=0", "cpu-pressure", "clusters=1.5", "clusters=-1"):

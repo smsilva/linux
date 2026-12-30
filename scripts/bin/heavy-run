@@ -24,7 +24,8 @@ killed run leaves as well. The time of the last grant is in last-grant, next to 
 and every decision (grant, wait, pause, release, timeout) is one JSON line of events.jsonl, which --history reads.
 
 Exit codes: the command's own; 75 when --max-wait passed with no slot, 79 when the run was cancelled in the line, 73
-when the state folder cannot be written (the command did not run in any of them). --cancel exits 0 when the entry is
+when the state folder cannot be written, 78 when it is 8 levels deep, one heavy-run inside another (the command did not
+run in any of them). --cancel exits 0 when the entry is
 cancelled and 1 when it is refused.
 
 Examples:
@@ -74,6 +75,12 @@ INSIDE = "HEAVY_RUN_SLOT"  # set for the command: a heavy-run started inside it 
 # Set for a small command, which holds no slot: only a small heavy-run started inside it runs at once, so a script never
 # brings a suite or a scene past the slots. Its value is the small one's pid.
 INSIDE_SMALL = "HEAVY_RUN_SMALL"
+# How many heavy-runs the command is inside of. One inside another runs at once in most cases, so a script that runs
+# itself through heavy-run would go on until the memory is gone (2026-12-30: 1857 processes, 24 GiB). A real run is 2 or
+# 3 levels deep.
+DEPTH = "HEAVY_RUN_DEPTH"
+MAX_DEPTH = 8
+TOO_DEEP = 78              # EX_CONFIG
 GAVE_UP = 75               # EX_TEMPFAIL
 NO_STATE = 73              # EX_CANTCREAT
 CANCELLED = 79             # cancelled in the line (heavy-run --cancel): past sysexits.h, so none of its meanings
@@ -1692,6 +1699,14 @@ def die_with(parent):
   return before_exec
 
 
+def depth():
+  """How many heavy-runs this one is inside of; a value that is no number is none."""
+  try:
+    return max(0, int(os.environ.get(DEPTH) or 0))
+  except ValueError:
+    return 0
+
+
 def run(command, environment=None, sample=None):
   """Runs the command under a leader (lead, this same script), which does not inherit the lock: a process the command
   leaves behind never keeps the slot. The leader starts a session and a process group of its own and dies with
@@ -1712,6 +1727,7 @@ def run(command, environment=None, sample=None):
   for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(signum, pass_on)
   leader = [sys.executable, str(pathlib.Path(__file__).resolve()), "--lead", "--", *command]
+  environment = {**(os.environ if environment is None else environment), DEPTH: str(depth() + 1)}
   try:
     child = subprocess.Popen(leader, env=environment, start_new_session=True, preexec_fn=die_with(os.getpid()))
   except OSError as error:
@@ -1825,6 +1841,9 @@ def main():
     parser.error("a command to run, --status or --table")
   if arguments.lead:
     return lead(command)
+  if depth() >= MAX_DEPTH:
+    say(f"refused: already {MAX_DEPTH} levels deep, one heavy-run inside another; a script that runs itself through heavy-run never ends: {shlex.join(command)}")
+    return TOO_DEEP
   if os.environ.get(INSIDE):
     return run(command)
 

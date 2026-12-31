@@ -8,6 +8,7 @@ One line per autonomous run, measured with `scripts/numbers` and the session's l
 | Nereus, the same run extended to 2026-12-28 09:00 (the row above is its first part) | 59 | 2, on two machines and two accounts | 180 | 132 / 139 | 9 | 26 / 11 | 25 | 188: 115 Opus, 55 Fable, 14 Sonnet, 4 Haiku | 5% at the end, after its reset on 2026-12-28 at 01:00 |
 | Nereus, 2026-12-29 10:40 to 20:04, four deliveries to finish and then a stop | 9.4 | 2, on two machines and two accounts | 17, 7 of them this coordinator's | 13 / 17 | 2 | 9 / 1 | on the other machine, not counted | 9: 4 Opus, 5 Fable (aruru's) | 66% at the end, the day's goal |
 | Nereus, 2026-12-29 13:22 to 2026-12-30 18:00, one implementer and one reviewer at a time, to keep the week loose | 28.6 | 1 of this order; the numbers count the whole repository | 22 | 20 / 26 | 3 | 3 / 5 in this machine's log, 3 of them stopped with no verdict | 3 on 2026-12-30 | not counted: the sessions were cleared | 30% at the end, of a goal of 34% |
+| Nereus, 2026-12-30 18:00 to 23:15, until the day's goal of the weekly limit, one implementer at a time | 5.2 | 1 of this order; the numbers count the whole repository | 8 | 9 / 9 | 2 | 5 / 1 | 4 | 4: 3 Opus, 1 Fable | 32% at the end, of a goal of 34% |
 
 ## What the runs taught
 
@@ -26,3 +27,5 @@ One line per autonomous run, measured with `scripts/numbers` and the session's l
 - **2026-12-30:** a script edited to call itself through `heavy-run` took 24 GiB and froze the desktop. A shared script that was changed runs first under a low limit of processes and memory.
 - **2026-12-30:** a test known to be flaky was about 6 times likelier to fail on a branch (26 of 340 runs against 5 of 380 on the trunk). A known flake that touches the change is measured on both before it is set aside.
 - **2026-12-30:** the browser suite was the slowest part of the merge round, 29 of its 32 minutes. The reviewer and the next implementer worked on code and node tests meanwhile, held off the browser by one file.
+- **2026-12-30:** a browser suite of one branch and a merge round wanted the machine at the same time. Pausing the queue's watcher between two rounds for an hour let the suite run alone, and three pull requests then went green in one round instead of two.
+- **2026-12-30:** a branch passed 1431 node tests and a code review, and its first browser run then found three bugs, 80 minutes after the code was written. The branch's own new browser file runs alone in the first gap between two rounds; only the whole comparison waits.

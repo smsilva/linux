@@ -133,7 +133,7 @@ Tests and reviews change nothing on the other's branch: the result goes on its p
 2. **Trial first:** merge them all in one detached worktree and run there the whole check suite, the browser tests when a screen changed and the tests on a throwaway cluster when a controller or the API changed, before any label. The contract and end-to-end suites stay with the queue; the real tools stay with the owner, but for a test they permitted (section 3). Most lost rounds came from a suite the trial had skipped.
 3. After each rebase, even one with no conflict, run the branch's own test files and the checks that take seconds before the push; the long suites wait for a slot after them.
 4. Compare each pull request's head with the tested commit, then label. Push nothing to a labelled branch.
-5. While a round runs, build the next batch; pause other heavy runs, since they fight for the same slots.
+5. Once a round has started, read which pull requests left the batch (a conflict takes one out in the first minute) and resolve it at once. While a round runs, build the next batch; pause other heavy runs, since they fight for the same slots.
 6. A red round: read the failure, classify it (`claude/rules/fable.md`), fix the cause, start again without waiting for the other suites when the round is already lost.
 7. On the trunk: deploy when section 3 allows it, and prove it with an output only the new build gives.
 

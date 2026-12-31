@@ -12,12 +12,17 @@ show_tips() {
 
       ${this_script_name}                            start a new session
       ${this_script_name} "<prompt>"                 start a new session with a first prompt
+      ${this_script_name} -- "<prompt>"              the same, for a prompt that may start with a dash; last on the line
       ${this_script_name} -c, --continue             continue the latest session in this folder
       ${this_script_name} -r, --resume               pick a session to resume from a list
       ${this_script_name} -r, --resume <name-or-id>  resume that session
       ${this_script_name} -n, --name <name>          start it under that agent name; fails when the name is in use
       ${this_script_name} -t, --title <words>        show it as "<name>: <words>" in the Claude app (Remote Control only)
       ${this_script_name} -j, --room [room]          connect it to a Nereus room, also with -n and -r <name-or-id> or -c (default: the folder's git origin)
+      ${this_script_name} -j <room> --model <model> "<prompt>"  the same, with a model and a first prompt, typed for you (in tmux)
+      ${this_script_name} -F, --from-room            with --room: anyone in the room wakes the session when it is idle (in tmux)
+      ${this_script_name} -f, --from <login>         with --room: only you, that login and the agents of both wake it (your own login: you alone)
+      ${this_script_name} -o, --room-optional        with --room: start without the room when it cannot be joined
       ${this_script_name} -l, --local                start it with Remote Control off (AGENT_REMOTE=false: always off)
       ${this_script_name} -p, --print <prompt>       print the answer and exit (Remote Control off)
       ${this_script_name} -h, --help                 show this help
@@ -31,8 +36,9 @@ EOF
 # agent-name before Claude Code starts, and the run fails when another session holds it. -t and --title are this
 # script's too: the Claude app shows the session as "<name>: <title>" (the --remote-control name), while the agent name,
 # the address other sessions use, stays one word; a /rename would change that address too. -j and --room are this
-# script's as well: "nereus rooms join" opens Claude Code in place of this script, and takes no prompt; of
-# Claude Code's options it takes --resume and --continue.
+# script's as well: "nereus rooms join" opens Claude Code in place of this script; of Claude Code's options it takes
+# --resume and --continue. The model goes in the environment (ANTHROPIC_MODEL), and the first prompt is typed in this tmux
+# pane, as is what --from-room asks of the session.
 remote="true"
 if [[ "${AGENT_REMOTE}" == "false" ]]; then
   remote="false"
@@ -42,9 +48,34 @@ requested_name=""
 title=""
 in_room="false"
 room=""
+from_room="false"
+from_given="false"
+from_login=""
+room_optional="false"
 previous=""
 arguments=()
+# What follows --, and the -- itself: the prompt, never an option
+prompt_arguments=()
+
+# The options that say who wakes the session never have a last one that wins
+refuse() {
+  echo "${this_script_name}: ${1?}" >&2
+  exit 1
+}
+
+take_the_room() {
+  [[ -n "${1}" ]] || refuse "--room needs a room's name, or nothing after it for the folder's git origin"
+  room="${1}"
+}
+
+take_the_login() {
+  # As Triton takes one: it goes in the line typed in the session. An empty one would lift the restriction
+  [[ "${1}" =~ ^[a-z0-9][a-z0-9._@-]{0,62}$ ]] || refuse "--from needs a login, such as ana"
+  from_login="${1}"
+}
+
 for argument in "${@}"; do
+  shift
   if [[ "${previous}" == "-n" || "${previous}" == "--name" ]]; then
     requested_name="${argument}"
     previous=""
@@ -55,20 +86,41 @@ for argument in "${@}"; do
     previous=""
     continue
   fi
+  if [[ "${previous}" == "-f" || "${previous}" == "--from" ]]; then
+    take_the_login "${argument}"
+    previous=""
+    continue
+  fi
   # The room is optional: an option right after --room is not its name
   if [[ ( "${previous}" == "-j" || "${previous}" == "--room" ) && "${argument}" != -* ]]; then
-    room="${argument}"
+    take_the_room "${argument}"
     previous=""
     continue
   fi
   previous="${argument}"
-  if [[ "${argument}" == "-j" || "${argument}" == "--room" ]]; then
+  if [[ "${argument}" == "--" ]]; then
+    prompt_arguments=(-- "${@}")
+    break
+  fi
+  if [[ "${argument}" == "-j" || "${argument}" == "--room" || "${argument}" == --room=* ]]; then
+    [[ "${in_room}" == "false" ]] || refuse "give one --room"
     in_room="true"
+    [[ "${argument}" != --room=* ]] || take_the_room "${argument#--room=}"
     continue
   fi
-  if [[ "${argument}" == --room=* ]]; then
-    in_room="true"
-    room="${argument#--room=}"
+  if [[ "${argument}" == "-F" || "${argument}" == "--from-room" ]]; then
+    [[ "${from_room}" == "false" ]] || refuse "give one --from-room"
+    from_room="true"
+    continue
+  fi
+  if [[ "${argument}" == "-f" || "${argument}" == "--from" || "${argument}" == --from=* ]]; then
+    [[ "${from_given}" == "false" ]] || refuse "give one --from"
+    from_given="true"
+    [[ "${argument}" != --from=* ]] || take_the_login "${argument#--from=}"
+    continue
+  fi
+  if [[ "${argument}" == "-o" || "${argument}" == "--room-optional" ]]; then
+    room_optional="true"
     continue
   fi
   if [[ "${argument}" == "-n" || "${argument}" == "--name" || "${argument}" == "-t" || "${argument}" == "--title" ]]; then
@@ -106,7 +158,7 @@ fi
 set -- "${arguments[@]}"
 
 # Bare words that look like a mistyped option, not a first prompt
-if [[ $# -eq 1 && "${1}" =~ ^(r|c|-resume|-continue|--r|--c|resume|continue|h|help|-h|--help)$ ]]; then
+if [[ $# -eq 1 && "${#prompt_arguments[@]}" -eq 0 && "${1}" =~ ^(r|c|-resume|-continue|--r|--c|resume|continue|h|help|-h|--help)$ ]]; then
   if [[ "${1}" =~ ^(h|help|-h|--help)$ ]]; then
     show_tips
     exit 0
@@ -116,8 +168,24 @@ if [[ $# -eq 1 && "${1}" =~ ^(r|c|-resume|-continue|--r|--c|resume|continue|h|he
   exit 1
 fi
 
+[[ "${from_given}" == "false" || -n "${from_login}" ]] || refuse "--from needs a login, such as ana"
+[[ "${from_given}" == "false" || "${from_room}" == "false" ]] || refuse "give one of the two: --from-room or --from"
+if [[ "${in_room}" == "false" && ( "${from_room}" == "true" || "${from_given}" == "true" || "${room_optional}" == "true" ) ]]; then
+  option="--room-optional"
+  [[ "${from_given}" == "false" ]] || option="--from"
+  [[ "${from_room}" == "false" ]] || option="--from-room"
+  echo "${this_script_name}: ${option} needs --room" >&2
+  exit 1
+fi
+
 resume_options=()
+model=""
+first_prompt=""
 if [[ "${in_room}" == "true" ]]; then
+  if [[ -n "${room}" && ! "${room}" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+    printf '%s: not a room'"'"'s name: %q\n' "${this_script_name}" "${room}" >&2
+    exit 1
+  fi
   # A previous session goes on in the room; "nereus rooms join" has no list to pick one from, so --resume needs it
   while [[ $# -gt 0 ]]; do
     case "${1}" in
@@ -139,20 +207,47 @@ if [[ "${in_room}" == "true" ]]; then
         fi
         resume_options=(--resume "${resumed}")
         ;;
+      --model | --model=* )
+        if [[ "${1}" == --model=* ]]; then
+          model="${1#--model=}"
+          shift
+        else
+          model="${2:-}"
+          shift "$(( $# > 1 ? 2 : 1 ))"
+        fi
+        if [[ -z "${model}" || "${model}" == -* ]]; then
+          echo "${this_script_name}: --model needs a model" >&2
+          exit 1
+        fi
+        ;;
       * )
-        echo "${this_script_name}: --room takes only --name, --title, --local, --continue and --resume <name-or-id>, not: ${*}" >&2
-        exit 1
+        if [[ -z "${1}" || "${1}" == -* || -n "${first_prompt}" ]]; then
+          echo "${this_script_name}: --room takes only --name, --title, --local, --model, --from-room, --from, --room-optional, --continue, --resume <name-or-id> and one prompt, not: ${*}" >&2
+          exit 1
+        fi
+        first_prompt="${1}"
+        shift
         ;;
     esac
   done
+  if [[ "${#prompt_arguments[@]}" -gt 0 ]]; then
+    [[ "${#prompt_arguments[@]}" -eq 2 && -n "${prompt_arguments[1]}" && -z "${first_prompt}" ]] \
+      || refuse "--room takes one prompt, in one argument"
+    first_prompt="${prompt_arguments[1]}"
+  fi
   # A new name would rename the session, and the room's messages to the old one would reach nobody
   if [[ "${#resume_options[@]}" -gt 0 && -z "${requested_name}" ]]; then
     echo "${this_script_name}: ${resume_options[0]} with --room needs --name, the name the session had" >&2
     exit 1
   fi
+  if [[ -z "${TMUX_PANE:-}" && ( -n "${first_prompt}" || "${from_room}" == "true" || "${from_given}" == "true" ) ]]; then
+    echo "${this_script_name}: a prompt, --from-room or --from with --room needs a tmux pane, where it is typed" >&2
+    exit 1
+  fi
   if ! command -v nereus > /dev/null; then
     echo "${this_script_name}: --room needs the nereus CLI, which is not on the PATH" >&2
-    exit 1
+    [[ "${room_optional}" == "true" ]] || exit 1
+    in_room="false"
   fi
 fi
 
@@ -181,7 +276,7 @@ if command -v agent-name > /dev/null; then
   fi
 fi
 
-# Last on the line: its name is optional, so anywhere else it would take the first prompt as the name
+# Last of the options: its name is optional, so anywhere else it would take the first prompt as the name
 remote_options=()
 if [[ "${remote}" == "true" ]]; then
   remote_title="${session_name}"
@@ -191,27 +286,154 @@ if [[ "${remote}" == "true" ]]; then
   remote_options=(--remote-control ${remote_title:+"${remote_title}"})
 fi
 
+# How the start in the room went, for whoever opened this pane (claude-anchored-session): "wakes" (the join itself lets the
+# room wake the session), "waits" (the session was asked to run the wait), "typed" (the first prompt was, with no wait
+# asked for), "untyped" (something was not typed) or "none" (started without the room)
+tell_the_pane() {
+  [[ -z "${TMUX_PANE:-}" ]] || tmux set-option -p -t "${TMUX_PANE}" @agent_room "${1?}" 2> /dev/null
+}
+
+# The line typed as the first prompt: the prompt itself when the keyboard gives it unchanged, else one that names a file.
+# Typed, a first ! or ? is a key of Claude Code's, @ opens its list of files, a last \ breaks the line, and a long text
+# shows as a paste
+line_of_the_prompt() {
+  if [[ "${first_prompt}" =~ ^[[:alnum:]/] && "${first_prompt}" != *[[:cntrl:]@]* && "${first_prompt}" != *"\\" ]] \
+    && (( ${#first_prompt} <= 300 )); then
+    echo "${first_prompt}"
+    return 0
+  fi
+  printf '%s\n' "${first_prompt}" > "${prompt_file}"
+  echo "Your first prompt is in the file ${prompt_file}: read it whole and do what it says."
+}
+
+# Whether a peer's message wakes this session, as it tells the room: "ask" once the wake of the join works, "no" when it
+# does not (channels are off), nothing while that is not known
+woken_by_the_room() {
+  timeout 10 nereus rooms peer list --output json < /dev/null 2> /dev/null \
+    | jq --raw-output --arg agent "${session_name}" \
+      '[.[] | select(.spec.agent == $agent and .status.phase == "Ready") | .status.wakes] | unique | if length == 1 then .[0] // empty else empty end' 2> /dev/null
+}
+
+# Runs beside the join: ends a join that does not open Claude Code, then types in its pane
+beside_the_join() {
+  local woken
+  local tries
+
+  for (( tries = 0; tries < 25; tries++ )); do
+    if ps -o comm= --ppid "${$}" | grep --quiet --line-regexp claude; then
+      echo "claude" > "${state_file}"
+      break
+    fi
+    sleep 1
+  done
+  if (( tries == 25 )); then
+    # A login page that waits for a browser, most of all; without --room-optional a person is there to see it
+    [[ "${room_optional}" == "false" ]] || pkill -TERM --parent "${$}" --exact nereus
+    return 0
+  fi
+  [[ -n "${first_prompt}" || "${from_room}" == "true" || "${from_given}" == "true" ]] || return 0
+
+  if ! reach_prompt 300; then
+    tell_the_pane untyped
+    return 0
+  fi
+  # The session's URL is on the screen for a moment: whoever opened this pane reads it before a turn moves it away
+  if [[ "${remote}" == "true" ]]; then
+    for (( tries = 0; tries < 20; tries++ )); do
+      screen_of "${TMUX_PANE}" | grep --quiet --fixed-strings 'remote-control is active' && break
+      sleep 1
+    done
+  fi
+  sleep 2
+  if [[ -n "${first_prompt}" ]] && ! type_line "$(line_of_the_prompt)"; then
+    tell_the_pane untyped
+    return 0
+  fi
+  if [[ "${from_given}" == "true" ]]; then
+    # The join's own wake is off (--no-wake), so this wait is the one way in
+    if type_line "You are in a Nereus room. Run \`nereus rooms wait --from ${from_login}\` as a background command, and again each time it ends with a message, always with that --from: the owner chose who wakes you. If it is refused, tell the owner."; then
+      tell_the_pane waits
+    else
+      tell_the_pane untyped
+    fi
+    return 0
+  fi
+  if [[ "${from_room}" == "false" ]]; then
+    tell_the_pane typed
+    return 0
+  fi
+
+  for (( tries = 0; tries < 10; tries++ )); do
+    woken="$(woken_by_the_room)"
+    [[ "${woken}" != "ask" && "${woken}" != "no" ]] || break
+    sleep 2
+  done
+  if [[ "${woken}" == "ask" ]]; then
+    tell_the_pane wakes
+  elif type_line "You are in a Nereus room. Run \`nereus rooms wait --from-room\` as a background command, and again each time it ends with a message, so anyone in the room wakes you when idle. If it says the session was started with the wake, that is done already; if it is refused for another reason, tell the owner."; then
+    tell_the_pane waits
+  else
+    tell_the_pane untyped
+  fi
+}
+
+joined="false"
 if [[ "${in_room}" == "true" ]]; then
+  joined="true"
   # Only a title turns Remote Control on in "nereus rooms join" (40 characters at most), so a run without one gets it
   room_options=()
   if [[ "${remote}" == "true" ]]; then
     title="${title:-room${room:+ ${room}}}"
     room_options=(--title "${title:0:40}")
   fi
-  nereus rooms join \
+  # The join's own wake lets anyone in the room in, so --from turns it off and leaves the wait alone
+  if [[ "${from_given}" == "true" ]]; then
+    room_options+=(--no-wake)
+  fi
+  model_environment=()
+  if [[ -n "${model}" ]]; then
+    model_environment=(env "ANTHROPIC_MODEL=${model}")
+  fi
+
+  helper=""
+  if [[ -n "${first_prompt}" || "${from_room}" == "true" || "${from_given}" == "true" || "${room_optional}" == "true" ]]; then
+    source claude-pane || exit 1
+    state_file="$(mktemp --tmpdir agent-room.XXXXXX)"
+    prompt_file="$(mktemp --tmpdir agent-prompt.XXXXXX)"
+    trap 'rm --force "${state_file}" "${prompt_file}"' EXIT
+    beside_the_join &
+    helper="${!}"
+  fi
+
+  "${model_environment[@]}" nereus rooms join \
     ${room:+"${room}"} \
     --permission-mode bypassPermissions \
     "${name_options[@]}" \
     "${room_options[@]}" \
     "${resume_options[@]}"
-else
+  exit_code="${?}"
+
+  if [[ -n "${helper}" ]]; then
+    # Nothing is typed in this pane once the join is over
+    kill "${helper}" 2> /dev/null
+    wait "${helper}" 2> /dev/null
+  fi
+  if [[ "${room_optional}" == "true" && "${exit_code}" -ne 0 && ! -s "${state_file}" ]]; then
+    echo "${this_script_name}: the room${room:+ ${room}} was not joined; starting without a room" >&2
+    joined="false"
+  fi
+fi
+
+if [[ "${joined}" == "false" ]]; then
+  [[ "${room_optional}" == "false" ]] || tell_the_pane none
   claude \
     --permission-mode bypassPermissions \
     "${name_options[@]}" \
-    "${@}" \
-    "${remote_options[@]}"
+    "${arguments[@]}" \
+    "${remote_options[@]}" \
+    "${prompt_arguments[@]}"
+  exit_code="${?}"
 fi
-exit_code="${?}"
 
 # The SessionEnd hook frees the window; a claude that died without it leaves the window named: free it here,
 # when it still bears this session's name

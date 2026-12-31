@@ -12,6 +12,14 @@ show_usage() {
   turns on Remote Control), so the session can be driven from the phone or
   claude.ai/code. Prints the window, the pane and the session's URL.
 
+  The session starts in a Nereus room, where anyone in the room can wake it when
+  it is idle: the room given with --room, else the first one, by name, with
+  agents in it besides this one. With no such room, no nereus, or a login or an
+  API that fails, it starts without a room and one line on stderr says why.
+
+  The session runs with bypass permissions: a message that wakes it runs a turn
+  nobody approves. --from narrows who may wake it, --no-room keeps it out.
+
     Options:
 
       -h,  --help          Show this help
@@ -21,6 +29,10 @@ show_usage() {
       -n,  --name          Name of the new tmux window (default: the session's name, set by agent)
       -T,  --title         Two or three words on the work, shown as "<agent>: <title>" in the Claude app
                            (agent --title); the agent name stays one word (default: none, the name alone)
+      -j,  --room          Room to start in; fails when it does not exist (default: the first with agents in it)
+      -F,  --from          Login that may wake the idle session, with you and the agents of both; your own login: you
+                           alone (default: anyone in the room)
+      -N,  --no-room       Start without a room
       -m,  --model         Model of the session (default: the one in Claude Code's settings)
       -p,  --prompt        First prompt of the session, as text (default: none)
       -f,  --prompt-file   File holding the first prompt; fails when it is not a readable file
@@ -35,6 +47,12 @@ show_usage() {
       ${this_script_name} --agent ishtar --prompt "Follow your session prompt"
 
       ${this_script_name} --title "user onboarding"
+
+      ${this_script_name} --room nereus --model opus --prompt "Continue issue #123 from its last comment"
+
+      ${this_script_name} --from ana
+
+      ${this_script_name} --no-room
 
       ${this_script_name} --prompt "Continue issue #123 from its last comment"
 
@@ -51,6 +69,9 @@ first_prompt=""
 prompt_value=""
 prompt_file=""
 model=""
+room=""
+from_login=""
+no_room="false"
 timeout_seconds="30"
 
 while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
@@ -80,9 +101,39 @@ while [[ "${1}" =~ ^- && ! "${1}" == "--" ]]; do
       title="${1?}"
       ;;
 
+    -j | --room )
+      shift
+      if [ -n "${room}" ] || [ -z "${1?}" ]; then
+        echo "Give one --room, with a room's name." >&2
+        exit 1
+      fi
+      room="${1}"
+      ;;
+
+    -F | --from )
+      shift
+      if [ -n "${from_login}" ]; then
+        echo "Give one --from." >&2
+        exit 1
+      fi
+      from_login="${1?}"
+      if [[ ! "${from_login}" =~ ^[a-z0-9][a-z0-9._@-]{0,62}$ ]]; then
+        echo "--from needs a login, such as ana." >&2
+        exit 1
+      fi
+      ;;
+
+    -N | --no-room )
+      no_room="true"
+      ;;
+
     -m | --model )
       shift
       model="${1?}"
+      if [[ "${model}" == -* ]]; then
+        echo "--model needs a model." >&2
+        exit 1
+      fi
       ;;
 
     -p | --prompt )
@@ -151,10 +202,83 @@ if [ -n "${prompt_file}" ]; then
   fi
 fi
 
+# Checked before the window opens, while a wrong room can still stop the run
+room_pattern='^[a-z0-9][a-z0-9-]*$'
+if [ -n "${room}" ] && [ "${no_room}" == "true" ]; then
+  echo "Give one of the two: --room or --no-room." >&2
+  exit 1
+fi
+if [ -n "${from_login}" ] && [ "${no_room}" == "true" ]; then
+  echo "Give one of the two: --from or --no-room." >&2
+  exit 1
+fi
+if [ -n "${room}" ] && [[ ! "${room}" =~ ${room_pattern} ]]; then
+  printf "Not a room's name: %q\n" "${room}" >&2
+  exit 1
+fi
+
+# One of nereus's lists as JSON; without a terminal it opens no login
+nereus_list() {
+  timeout 30 nereus rooms "${@}" --output json < /dev/null 2> /dev/null
+}
+
+without_a_room() {
+  echo "Starting without a room: ${1?}." >&2
+  room=""
+}
+
+# Sets room to the one the session starts in, empty for none. Names come from the API, so only one shaped as a room's name
+# is taken.
+choose_room() {
+  local rooms
+  local peers
+
+  if ! command -v nereus > /dev/null; then
+    without_a_room "nereus is not on the PATH"
+    return 0
+  fi
+  if ! rooms="$(nereus_list list)" || ! rooms="$(jq --exit-status --raw-output 'arrays | .[].metadata.name, ""' <<< "${rooms}" 2> /dev/null)"; then
+    without_a_room "nereus did not list the rooms (its login or the API)"
+    return 0
+  fi
+
+  if [ -n "${room}" ]; then
+    if ! grep --quiet --line-regexp --fixed-strings "${room}" <<< "${rooms}"; then
+      echo "No such room: ${room} (nereus rooms list)." >&2
+      exit 1
+    fi
+  else
+    if ! peers="$(nereus_list peer list)"; then
+      without_a_room "nereus did not list the agents in the rooms"
+      return 0
+    fi
+    room="$(jq --raw-output --arg self "${agent_name}" \
+      '.[] | select(.status.phase == "Ready" and .spec.agent != $self) | .spec.rooms[]?' <<< "${peers}" 2> /dev/null \
+      | grep --line-regexp --fixed-strings --regexp="${rooms}" \
+      | grep --extended-regexp "${room_pattern}" \
+      | LC_ALL=C sort \
+      | head -1)"
+    if [ -z "${room}" ]; then
+      without_a_room "no room has agents in it"
+      return 0
+    fi
+  fi
+
+  # The room's tools and its wake need nereus's server in Claude Code, once per machine
+  if ! local_server_registered && ! nereus mcp local add > /dev/null 2>&1 < /dev/null; then
+    without_a_room "nereus mcp local add failed"
+  fi
+}
+
+if [ "${no_room}" == "false" ]; then
+  source claude-pane || exit 1
+  choose_room
+fi
+
 # Wait until the pane shows a line matching the pattern, up to the timeout
 wait_for() {
   local pattern="${1?}"
-  local deadline=$(( SECONDS + timeout_seconds ))
+  local deadline=$(( SECONDS + wait_seconds ))
 
   while (( SECONDS < deadline )); do
     if tmux capture-pane -p -J -t "${pane_id}" | grep --quiet --extended-regexp "${pattern}"; then
@@ -171,7 +295,13 @@ if [ -n "${window_name}" ]; then
   name_option=(-n "${window_name}")
 fi
 
-# The agent name, the title, the model and the prompt travel in the window's environment, so no quoting of them can break the command
+# Who may wake the session, as nereus rooms wait takes it
+wait_option="--from-room"
+if [ -n "${from_login}" ]; then
+  wait_option="--from ${from_login}"
+fi
+
+# The agent name, the title, the room, the model and the prompt travel in the window's environment, so no quoting of them can break the command
 environment_option=()
 if [ -n "${agent_name}" ]; then
   environment_option+=(-e "AGENT_REQUESTED_NAME=${agent_name}")
@@ -179,13 +309,18 @@ fi
 if [ -n "${title}" ]; then
   environment_option+=(-e "AGENT_TITLE=${title}")
 fi
+if [ -n "${room}" ]; then
+  environment_option+=(-e "AGENT_ROOM=${room}" -e "AGENT_ROOM_WAKE=${wait_option/ /=}")
+fi
 if [ -n "${model}" ]; then
   environment_option+=(-e "AGENT_MODEL=${model}")
 fi
 if [ -n "${first_prompt}" ]; then
   environment_option+=(-e "AGENT_FIRST_PROMPT=${first_prompt}")
 fi
-window_command="bash -lc 'agent \${AGENT_REQUESTED_NAME:+--name \"\${AGENT_REQUESTED_NAME}\"} \${AGENT_TITLE:+--title \"\${AGENT_TITLE}\"} \${AGENT_MODEL:+--model \"\${AGENT_MODEL}\"} \${AGENT_FIRST_PROMPT:+\"\${AGENT_FIRST_PROMPT}\"}; exec bash'"
+# tmux takes a last ; of an argument for the end of its own command, unless it is escaped
+environment_option=("${environment_option[@]/%;/\\;}")
+window_command="bash -lc 'agent \${AGENT_REQUESTED_NAME:+--name \"\${AGENT_REQUESTED_NAME}\"} \${AGENT_TITLE:+--title \"\${AGENT_TITLE}\"} \${AGENT_ROOM:+--room \"\${AGENT_ROOM}\" \"\${AGENT_ROOM_WAKE}\" --room-optional} \${AGENT_MODEL:+\"--model=\${AGENT_MODEL}\"} \${AGENT_FIRST_PROMPT:+-- \"\${AGENT_FIRST_PROMPT}\"}; exec bash'"
 
 read -r window pane_id < <(
   tmux new-window \
@@ -199,6 +334,12 @@ read -r window pane_id < <(
 
 echo "window: ${window} pane: ${pane_id}"
 
+# A room not joined after all costs agent up to 25 seconds before it starts the session without it
+wait_seconds="${timeout_seconds}"
+if [ -n "${room}" ]; then
+  wait_seconds=$(( timeout_seconds * 2 ))
+fi
+
 if ! wait_for 'remote-control is active'; then
   echo "Remote Control did not turn on in ${pane_id} within ${timeout_seconds}s; look at the window." >&2
   exit 1
@@ -207,3 +348,34 @@ fi
 url="$(tmux capture-pane -p -J -t "${pane_id}" | grep --only-matching --extended-regexp 'https://claude\.ai/code/session_[A-Za-z0-9]+' | tail -1)"
 
 echo "url: ${url}"
+
+if [ -z "${room}" ]; then
+  exit 0
+fi
+
+# agent says in the pane's @agent_room how the start in the room went, once it typed what it had to
+deadline=$(( SECONDS + timeout_seconds * 3 ))
+state=""
+while [ -z "${state}" ] && (( SECONDS < deadline )); do
+  state="$(tmux display-message -p -t "${pane_id}" '#{@agent_room}')"
+  [ -n "${state}" ] || sleep 0.5
+done
+
+case "${state}" in
+  wakes )
+    echo "room: ${room} (its messages wake the session)"
+    ;;
+
+  waits )
+    echo "room: ${room} (the session was asked to run nereus rooms wait ${wait_option})"
+    ;;
+
+  none )
+    echo "The session started without the room ${room}: nereus rooms join failed; look at the window." >&2
+    ;;
+
+  * )
+    echo "room: ${room}"
+    echo "The first prompt or the room's wait was not typed in ${pane_id}; look at the window." >&2
+    ;;
+esac

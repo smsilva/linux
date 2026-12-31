@@ -36,9 +36,22 @@ Leave alone what another session holds and what the owner reviews elsewhere.
 | An ADR: write it, Fable reviews it, merge it as `Proposed` and build on it; the owner accepts it in the report | An ADR or a design the owner said they are reviewing |
 | New issues, splits, the order of the work | A real publish, an account, money, a person's data, anything that cannot be undone |
 | A label for the merge queue, once tests and reviews prove the change | Merging past a failing check; a test that failed again after Fable's fix. A red with its cause found is fixed, reviewed and tested again without asking |
-| A security finding: the branch loses its label, the detail goes only where the repository keeps private findings, the public text says no more than its guide allows; a hole already on the trunk is fixed before anything else | The deploy to the cluster the owner uses, unless the owner gave a go that still holds (the `land` skill, `e2e`) and every suite is green; any other change to that cluster; runs with the real tools |
+| A security finding: the branch loses its label, the detail goes only where the repository keeps private findings, the public text says no more than its guide allows; a hole already on the trunk is fixed before anything else | The deploy to the cluster the owner uses, unless the owner gave a go that still holds (the `land` skill, `e2e`) and every suite is green; any other change to that cluster; runs with the real tools, until the owner permits one ([what the permission covers](#a-permission-for-a-real-tools-test)) |
 
 An item that waits never stops the run: write it down with a recommendation, take the next work. A guard that refuses is an answer: never go around it. The owner's exceptions in the order move a line from one column to the other for this run only.
+
+### A permission for a real-tools test
+
+The owner permits a test with the real tools for one change ("permito o teste", "autorizo o teste"), in the order or during the run (owner, 2026-12-31). The permission covers all it takes to get that test's verdict, so nobody comes back to ask for the next step:
+
+1. **The test on the change's branch.**
+2. **The same test on the trunk,** in a detached worktree of its own, once the branch is red at a step the change does not touch. Run it before a second run on the branch: only the trunk tells whose red it is.
+3. **Red on the trunk at the same step:** open an issue for it, find the cause, and fix it in a pull request of its own, reviewed and tested as any other. **Green on the trunk:** the red is the change's until proved otherwise; look for the cause there.
+4. **The test again,** on the fix and then on the change rebased on it, until it is green or `claude/rules/fable.md` says to stop and ask.
+
+It covers that test alone, on a throwaway cluster, for that change. It never covers another real-tools test, the cluster the owner uses, a looser check, or the merge of a change that waits for the owner's word: with the test green, comment the result and ask for the merge.
+
+Opening an order (section 1), name each change whose proof is such a test, so that the owner can permit it before leaving. With no permission, the change waits in the report.
 
 ## 4. The coordinator and its subagents
 
@@ -117,7 +130,7 @@ Tests and reviews change nothing on the other's branch: the result goes on its p
 ## 7. Batches
 
 1. Gather reviewed pull requests; ten or more when there are, else go with what there is.
-2. **Trial first:** merge them all in one detached worktree and run there the whole check suite, the browser tests when a screen changed and the tests on a throwaway cluster when a controller or the API changed, before any label. The contract and end-to-end suites stay with the queue; the real tools stay with the owner. Most lost rounds came from a suite the trial had skipped.
+2. **Trial first:** merge them all in one detached worktree and run there the whole check suite, the browser tests when a screen changed and the tests on a throwaway cluster when a controller or the API changed, before any label. The contract and end-to-end suites stay with the queue; the real tools stay with the owner, but for a test they permitted (section 3). Most lost rounds came from a suite the trial had skipped.
 3. After each rebase, even one with no conflict, run the branch's own test files and the checks that take seconds before the push; the long suites wait for a slot after them.
 4. Compare each pull request's head with the tested commit, then label. Push nothing to a labelled branch.
 5. While a round runs, build the next batch; pause other heavy runs, since they fight for the same slots.

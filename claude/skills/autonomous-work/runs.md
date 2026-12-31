@@ -10,6 +10,7 @@ One line per autonomous run, measured with `scripts/numbers` and the session's l
 | Nereus, 2026-12-29 13:22 to 2026-12-30 18:00, one implementer and one reviewer at a time, to keep the week loose | 28.6 | 1 of this order; the numbers count the whole repository | 22 | 20 / 26 | 3 | 3 / 5 in this machine's log, 3 of them stopped with no verdict | 3 on 2026-12-30 | not counted: the sessions were cleared | 30% at the end, of a goal of 34% |
 | Nereus, 2026-12-30 18:00 to 23:15, until the day's goal of the weekly limit, one implementer at a time | 5.2 | 1 of this order; the numbers count the whole repository | 8 | 9 / 9 | 2 | 5 / 1 | 4 | 4: 3 Opus, 1 Fable | 32% at the end, of a goal of 34% |
 | Nereus, 2026-12-30 14:37 to 23:27, until the day's goal | 8.8 | 2, on two machines and two accounts | 10 | 13 / 16 | 4 | from 19:21 on: 4 / 1 | 2 from 20:55 on, on the other machine | from 20:17 on: 9: 4 Opus, 3 Fable, 2 Sonnet (aruru's) | 71% at the end, goal 73% |
+| Nereus, 2026-12-31 00:31 to 05:25, one refinement (a room that works like a chat) to its end | 4.9 | 2, on two machines and two accounts | 7, 6 of them this coordinator's | 8 / 7 | 1 | from 03:06 on: 3 / 0, on the other machine, by the room's messages | 1 | not counted: the session was cleared | 76% at the end, from 71%; the order's limit was 77.5% |
 
 ## What the runs taught
 
@@ -33,3 +34,6 @@ One line per autonomous run, measured with `scripts/numbers` and the session's l
 - **2026-12-30:** four tests called flaky under load failed each time: the suite had been started with `&` by a script, where a shell starts commands with SIGINT ignored, and the tests end a process by SIGINT. Behind them was a real defect of the product. Before a failure is put down to load, run it once more the way it failed, on an idle machine.
 - **2026-12-30:** a delivery that applied a Reef again brought to the cluster a kind merged days before, and the status called a healthy Nereid not conformant. After a delivery, read the whole `nereus status`, not only what the change touched.
 - **2026-12-30:** two issues of one chain, one commit each, went in one pull request and cost one round instead of two.
+- **2026-12-31:** a second review of a branch already fixed and a last reading by the coordinator each found a defect that every suite had passed. In one, the test's double answered the same whoever asked. A double of a server that knows its caller answers by the caller's header, or the test asserts the header.
+- **2026-12-31:** two stacked branches were reviewed and tested at the same time, each in its own worktree, so the upper one waited for nothing but the fixes of the lower.
+- **2026-12-31:** an end-to-end test with the real tools was red twice at a step the change does not touch, and the owner's permission was spent with nothing proved. Ask for a run on the trunk in the same permission, so that a red can be told apart.

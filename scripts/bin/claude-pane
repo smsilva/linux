@@ -1,0 +1,102 @@
+# shellcheck shell=bash
+# Sourced, never run: what claude-room-rejoin and agent share to drive Claude Code in the tmux pane they run in
+# (TMUX_PANE), and claude-anchored-session to know whether this machine can join a room. "source claude-pane" finds it on
+# the PATH.
+
+# Free text as one line with nothing a terminal would take for a key: a line break typed in a prompt sends it
+one_line() {
+  LC_ALL=C tr '[:cntrl:]' ' ' <<< "${1?}" | sed --regexp-extended 's/ +/ /g; s/^ //; s/ $//'
+}
+
+# The registration puts the room's tools and hooks in Claude Code's user scope; once per machine
+local_server_registered() {
+  local name
+  name="$(local_server_name)"
+
+  jq --exit-status --arg name "${name}" '.mcpServers[$name]' "${HOME}/.claude.json" > /dev/null 2>&1
+}
+
+# The name chosen with "nereus mcp local add --name", also safe in a pattern; the default one with an older nereus
+local_server_name() {
+  local name
+  name="$(timeout 10 nereus mcp local name 2> /dev/null < /dev/null)" || name=""
+  [[ "${name}" =~ ^[a-z][a-z0-9-]*$ ]] || name="nereus-local"
+
+  echo "${name}"
+}
+
+screen_of() {
+  tmux capture-pane -p -J -t "${1?}"
+}
+
+# The footer Claude Code shows when its prompt takes text, and no dialog is open: the last one on the screen
+footer_of() {
+  screen_of "${1?}" \
+    | grep --extended-regexp '^ *(⏵⏵|⏸) (bypass permissions|accept edits|(auto|manual|plan) mode) on' \
+    | tail -1
+}
+
+prompt_shows() {
+  [[ -n "$(footer_of "${1?}")" ]]
+}
+
+# Only the development channels warning, whole, about the room's own server, with the choice that accepts it marked. The
+# other dialogs (folder trust, bypass permissions) look alike and mark "No, exit": they never get a key.
+channels_warning_shows() {
+  local name="${1?}"
+  local screen
+  screen="$(screen_of "${TMUX_PANE}")"
+
+  grep --quiet --fixed-strings 'WARNING: Loading development channels' <<< "${screen}" \
+    && grep --quiet --extended-regexp "^ *Channels: server:${name} *$" <<< "${screen}" \
+    && grep --quiet --extended-regexp '^ *❯ 1\. I am using this for local development *$' <<< "${screen}"
+}
+
+# Waits for Claude Code's prompt in this pane, up to that many seconds, and accepts the development channels warning on the
+# way, once. No other dialog gets a key.
+reach_prompt() {
+  local seconds="${1?}"
+  local accepted="false"
+  local server_name
+  local tries
+
+  server_name="$(local_server_name)"
+  for (( tries = 0; tries < seconds; tries++ )); do
+    if [[ "${accepted}" == "false" ]] && channels_warning_shows "${server_name}"; then
+      tmux send-keys -t "${TMUX_PANE}" Enter
+      accepted="true"
+    elif prompt_shows "${TMUX_PANE}"; then
+      return 0
+    fi
+    sleep 1
+  done
+
+  return 1
+}
+
+# Types a line in this pane, only while Claude Code's prompt takes it. Enter goes only to a screen that shows the line
+# and no dialog, which could have opened meanwhile
+type_line() {
+  local text="${1?}"
+  local screen
+  local tries
+
+  for (( tries = 0; tries < 30; tries++ )); do
+    if prompt_shows "${TMUX_PANE}"; then
+      # tmux takes a last ; of an argument for the end of its own command, unless it is escaped
+      if [[ "${text}" == *";" ]]; then
+        tmux send-keys -t "${TMUX_PANE}" -l "${text%;}\\;"
+      else
+        tmux send-keys -t "${TMUX_PANE}" -l "${text}"
+      fi
+      sleep 1
+      screen="$(screen_of "${TMUX_PANE}")"
+      [[ "${screen}" == *"${text:0:15}"* && "${screen}" != *"esc to cancel"* ]] || return 1
+      tmux send-keys -t "${TMUX_PANE}" Enter
+      return 0
+    fi
+    sleep 1
+  done
+
+  return 1
+}

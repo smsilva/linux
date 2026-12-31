@@ -5,6 +5,9 @@ this_script_directory="${this_script_path%/*}"
 
 PATH="${this_script_directory}:${PATH}"
 
+# The keys and the screen of Claude Code in a tmux pane, shared with agent
+source claude-pane || exit 1
+
 show_usage() {
   cat <<EOF
 
@@ -185,11 +188,6 @@ remote_control_is_on() {
   jq --exit-status '.bridgeSessionId // empty' "${HOME}/.claude/sessions/${pid}.json" > /dev/null 2>&1
 }
 
-# Free text as one line with nothing a terminal would take for a key: a line break typed in a prompt sends it
-one_line() {
-  LC_ALL=C tr '[:cntrl:]' ' ' <<< "${1?}" | sed --regexp-extended 's/ +/ /g; s/^ //; s/ $//'
-}
-
 # The title a live session shows in the Claude app after the agent's name ("<agent>: <title>"), nothing when it shows the
 # name alone. A rename is in Claude Code's own file of the process, for that very session; the title it started with is
 # the name it gave Remote Control (agent --title), or AGENT_TITLE in its environment (claude-anchored-session, and this
@@ -229,23 +227,6 @@ title_of_session() {
   one_line "${opened}"
 }
 
-# The registration puts the room's tools and hooks in Claude Code's user scope; once per machine
-local_server_registered() {
-  local name
-  name="$(local_server_name)"
-
-  jq --exit-status --arg name "${name}" '.mcpServers[$name]' "${HOME}/.claude.json" > /dev/null 2>&1
-}
-
-# The name chosen with "nereus mcp local add --name", also safe in a pattern; the default one with an older nereus
-local_server_name() {
-  local name
-  name="$(timeout 10 nereus mcp local name 2> /dev/null < /dev/null)" || name=""
-  [[ "${name}" =~ ^[a-z][a-z0-9-]*$ ]] || name="nereus-local"
-
-  echo "${name}"
-}
-
 # The API answers for the room, with no login to open: checked before anything changes
 room_is_readable() {
   if [[ -n "${room}" ]]; then
@@ -253,21 +234,6 @@ room_is_readable() {
   else
     timeout 30 nereus rooms list < /dev/null > /dev/null
   fi
-}
-
-screen_of() {
-  tmux capture-pane -p -J -t "${1?}"
-}
-
-# The footer Claude Code shows when its prompt takes text, and no dialog is open: the last one on the screen
-footer_of() {
-  screen_of "${1?}" \
-    | grep --extended-regexp '^ *(⏵⏵|⏸) (bypass permissions|accept edits|(auto|manual|plan) mode) on' \
-    | tail -1
-}
-
-prompt_shows() {
-  [[ -n "$(footer_of "${1?}")" ]]
 }
 
 # The footer itself says when a turn runs; the same words in the conversation above it say nothing
@@ -287,45 +253,6 @@ pane_of() {
   while [[ "${pid}" =~ ^[0-9]+$ ]] && (( pid > 1 )); do
     awk -v pid="${pid}" '$1 == pid { print $2; found = 1 } END { exit !found }' <<< "${panes}" && return 0
     pid="$(ps -o ppid= -p "${pid}" | tr -d ' ')"
-  done
-
-  return 1
-}
-
-# Only the development channels warning, whole, about the room's own server, with the choice that accepts it marked. The
-# other dialogs (folder trust, bypass permissions) look alike and mark "No, exit": they never get a key.
-channels_warning_shows() {
-  local name="${1?}"
-  local screen
-  screen="$(screen_of "${TMUX_PANE}")"
-
-  grep --quiet --fixed-strings 'WARNING: Loading development channels' <<< "${screen}" \
-    && grep --quiet --extended-regexp "^ *Channels: server:${name} *$" <<< "${screen}" \
-    && grep --quiet --extended-regexp '^ *❯ 1\. I am using this for local development *$' <<< "${screen}"
-}
-
-# Types a line in this pane, only while Claude Code's prompt takes it. Enter goes only to a screen that shows the line
-# and no dialog, which could have opened meanwhile
-type_line() {
-  local text="${1?}"
-  local screen
-  local tries
-
-  for (( tries = 0; tries < 30; tries++ )); do
-    if prompt_shows "${TMUX_PANE}"; then
-      # tmux takes a last ; of an argument for the end of its own command, unless it is escaped
-      if [[ "${text}" == *";" ]]; then
-        tmux send-keys -t "${TMUX_PANE}" -l "${text%;}\\;"
-      else
-        tmux send-keys -t "${TMUX_PANE}" -l "${text}"
-      fi
-      sleep 1
-      screen="$(screen_of "${TMUX_PANE}")"
-      [[ "${screen}" == *"${text:0:15}"* && "${screen}" != *"esc to cancel"* ]] || return 1
-      tmux send-keys -t "${TMUX_PANE}" Enter
-      return 0
-    fi
-    sleep 1
   done
 
   return 1
@@ -351,23 +278,10 @@ give_up() {
 # Runs beside the join and types in its pane
 hand_over() {
   local prompt_line="${1}"
-  local accepted="false"
   local remote="false"
-  local server_name
   local tries
 
-  server_name="$(local_server_name)"
-
-  for (( tries = 0; tries < 300; tries++ )); do
-    if [[ "${accepted}" == "false" ]] && channels_warning_shows "${server_name}"; then
-      tmux send-keys -t "${TMUX_PANE}" Enter
-      accepted="true"
-    elif prompt_shows "${TMUX_PANE}"; then
-      break
-    fi
-    sleep 1
-  done
-  if (( tries == 300 )); then
+  if ! reach_prompt 300; then
     give_up "Claude Code did not reach its prompt in 5 minutes"
     return
   fi

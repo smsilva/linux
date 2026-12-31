@@ -283,6 +283,7 @@ class ClaudeRoomRejoin(unittest.TestCase):
     (self.root / "fake-bin" / "agent-name").chmod(0o755)
     copy = self.root / "claude-room-rejoin"
     shutil.copy(SCRIPT, copy)
+    self.environment["PATH"] += f":{BIN}"
     self.write("panes", "101 %5\n")
     result = subprocess.run([str(copy), "--inside", "--end-session", "--agent", "enid", "--directory", str(self.directory)],
                             env=self.environment, capture_output=True, text=True, timeout=60)

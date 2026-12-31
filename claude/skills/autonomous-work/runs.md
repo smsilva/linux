@@ -13,6 +13,7 @@ One line per autonomous run, measured with `scripts/numbers` and the session's l
 | Nereus, 2026-12-31 00:31 to 05:25, one refinement (a room that works like a chat) to its end | 4.9 | 2, on two machines and two accounts | 7, 6 of them this coordinator's | 8 / 7 | 1 | from 03:06 on: 3 / 0, on the other machine, by the room's messages | 1 | not counted: the session was cleared | 76% at the end, from 71%; the order's limit was 77.5% |
 | Nereus, 2026-12-31 00:26 to 08:03 (the order went to 09:00), three issues named by the owner, then a fourth they had asked for | 7.6 | 1 of this order; the numbers count the whole repository | 10, 4 of them this order's | 13 / 10 | 2 | 7 / 0, one pull request left out of its round by a conflict | 5 | 8: 8 Opus | 35% at the end, of a goal of 48% |
 | Nereus, 2026-12-31 10:50 to 14:22, the last steps of two journeys named by the owner, the day's goal lifted | 3.5 | 1 of this order; the numbers count the whole repository | 12, 9 of them this order's | 8 / 10 | 2 | from 11:41 on: 2 / 2, both stopped with no verdict | 0 | not counted: the session was cleared | 80% at the end, from 77% |
+| Nereus, 2026-12-31 10:45 to 15:34, one journey's last three steps, to its delivery | 4.8 | 1 of this order; the numbers count the whole repository | 13 | 9 / 10 | 2 | 5 / 2 | 1 | not counted: the session was cleared | 40% at the end, of a goal of 48% |
 
 ## What the runs taught
 
@@ -46,3 +47,7 @@ One line per autonomous run, measured with `scripts/numbers` and the session's l
 - **2026-12-31:** an end-to-end test whose new steps had never run was red four times, each at another step, one at a time, at about 40 minutes a run. Before the first whole run, try each new step alone, or against a stand-in.
 - **2026-12-31:** a green end-to-end run said "2 failed" in its last line: the two refusals the test requires, which a helper prints as `FAIL`. Read what each `FAIL` line is before calling a run green or red.
 - **2026-12-31:** a flaky test was explained in minutes by holding the fake server's answer past the command's own wait (3 s): it then failed every time. For a test that fails under load, list the time limits on its path and delay each one, instead of running it again.
+- **2026-12-31:** a test read the machine's own test history: one failed test with a certain word in its name turned four others red on every branch, the trunk included. A red in a file no pull request of the round touches is run on the trunk first: here it cleared all seven in minutes.
+- **2026-12-31:** a pull request's new test was green alone and red beside another of the same round, though the code of both was right: the test refused every write, not the one that does harm. A test of what must not happen names the harm.
+- **2026-12-31:** two rounds were stopped once their red was explained, before the queue split them in halves. The wait on a round ends at its first `fail in` line, not at its end: the second red was read 16 minutes late.
+- **2026-12-31:** eight browser workers beside other suites gave ten failures of overload; six, with no other browser suite, gave none and took 24 minutes instead of 30.
